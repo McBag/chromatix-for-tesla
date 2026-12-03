@@ -10,6 +10,16 @@ import {
   mediaSessionPausePolicy,
   subscribeMediaSessionPausePolicy,
 } from './mediaSessionPausePolicy';
+import {
+  clearPauseLock,
+  engagePauseLock,
+  exitLockRemainingMs,
+  getPauseSource,
+  hydratePauseLock,
+  isUserPaused,
+  logSuppressedPhantomPlay,
+  type PauseSource,
+} from './pauseLock';
 
 export {
   describeMediaSessionPausePolicy,
@@ -53,6 +63,10 @@ const hiddenLoopGuardRemainingMs = 4000;
 const nearEndPollRemainingMs = 5000;
 const minPlayedBeforeEndMs = 1500;
 const positionDriftSec = 0.4;
+// Grace window after hiding the tab or starting a hidden track: Chromium/Tesla may emit a
+// minimize auto-pause here. Any non-app-initiated pause outside this window is treated as
+// an external pause (Grok voice command, phone call, audio focus loss) and locked.
+const externalPauseHideGraceMs = 4000;
 
 const shouldHoldKeepAliveWhilePaused = (): boolean =>
   mediaSessionPausePolicy.keepMediaSessionOnManualPause && mediaSessionPausePolicy.keepSilentKeepAlivePlayingOnPause;
@@ -67,6 +81,11 @@ let pausedByUser = false;
 let hardStopped = false;
 let activePlayToken = 0;
 let onTrackEndedCallback: (() => void) | null = null;
+let onExternalPauseCallback: (() => void) | null = null;
+let lastHiddenAt = 0;
+let lastTrackStartAt = 0;
+let visibilityListenerBound = false;
+const intentionalPausePending = new WeakMap<HTMLAudioElement, number>();
 let advanceFired = false;
 let hiddenPlayFailCount = 0;
 let lastProgressSampleMs = 0;
@@ -131,10 +150,84 @@ export const init = ({
   onLoadStartCb = onLoadStart;
   onCanPlayCb = onCanPlay;
   onErrorCb = onError;
+  if (typeof document !== 'undefined' && !visibilityListenerBound) {
+    visibilityListenerBound = true;
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        lastHiddenAt = Date.now();
+      }
+    });
+  }
   if (!playerElement) {
     playerElement = document.createElement('audio');
     setupPlayerElement(playerElement, volumeLevel, volumeMuted);
     appendPlayerElement(playerElement);
+  }
+};
+
+const pauseElementIntentionally = (element: HTMLAudioElement | null): void => {
+  if (!element) return;
+  if (!element.paused) {
+    intentionalPausePending.set(element, Date.now());
+  }
+  try {
+    element.pause();
+  } catch {
+    // ignore
+  }
+};
+
+const clearIntentionalPauseMark = (element: HTMLAudioElement | null): void => {
+  if (element) {
+    intentionalPausePending.delete(element);
+  }
+};
+
+const restorePositionWithoutPlaying = (element: HTMLAudioElement): void => {
+  if (lastGoodPositionSec <= 0) return;
+  const current = Number.isFinite(element.currentTime) ? element.currentTime : 0;
+  if (Math.abs(current - lastGoodPositionSec) > positionDriftSec) {
+    try {
+      element.currentTime = lastGoodPositionSec;
+    } catch {
+      pendingSeekSec = lastGoodPositionSec;
+    }
+  }
+};
+
+export const isInMinimizePauseGrace = (now: number = Date.now()): boolean => {
+  const isHidden = typeof document !== 'undefined' && document.hidden;
+  if (!isHidden) return false;
+  const sinceHidden = lastHiddenAt ? now - lastHiddenAt : Infinity;
+  const sinceTrackStart = lastTrackStartAt ? now - lastTrackStartAt : Infinity;
+  return sinceHidden < externalPauseHideGraceMs || sinceTrackStart < externalPauseHideGraceMs;
+};
+
+export const setExternalPauseCallback = (handler: (() => void) | null): void => {
+  onExternalPauseCallback = handler;
+};
+
+/**
+ * Shared entry point for non-app-initiated pauses (native or DASH): engages the
+ * `'external'` pause lock, keeps Media Session paused, and notifies the store so UI and
+ * keep-alive stay paused without auto-resuming.
+ */
+export const triggerExternalPause = (detail: string = 'audio element paused outside app'): void => {
+  if (pausedByUser) return;
+  const isHidden = typeof document !== 'undefined' && document.hidden;
+  dlog(`PAUSE external (${detail}) hidden=${isHidden ? 1 : 0} pos=${lastGoodPositionSec.toFixed(1)}s`);
+  setManualPause(true, 'external');
+  onExternalPauseCallback?.();
+};
+
+/** Restore persisted pause-lock state from `localStorage` on startup. */
+export const hydratePauseLockState = (): void => {
+  hydratePauseLock();
+  if (isUserPaused()) {
+    pausedByUser = true;
+    if (getPauseSource() === 'exit') {
+      hardStopped = true;
+    }
   }
 };
 
@@ -168,7 +261,7 @@ const appendPlayerElement = (element: HTMLAudioElement | null): void => {
 const isActivePlayer = (element: HTMLAudioElement): boolean => element === playerElement;
 
 const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volumeMuted: boolean): void => {
-  element.pause();
+  pauseElementIntentionally(element);
   element.volume = volumeMuted ? 0 : volumeLevel / 100;
   element.preload = 'auto';
 
@@ -182,6 +275,10 @@ const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volu
   });
   element.addEventListener('ended', () => {
     if (!isActivePlayer(element)) return;
+    if (pausedByUser) {
+      logSuppressedPhantomPlay('audio-ended', `pos=${lastGoodPositionSec.toFixed(1)}s`);
+      return;
+    }
     // Real EOF, including when tags are a few seconds longer than the file.
     // A collapsed buffer still looks "ended" at a short duration — that one recovers.
     if (elementReachedDecodedEnd(element)) {
@@ -205,8 +302,32 @@ const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volu
     if (!isActivePlayer(element)) return;
     onErrorCb({ event, playerElement: element });
   });
+  // Core pause-lock guard: if the browser / OS / vehicle resumes the <audio> element directly
+  // (e.g. audio focus returning after Grok or a door/BT event) while paused, immediately re-pause
+  // and restore the saved position so playback cannot advance silently or lose position.
+  const suppressDirectAudioPlay = (source: 'audio-play' | 'audio-playing'): void => {
+    const beforeTime = Number.isFinite(element.currentTime) ? element.currentTime : 0;
+    logSuppressedPhantomPlay(source, `pos=${beforeTime.toFixed(1)}s saved=${lastGoodPositionSec.toFixed(1)}s`);
+    pauseElementIntentionally(element);
+    restorePositionWithoutPlaying(element);
+    if ('mediaSession' in navigator) {
+      navigator.mediaSession.playbackState = 'paused';
+    }
+  };
+  element.addEventListener('play', () => {
+    if (!isActivePlayer(element)) return;
+    if (pausedByUser && mediaSessionPausePolicy.pauseLockEnabled) {
+      suppressDirectAudioPlay('audio-play');
+    }
+  });
   element.addEventListener('playing', () => {
-    if (!isActivePlayer(element) || pausedByUser) return;
+    if (!isActivePlayer(element)) return;
+    if (pausedByUser) {
+      if (mediaSessionPausePolicy.pauseLockEnabled) {
+        suppressDirectAudioPlay('audio-playing');
+      }
+      return;
+    }
     stopHiddenLoadRecovery();
     ensureAudioKeepAlive();
     if (!trackEndPollId) {
@@ -242,10 +363,28 @@ const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volu
     }
   });
   element.addEventListener('pause', () => {
+    if (!isActivePlayer(element) || !element.src || shouldTreatAsTrackEnd(element)) return;
+
+    const markedAt = intentionalPausePending.get(element);
+    if (markedAt != null) {
+      intentionalPausePending.delete(element);
+      if (Date.now() - markedAt < 1000) return;
+    }
+
+    if (pausedByUser) return;
+
+    // External pause (e.g. Grok voice command, phone call, vehicle audio focus loss):
+    // lock playback just like a manual pause unless we are inside the brief minimize/track-switch
+    // grace window where Tesla auto-pauses background tabs.
+    if (mediaSessionPausePolicy.pauseLockEnabled && !isInMinimizePauseGrace()) {
+      snapshotElementPosition(element);
+      triggerExternalPause('audio element paused outside app');
+      return;
+    }
+
     // Tesla (and some Chromium builds) auto-pause media when the browser is
     // minimized. If the user did not pause, aggressively re-assert play over
     // a long window — Tesla often re-pauses several times after hide.
-    if (!isActivePlayer(element) || pausedByUser || !element.src || shouldTreatAsTrackEnd(element)) return;
     setMediaSessionPlaying();
     ensureAudioKeepAlive();
     pauseReassertDelaysMs.forEach((delayMs) => {
@@ -309,7 +448,7 @@ const swapToStandby = (): boolean => {
   if (prev) {
     try {
       prev.loop = false;
-      prev.pause();
+      pauseElementIntentionally(prev);
     } catch {
       // ignore
     }
@@ -364,11 +503,7 @@ const tryAdoptStandby = (trackSrc: string, progress: number, play: boolean, play
     }
   } else {
     stopTrackEndPolling();
-    try {
-      playerElement.pause();
-    } catch {
-      // ignore
-    }
+    pauseElementIntentionally(playerElement);
   }
   return true;
 };
@@ -469,11 +604,7 @@ const startGaplessHandoff = (): boolean => {
       }
       if (pausedByUser) {
         warmStartActive = false;
-        try {
-          next.pause();
-        } catch {
-          // ignore
-        }
+        pauseElementIntentionally(next);
         return;
       }
       commitGaplessHandoff();
@@ -1000,6 +1131,10 @@ export const setTrackEndedCallback = (handler: (() => void) | null): void => {
 };
 
 export const requestTrackAdvance = (): void => {
+  if (pausedByUser) {
+    logSuppressedPhantomPlay('auto-advance', `pos=${lastGoodPositionSec.toFixed(1)}s`);
+    return;
+  }
   if (advanceFired) return;
 
   advanceFired = true;
@@ -1088,7 +1223,7 @@ export const ensureHiddenLoadRecovery = (): void => {
   }
 };
 
-export const unload = (opts?: { preserveKeepAlive?: boolean }): void => {
+export const unload = (opts?: { preserveKeepAlive?: boolean; keepMediaSessionPaused?: boolean }): void => {
   console.log('%c--- player - unload ---', 'color:#a18507');
   stopHiddenLoadRecovery();
   // When handing off to DASH, keep the silent Web Audio oscillator running so
@@ -1098,13 +1233,13 @@ export const unload = (opts?: { preserveKeepAlive?: boolean }): void => {
   }
   if (playerElement) {
     playerElement.loop = false;
-    playerElement.pause();
+    pauseElementIntentionally(playerElement);
     playerElement.src = '';
     playerElement.load();
   }
   if (standbyElement) {
     standbyElement.loop = false;
-    standbyElement.pause();
+    pauseElementIntentionally(standbyElement);
     standbyElement.src = '';
     standbyElement.load();
   }
@@ -1121,7 +1256,7 @@ export const unload = (opts?: { preserveKeepAlive?: boolean }): void => {
   hiddenPlayFailCount = 0;
   stopTrackEndPolling();
   if (!opts?.preserveKeepAlive && 'mediaSession' in navigator) {
-    navigator.mediaSession.playbackState = 'none';
+    navigator.mediaSession.playbackState = opts?.keepMediaSessionPaused ? 'paused' : 'none';
   }
 };
 
@@ -1179,6 +1314,7 @@ const attemptElementPlay = (
 
   setMediaSessionPlaying();
   ensureAudioKeepAlive();
+  clearIntentionalPauseMark(element);
 
   // Some environments / mocks return void from play(); normalize to a Promise.
   Promise.resolve(element.play())
@@ -1329,38 +1465,53 @@ const playWhenReady = (element: HTMLAudioElement, playToken: number): void => {
   beginPlaybackWhenReady(element, playToken, () => startPlaybackWithRetry(element, playToken));
 };
 
-export const setManualPause = (paused: boolean): void => {
+export const setManualPause = (paused: boolean, source: PauseSource = 'user'): void => {
   if (paused && hardStopped) {
     pausedByUser = true;
+    engagePauseLock(source);
     return;
   }
-  if (!paused) hardStopped = false;
+  if (!paused) {
+    hardStopped = false;
+    pausedByUser = false;
+    clearPauseLock('manual-unpause');
+    return;
+  }
   if (paused && pausedByUser) {
+    engagePauseLock(source);
     if (mediaSessionPausePolicy.keepMediaSessionOnManualPause) {
       syncHiddenMediaSession();
     }
-    dlog(`MS pause already held ${describeMediaSessionPausePolicy()} ${keepAliveDebugState()}`);
+    dlog(
+      `MS pause already held source=${getPauseSource() ?? source} ${describeMediaSessionPausePolicy()} ${keepAliveDebugState()}`
+    );
     return;
   }
 
-  pausedByUser = paused;
-  if (!paused) return;
+  pausedByUser = true;
+  engagePauseLock(source);
   warmStartActive = false;
   gaplessGeneration += 1;
   clearGaplessTimer();
   stopHiddenLoadRecovery();
   stopTrackEndPolling();
   if (playerElement) playerElement.loop = false;
+  if (source === 'init') {
+    if ('mediaSession' in navigator) {
+      navigator.mediaSession.playbackState = 'paused';
+    }
+    return;
+  }
   if (mediaSessionPausePolicy.keepMediaSessionOnManualPause) {
     holdAudioKeepAliveForPause();
     syncHiddenMediaSession();
-    dlog(`MS pause hold ${describeMediaSessionPausePolicy()} ${keepAliveDebugState()}`);
+    dlog(`MS pause hold source=${source} ${describeMediaSessionPausePolicy()} ${keepAliveDebugState()}`);
   } else {
     stopAudioKeepAlive();
     if ('mediaSession' in navigator) {
       navigator.mediaSession.playbackState = 'paused';
     }
-    dlog(`MS pause tore down keep-alive ${describeMediaSessionPausePolicy()}`);
+    dlog(`MS pause tore down keep-alive source=${source} ${describeMediaSessionPausePolicy()}`);
   }
 };
 
@@ -1402,6 +1553,8 @@ export const loadTrack = (
 
   if (play) {
     hardStopped = false;
+    lastTrackStartAt = Date.now();
+    clearIntentionalPauseMark(playerElement);
     setMediaSessionPlaying();
     ensureAudioKeepAlive();
   }
@@ -1465,45 +1618,59 @@ export const loadTrack = (
   }
 };
 
-export const pause = (): void => {
+export const pause = (source: PauseSource = 'user'): void => {
   snapshotElementPosition(playerElement);
-  setManualPause(true);
-  if (playerElement) {
-    playerElement.pause();
-  }
-  if (standbyElement) {
-    standbyElement.pause();
-  }
+  setManualPause(true, source);
+  pauseElementIntentionally(playerElement);
+  pauseElementIntentionally(standbyElement);
 };
 
 /**
- * Hard stop (Tesla-bar double tap or the Stop button): end playback, drop the
- * stream connection on both elements and tear down the silent keep-alive. The
- * manual-pause flag stays set so nothing auto-resumes; the next play reloads the
- * track (the store keeps the queue and position).
+ * Hard stop / exit signal (Tesla-bar double tap or the Stop button): end playback,
+ * drop the stream connection on both elements, tear down the silent keep-alive, and
+ * arm the timed exit pause-lock. Media Session metadata and `playbackState = 'paused'`
+ * stay intact (without silent noise running) so a later single tap on the Tesla card
+ * can resume once the exit lock expires; position and queue are preserved.
  */
 export const hardStop = (): void => {
+  snapshotElementPosition(playerElement);
+  const savedPositionSec = lastGoodPositionSec;
+  const savedExpectedDurationSec = expectedDurationSec;
+
   pausedByUser = true;
   hardStopped = true;
   clearMediaSessionPauseOrigin();
   activePlayToken += 1;
-  unload();
+  engagePauseLock('exit');
+  unload({ keepMediaSessionPaused: true });
+  lastGoodPositionSec = savedPositionSec;
+  expectedDurationSec = savedExpectedDurationSec;
+  pendingSeekSec = savedPositionSec > 0 ? savedPositionSec : null;
   [playerElement, standbyElement].forEach((element) => {
     if (!element) return;
     element.removeAttribute('src');
     element.load();
   });
-  dlog(`STOP hard: stream released, keep-alive stopped ${keepAliveDebugState()}`);
+  if ('mediaSession' in navigator) {
+    navigator.mediaSession.playbackState = 'paused';
+  }
+  const lockMs = exitLockRemainingMs();
+  const lockInfo = lockMs > 0 ? `${Math.round(lockMs / 1000)}s` : 'off';
+  dlog(
+    `EXIT-SIGNAL STOP hard: stream released, keep-alive stopped, mediaSession=paused, pauseLock=${lockInfo} pos=${savedPositionSec.toFixed(1)}s ${keepAliveDebugState()}`
+  );
 };
 
 export const isHardStopped = (): boolean => hardStopped;
 
-export const resume = (): void => {
+export const resume = (reason: string = 'user-play'): void => {
   pausedByUser = false;
   hardStopped = false;
   clearMediaSessionPauseOrigin();
+  clearPauseLock(reason);
+  clearIntentionalPauseMark(playerElement);
   dlog(
-    `MS/player resume ${describeMediaSessionPausePolicy()} ${keepAliveDebugState()} active=${playerElement?.paused ? 'paused' : 'playing'}`
+    `MS/player resume reason=${reason} ${describeMediaSessionPausePolicy()} ${keepAliveDebugState()} active=${playerElement?.paused ? 'paused' : 'playing'}`
   );
   if ('mediaSession' in navigator) {
     navigator.mediaSession.playbackState = 'playing';
@@ -1523,10 +1690,11 @@ export const resume = (): void => {
   }
 };
 
-export const clearManualPauseFlag = (): void => {
+export const clearManualPauseFlag = (reason: string = 'user-play'): void => {
   pausedByUser = false;
   hardStopped = false;
   clearMediaSessionPauseOrigin();
+  clearPauseLock(reason);
 };
 
 export const isManualPause = (): boolean => pausedByUser;
@@ -1576,11 +1744,7 @@ export const ensureActivePlayback = (): void => {
   if (isZombiePlayback(element)) {
     const onPlaySuccess = () => startTrackEndPolling();
     // pause()+play() can unstick Tesla's decoder without discarding the buffer.
-    try {
-      element.pause();
-    } catch {
-      // ignore
-    }
+    pauseElementIntentionally(element);
     beginPlaybackWhenReady(element, activePlayToken, () =>
       attemptElementPlay(element, activePlayToken, 0, onPlaySuccess)
     );
@@ -1596,6 +1760,11 @@ export const ensureActivePlayback = (): void => {
 };
 
 export const restart = (): void => {
+  pausedByUser = false;
+  hardStopped = false;
+  clearMediaSessionPauseOrigin();
+  clearPauseLock('user-restart');
+  clearIntentionalPauseMark(playerElement);
   lastGoodPositionSec = 0;
   pendingSeekSec = null;
   if (playerElement) {
@@ -1645,6 +1814,10 @@ const startTrackEndPolling = (): void => {
   trackEndPollMsCurrent = trackEndPollMs;
 
   const tick = () => {
+    if (pausedByUser) {
+      stopTrackEndPolling();
+      return;
+    }
     const element = getCurrentPlayerElement();
     if (!element || advanceFired) {
       trackEndPollId = window.setTimeout(tick, trackEndPollMsCurrent);
@@ -1683,7 +1856,7 @@ const stopTrackEndPolling = (): void => {
 
 export const runBackgroundPlaybackTick = (): void => {
   const element = getCurrentPlayerElement();
-  if (!element || advanceFired) return;
+  if (!element || advanceFired || pausedByUser || !element.src) return;
 
   ensureAudioKeepAlive();
   maybeWarmStartNext();
@@ -1697,8 +1870,6 @@ export const runBackgroundPlaybackTick = (): void => {
     recoverToSavedPosition(true);
     return;
   }
-
-  if (pausedByUser || !element.src) return;
 
   samplePlaybackProgress(element);
 
@@ -1744,6 +1915,7 @@ export const getPlaybackProgressMs = (): number => {
  * Aggressively re-asserts playback intent so system auto-pause does not stick.
  */
 export const handleBecameHidden = (): void => {
+  lastHiddenAt = Date.now();
   if (pausedByUser) return;
 
   ensureAudioKeepAlive();

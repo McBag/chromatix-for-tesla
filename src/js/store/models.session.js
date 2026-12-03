@@ -650,10 +650,10 @@ const effects = (dispatch) => ({
         // individual migrations. Each one is a no-op once applied, so this is safe to run on every load.
         localStorageState = migrateSessionState(localStorageState, playingState);
         // These flags are in-flight playback signals. A reload must not restore
-        // a stuck prefetch or a pause that belongs to a dead page.
+        // a stuck prefetch; keep a persisted manual/exit pause locked until explicit play.
         localStorageState._adjacentAlbumLoading = false;
         localStorageState._adjacentAlbumPrefetched = false;
-        localStorageState._manualPause = false;
+        localStorageState._manualPause = Boolean(localStorageState._manualPause);
       } catch (error) {
         // browser does not support local storage, or local storage item does not exist
       }

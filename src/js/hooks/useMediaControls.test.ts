@@ -9,6 +9,7 @@ import {
   mediaSessionDuplicatePauseMs,
 } from 'js/services/mediaSessionPauseAction';
 import { defaultMediaSessionPausePolicy, mediaSessionPausePolicy } from 'js/services/mediaSessionPausePolicy';
+import type { PauseSource } from 'js/services/pauseLock';
 
 import useMediaControls from './useMediaControls';
 
@@ -23,18 +24,34 @@ vi.mock('js/debug/audioDebug', () => ({ dlog: vi.fn() }));
 const fake = vi.hoisted(() => ({
   manualPause: false,
   hardStopped: false,
+  pauseSource: null as PauseSource | null,
+  pausedAt: 0,
+  exitLockUntil: 0,
   playIntentAt: 0,
+  suppressed: [] as string[],
 }));
 
 vi.mock('js/services/player', () => ({
   msSincePlayIntent: () => (fake.playIntentAt ? Date.now() - fake.playIntentAt : Infinity),
   isManualPause: () => fake.manualPause,
   isHardStopped: () => fake.hardStopped,
+  getPauseSource: () => fake.pauseSource,
+  msSinceUserPause: () => (fake.manualPause && fake.pausedAt ? Date.now() - fake.pausedAt : Infinity),
+  exitLockRemainingMs: () =>
+    mediaSessionPausePolicy.pauseLockEnabled && fake.manualPause && fake.pauseSource === 'exit'
+      ? Math.max(0, fake.exitLockUntil - Date.now())
+      : 0,
+  logSuppressedPhantomPlay: (trigger: string) => {
+    fake.suppressed.push(trigger);
+  },
   isPlaybackExpected: () => !fake.manualPause,
   isActivePlaybackAudible: () => !fake.manualPause,
   clearManualPauseFlag: () => {
     fake.manualPause = false;
     fake.hardStopped = false;
+    fake.pauseSource = null;
+    fake.pausedAt = 0;
+    fake.exitLockUntil = 0;
   },
   ensureAudioKeepAlive: vi.fn(),
   nudgeActivePlayback: vi.fn(),
@@ -46,7 +63,7 @@ vi.mock('js/services/player', () => ({
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-describe('Testing "useMediaControls" Tesla-bar square taps', () => {
+describe('Testing "useMediaControls" Tesla-bar square taps and pause lock', () => {
   let actionHandlers: Record<string, (() => void) | null>;
   let root: Root;
   let container: HTMLDivElement;
@@ -54,14 +71,25 @@ describe('Testing "useMediaControls" Tesla-bar square taps', () => {
     play: vi.fn(() => {
       fake.manualPause = false;
       fake.hardStopped = false;
+      fake.pauseSource = null;
+      fake.pausedAt = 0;
+      fake.exitLockUntil = 0;
       fake.playIntentAt = Date.now();
     }),
-    pause: vi.fn(() => {
+    pause: vi.fn((source: PauseSource = 'user') => {
       fake.manualPause = true;
+      fake.pauseSource = source;
+      fake.pausedAt = Date.now();
+      fake.exitLockUntil = 0;
     }),
     stop: vi.fn(() => {
       fake.manualPause = true;
       fake.hardStopped = true;
+      fake.pauseSource = 'exit';
+      fake.pausedAt = Date.now();
+      fake.exitLockUntil = mediaSessionPausePolicy.pauseLockEnabled
+        ? Date.now() + mediaSessionPausePolicy.exitPauseLockMinutes * 60_000
+        : 0;
       clearMediaSessionPauseOrigin();
     }),
     prev: vi.fn(),
@@ -79,7 +107,15 @@ describe('Testing "useMediaControls" Tesla-bar square taps', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-12-03T10:00:00Z'));
-    Object.assign(fake, { manualPause: false, hardStopped: false, playIntentAt: 0 });
+    Object.assign(fake, {
+      manualPause: false,
+      hardStopped: false,
+      pauseSource: null,
+      pausedAt: 0,
+      exitLockUntil: 0,
+      playIntentAt: 0,
+      suppressed: [],
+    });
     Object.assign(mediaSessionPausePolicy, defaultMediaSessionPausePolicy);
     clearMediaSessionPauseOrigin();
     vi.clearAllMocks();
@@ -108,6 +144,7 @@ describe('Testing "useMediaControls" Tesla-bar square taps', () => {
   test('a single tap pauses immediately, without waiting for the double-tap window', () => {
     tap();
     expect(handlers.pause).toHaveBeenCalledTimes(1);
+    expect(handlers.pause).toHaveBeenCalledWith('media-session');
     expect(handlers.stop).not.toHaveBeenCalled();
     expect(handlers.play).not.toHaveBeenCalled();
   });
@@ -144,7 +181,7 @@ describe('Testing "useMediaControls" Tesla-bar square taps', () => {
     expect(handlers.stop).not.toHaveBeenCalled();
   });
 
-  test('a quick double tap hard-stops and never resumes in between', () => {
+  test('a quick double tap hard-stops (exit-signal) and never resumes in between', () => {
     tap();
     wait(350);
     tap();
@@ -152,38 +189,105 @@ describe('Testing "useMediaControls" Tesla-bar square taps', () => {
     expect(handlers.stop).toHaveBeenCalledTimes(1);
     expect(handlers.play).not.toHaveBeenCalled();
     expect(fake.hardStopped).toBe(true);
+    expect(fake.pauseSource).toBe('exit');
   });
 
-  test('a late duplicate after the hard stop does not resume or stop again', () => {
+  test('phantom Media Session play and track-skip events are suppressed while paused', () => {
+    // Manual in-app pause
+    handlers.pause('user');
+    wait(15_000);
+
+    actionHandlers.play?.();
+    actionHandlers.nexttrack?.();
+    actionHandlers.previoustrack?.();
+
+    expect(handlers.play).not.toHaveBeenCalled();
+    expect(handlers.next).not.toHaveBeenCalled();
+    expect(handlers.prev).not.toHaveBeenCalled();
+    expect(fake.manualPause).toBe(true);
+    expect(fake.suppressed).toEqual(['ms-play', 'ms-nexttrack', 'ms-previoustrack']);
+  });
+
+  test('phantom Media Session play after Grok/external pause is suppressed', () => {
+    handlers.pause('external');
+    wait(30_000);
+
+    actionHandlers.play?.();
+    tap();
+
+    expect(handlers.play).not.toHaveBeenCalled();
+    expect(fake.manualPause).toBe(true);
+    expect(fake.suppressed).toContain('ms-play');
+  });
+
+  test('during the 2-minute exit lock, both ms-play and ms-pause are suppressed; after expiry a single tap resumes', () => {
     tap();
     wait(350);
     tap();
+    expect(handlers.stop).toHaveBeenCalledTimes(1);
+
+    // 100 ms, 30 s, 119 s after exit signal -> all suppressed
     wait(100);
     tap();
-    wait(2000);
-    tap();
-    expect(handlers.stop).toHaveBeenCalledTimes(1);
-    expect(handlers.play).not.toHaveBeenCalled();
-  });
-
-  test('Play after a hard stop starts playback, then the square pauses again', () => {
-    tap();
-    wait(350);
-    tap();
-    expect(handlers.stop).toHaveBeenCalledTimes(1);
-
-    wait(3000);
+    wait(30_000);
     actionHandlers.play?.();
+    tap();
+    wait(89_000);
+    actionHandlers.play?.();
+    expect(handlers.play).not.toHaveBeenCalled();
+    expect(fake.hardStopped).toBe(true);
+
+    // After 2-minute lock expires -> single tap on square (pause or play) resumes immediately
+    wait(2_000);
+    tap();
     expect(handlers.play).toHaveBeenCalledTimes(1);
     expect(fake.manualPause).toBe(false);
     expect(fake.hardStopped).toBe(false);
 
+    // Next tap pauses again as normal
     wait(2500);
     tap();
     expect(handlers.pause).toHaveBeenCalledTimes(2);
-    wait(1500);
+  });
+
+  test('after exit lock expires, Media Session play also resumes on single tap unless strict mode is active', () => {
     tap();
-    expect(handlers.play).toHaveBeenCalledTimes(2);
+    wait(350);
+    tap();
+    expect(handlers.stop).toHaveBeenCalledTimes(1);
+
+    // Wait past the 2-minute exit lock
+    wait(125_000);
+    actionHandlers.play?.();
+    expect(handlers.play).toHaveBeenCalledTimes(1);
+    expect(fake.manualPause).toBe(false);
+    expect(fake.hardStopped).toBe(false);
+  });
+
+  test('in strict mode (?pauseLock=strict), Media Session play and pause remain suppressed even after exit lock expires', () => {
+    mediaSessionPausePolicy.allowMediaSessionResumeAfterExitLock = false;
+    tap();
+    wait(350);
+    tap();
+
+    wait(180_000);
+    actionHandlers.play?.();
+    tap();
+
+    expect(handlers.play).not.toHaveBeenCalled();
+    expect(fake.hardStopped).toBe(true);
+  });
+
+  test('with ?pauseLock=0, Media Session play resumes immediately even while paused', () => {
+    mediaSessionPausePolicy.pauseLockEnabled = false;
+    tap();
+    wait(350);
+    tap();
+    wait(3000);
+
+    actionHandlers.play?.();
+    expect(handlers.play).toHaveBeenCalledTimes(1);
+    expect(fake.manualPause).toBe(false);
   });
 
   test('with the hard stop switched off, a quick second tap is only debounced', () => {

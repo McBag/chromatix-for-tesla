@@ -25,7 +25,9 @@ This fork is maintained for the Tesla in-car browser (split pane, background tab
 - A near-silent keep-alive (Web Audio oscillator plus a looping silent `<audio>` element) holds Tesla media focus.
 - Pause and seek restore the same position after a stall or a dropped connection. Keep-alive does not auto-resume a track the user paused.
 - **2 second Media Session pause guard** (`playIntentPauseGuardMs`): the car often sends a spurious `pause` within ~30 ms after playback resumes from another source; that pause is ignored.
-- **Stop / resume from the Tesla media bar is verified working** in the car: the first tap on the centre square pauses and keeps the card; a second tap resumes. There is no play triangle — that is a Tesla limitation (the silent keep-alive stays playing so the card is not dropped after a stop or a Grok call). A 600 ms debounce ignores the duplicate pause from the same tap, so one tap cannot pause and immediately resume. This toggle applies only when the pause came from the Tesla bar, not from the in-app pause button. A quick double tap (second tap within about 0.2–0.7 s) stops playback hard and releases the stream; the Stop button next to Play/Pause does the same, and Play then starts the song again from where it stopped.
+- **Stop / resume from the Tesla media bar is verified working** in the car: the first tap on the centre square pauses and keeps the card; a second tap resumes. There is no play triangle — that is a Tesla limitation (the silent keep-alive stays playing so the card is not dropped after a stop or a Grok call). A 600 ms debounce ignores the duplicate pause from the same tap, so one tap cannot pause and immediately resume. This toggle applies only when the pause came from the Tesla bar, not from the in-app pause button.
+- **Persistent pause lock & external pauses (Grok/OS):** manual pauses, Tesla-bar pauses, external pauses (when the car/Grok pauses `<audio>` outside the 4 s tab-minimize grace window), and exit signals engage a persistent pause lock (`pauseLock.ts`, stored in `localStorage`). While locked, unsolicited Media Session `play`/skip/seek events, direct `<audio> play`/`playing` restarts, `ended`/auto-next, `visibilitychange`/`pageshow`/`focus`/`online` hooks, and keep-alive recovery are suppressed and logged as `PHANTOM PLAY suppressed`.
+- **Exit signal (double tap / Stop button) & return:** a quick double tap on the Tesla centre square (0.2–0.7 s) or the ControlBar Stop button triggers an `EXIT-SIGNAL` hard stop: it releases the audio stream, stops the silent keep-alive completely, keeps Media Session metadata with `playbackState = 'paused'`, preserves queue/position/volume/shuffle/repeat (flushed synchronously to `localStorage`), and arms a timed exit lock (default 2 minutes, `?pauseLockMin=2`). During that lock window, vehicle/Bluetooth Media Session events are ignored (in-page Play still works immediately). Once the lock expires, a single tap on the Tesla square or Play button resumes immediately at the saved position — even after a page reload or tab discard (reloaded pages stay paused without auto-play). Known limit: whether Tesla keeps the media card visible without the silent keep-alive running depends on vehicle firmware; if the card disappears, resume via the in-page Play button (all state is preserved).
 - Adjacent-album autoplay (default: continue to the older album by release year) and queue-insert of that album.
 
 ### Library pages and media card
@@ -45,6 +47,10 @@ The opt-in overlay lives permanently on `main`. It is hidden unless enabled:
 - `?msSilent=0` — pause the silent keep-alive during a held pause (experiment; the card may disappear after a Grok call or a stop)
 - `?msHold=0` — tear down keep-alive on pause
 - `?msStop=1` — register Media Session `stop` as a session-preserving pause (may change the car's centre icon)
+- `?msHardStop=0` — disable the quick double-tap hard stop (revert to debounce only)
+- `?pauseLock=0` — disable the persistent pause lock and external-pause locking (debug/rollback switch; default `1`)
+- `?pauseLock=strict` (or `?pauseLockStrict=1`) — keep Media Session play/pause blocked even after the exit lock expires (in-page Play only)
+- `?pauseLockMin=2` — timed exit-signal lock duration in minutes (`0`–`60`, default `2`)
 
 ### Hosting and branches
 

@@ -59,6 +59,28 @@ const saveData = (): void => {
   }, saveDataDebounce);
 };
 
+/** Flush pending localStorage writes immediately (used on pause, stop/exit, and tab hide). */
+export const flushStorePersistence = (): void => {
+  clearTimeout(saveDataTimeout);
+  saveDataTimeout = undefined;
+  try {
+    savePersistentData();
+    saveSessionData();
+  } catch {
+    // browser does not support local storage
+  }
+};
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', flushStorePersistence);
+  window.addEventListener('beforeunload', flushStorePersistence);
+}
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) flushStorePersistence();
+  });
+}
+
 // actually save the data
 
 let persistentString: string | null = null;

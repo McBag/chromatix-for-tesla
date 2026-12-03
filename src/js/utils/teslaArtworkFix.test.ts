@@ -1,3 +1,4 @@
+import { clearPauseLock, engagePauseLock } from 'js/services/pauseLock';
 import { formatMediaSessionArtist, formatMediaSessionTitle, teslaSetMetadataFromTrack } from './teslaArtworkFix';
 
 describe('Testing "formatMediaSessionTitle" function', () => {
@@ -140,5 +141,18 @@ describe('Testing "teslaSetMetadataFromTrack" function', () => {
     expect(navigator.mediaSession.metadata?.title).toBe('Into the Painted Grey');
     expect(navigator.mediaSession.metadata?.artwork).toHaveLength(1);
     expect(navigator.mediaSession.metadata?.artwork[0].src).toBe('https://example/thumb-680.jpg');
+  });
+
+  test('Keeps playbackState paused when the pause lock is active', () => {
+    engagePauseLock('user');
+    teslaSetMetadataFromTrack({
+      title: 'Hungry for Life',
+      artist: 'April Art',
+      album: 'Fairground',
+    });
+
+    expect(navigator.mediaSession.metadata?.title).toBe('Hungry for Life');
+    expect(navigator.mediaSession.playbackState).toBe('paused');
+    clearPauseLock('test-cleanup');
   });
 });

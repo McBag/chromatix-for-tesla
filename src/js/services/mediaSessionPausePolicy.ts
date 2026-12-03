@@ -18,6 +18,24 @@ export type MediaSessionPausePolicy = {
    * stream instead of being ignored. A later single tap still resumes.
    */
   hardStopOnMediaSessionDoubleTap: boolean;
+  /**
+   * Lock playback after any manual, Tesla-bar, or external (Grok / audio-focus) pause so
+   * unsolicited Media Session `play`, direct `<audio>` resume, or visibility/focus events
+   * cannot start playback without an explicit user action. Disable with `?pauseLock=0`.
+   */
+  pauseLockEnabled: boolean;
+  /**
+   * Timed lock window (in minutes) attached to the double-tap / Stop exit signal.
+   * During this window all Media Session taps are blocked; only an explicit in-page Play
+   * unlocks early. Configure with `?pauseLockMin=2` (`0` disables the timer).
+   */
+  exitPauseLockMinutes: number;
+  /**
+   * After the exit-signal timed lock expires, allow a single tap on the Tesla media card
+   * (`play` or `pause`) to reload and resume at the saved position (symmetric exit/return
+   * flow). Set false via `?pauseLock=strict` or `?pauseLockStrict=1` for in-page Play only.
+   */
+  allowMediaSessionResumeAfterExitLock: boolean;
 };
 
 export const defaultMediaSessionPausePolicy: MediaSessionPausePolicy = {
@@ -25,6 +43,9 @@ export const defaultMediaSessionPausePolicy: MediaSessionPausePolicy = {
   keepSilentKeepAlivePlayingOnPause: true,
   registerMediaSessionStopAsPause: false,
   hardStopOnMediaSessionDoubleTap: true,
+  pauseLockEnabled: true,
+  exitPauseLockMinutes: 2,
+  allowMediaSessionResumeAfterExitLock: true,
 };
 
 export const mediaSessionPausePolicy: MediaSessionPausePolicy = {
@@ -34,14 +55,24 @@ export const mediaSessionPausePolicy: MediaSessionPausePolicy = {
 const STORAGE_KEY = 'chromatix_debug_ms_policy_v3';
 const DEBUG_FLAG_KEY = 'chromatix_debug';
 
-const searchKeyMap = {
+const searchBoolKeyMap = {
   msHold: 'keepMediaSessionOnManualPause',
   msSilent: 'keepSilentKeepAlivePlayingOnPause',
   msStop: 'registerMediaSessionStopAsPause',
   msHardStop: 'hardStopOnMediaSessionDoubleTap',
 } as const;
 
+type BoolPolicyKey = (typeof searchBoolKeyMap)[keyof typeof searchBoolKeyMap];
 type PolicyKey = keyof MediaSessionPausePolicy;
+
+const MAX_EXIT_PAUSE_LOCK_MINUTES = 60;
+
+const parseExitLockMinutes = (value: string | null): number | undefined => {
+  if (value == null || value.trim() === '') return undefined;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed < 0) return undefined;
+  return Math.min(parsed, MAX_EXIT_PAUSE_LOCK_MINUTES);
+};
 
 const listeners = new Set<() => void>();
 
@@ -78,10 +109,30 @@ export const parseMediaSessionPausePolicySearch = (search: string): Partial<Medi
   const query = search.startsWith('?') ? search.slice(1) : search;
   const params = new URLSearchParams(query);
   const patch: Partial<MediaSessionPausePolicy> = {};
-  (Object.entries(searchKeyMap) as [keyof typeof searchKeyMap, PolicyKey][]).forEach(([param, key]) => {
+  (Object.entries(searchBoolKeyMap) as [keyof typeof searchBoolKeyMap, BoolPolicyKey][]).forEach(([param, key]) => {
     const parsed = parseBool(params.get(param));
     if (parsed !== undefined) patch[key] = parsed;
   });
+
+  const pauseLockParam = params.get('pauseLock');
+  if (pauseLockParam === 'strict') {
+    patch.pauseLockEnabled = true;
+    patch.allowMediaSessionResumeAfterExitLock = false;
+  } else {
+    const parsedPauseLock = parseBool(pauseLockParam);
+    if (parsedPauseLock !== undefined) patch.pauseLockEnabled = parsedPauseLock;
+  }
+
+  const parsedStrict = parseBool(params.get('pauseLockStrict'));
+  if (parsedStrict !== undefined) {
+    patch.allowMediaSessionResumeAfterExitLock = !parsedStrict;
+  }
+
+  const parsedMinutes = parseExitLockMinutes(params.get('pauseLockMin'));
+  if (parsedMinutes !== undefined) {
+    patch.exitPauseLockMinutes = parsedMinutes;
+  }
+
   return patch;
 };
 
@@ -93,7 +144,14 @@ const readStoredPolicy = (): Partial<MediaSessionPausePolicy> => {
     const parsed = JSON.parse(raw) as Partial<MediaSessionPausePolicy>;
     const patch: Partial<MediaSessionPausePolicy> = {};
     (Object.keys(defaultMediaSessionPausePolicy) as PolicyKey[]).forEach((key) => {
-      if (typeof parsed[key] === 'boolean') patch[key] = parsed[key];
+      if (key === 'exitPauseLockMinutes') {
+        const val = parsed[key];
+        if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+          patch.exitPauseLockMinutes = Math.min(val, MAX_EXIT_PAUSE_LOCK_MINUTES);
+        }
+      } else if (typeof parsed[key] === 'boolean') {
+        patch[key] = parsed[key];
+      }
     });
     return patch;
   } catch {
@@ -111,7 +169,7 @@ const persistPolicy = (): void => {
 };
 
 export const describeMediaSessionPausePolicy = (policy: MediaSessionPausePolicy = mediaSessionPausePolicy): string =>
-  `hold=${policy.keepMediaSessionOnManualPause ? 1 : 0} silentPlaying=${policy.keepSilentKeepAlivePlayingOnPause ? 1 : 0} stopAsPause=${policy.registerMediaSessionStopAsPause ? 1 : 0} hardStop=${policy.hardStopOnMediaSessionDoubleTap ? 1 : 0}`;
+  `hold=${policy.keepMediaSessionOnManualPause ? 1 : 0} silentPlaying=${policy.keepSilentKeepAlivePlayingOnPause ? 1 : 0} stopAsPause=${policy.registerMediaSessionStopAsPause ? 1 : 0} hardStop=${policy.hardStopOnMediaSessionDoubleTap ? 1 : 0} pauseLock=${policy.pauseLockEnabled ? 1 : 0} lockMin=${policy.exitPauseLockMinutes} exitTapResume=${policy.allowMediaSessionResumeAfterExitLock ? 1 : 0}`;
 
 export const setMediaSessionPausePolicy = (patch: Partial<MediaSessionPausePolicy>): void => {
   Object.assign(mediaSessionPausePolicy, patch);

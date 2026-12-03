@@ -16,7 +16,7 @@ import {
 } from 'js/utils';
 import * as playerX from 'js/services/player';
 import * as bridge from 'js/services/bridge';
-import store from 'js/store/store';
+import store, { flushStorePersistence } from 'js/store/store';
 
 // ======================================================================
 // STATE
@@ -231,13 +231,23 @@ const effects = (dispatch) => ({
       onEnded,
       onError: dispatch.playerModel.playerError,
     });
+    playerX.hydratePauseLockState();
+    if (playerX.isManualPause()) {
+      dispatch.sessionModel.setSessionState({ _manualPause: true });
+    }
     playerX.setTrackEndedCallback(() => dispatch.playerModel.playerAutoNext());
+    playerX.setExternalPauseCallback(() => dispatch.playerModel.playerExternalPause());
     dispatch.playerModel.setPlayerState({
       playerInited: true,
     });
 
-    // handle quit — unload so streams do not linger after navigation away
+    // handle quit — save live progress and unload so streams do not linger after navigation away
     window.addEventListener('beforeunload', () => {
+      const liveProgress = playerX.getPlaybackProgressMs();
+      if (liveProgress > 0) {
+        dispatch.sessionModel.setPlayingTrackProgress(liveProgress);
+      }
+      flushStorePersistence();
       dispatch.playerModel.playerLogQuit();
       playerX.unload();
     });
@@ -369,15 +379,17 @@ const effects = (dispatch) => ({
     // Recover during cold-load gaps as well (playerPlaying may already be true
     // while playerTrackLoaded flickers), so background auto-next does not die.
     if (playerTrackLoaded || playerPlaying) {
+      // Never auto-advance or retry playback while paused — flag the error and wait for resume.
+      if (manualPause || playerX.isManualPause()) {
+        dispatch.playerModel.setPlayerState({
+          playerTrackError: true,
+        });
+        return;
+      }
+
       // Flaky connections should resume the same song at the same position —
       // never skip just because a segment failed to fetch.
       if (isTransient) {
-        if (manualPause) {
-          dispatch.playerModel.setPlayerState({
-            playerTrackError: true,
-          });
-          return;
-        }
         dispatch.playerModel.playerRecoverPlayback();
         return;
       }
@@ -813,12 +825,12 @@ const effects = (dispatch) => ({
         });
         playerX.setAdvanceLatchKey(`${index}:${playingTrackKeys[index]}`);
         if (play) {
-          playerX.clearManualPauseFlag();
-          teslaSetMetadataFromTrack(currentTrack);
+          playerX.clearManualPauseFlag('load-index');
         } else {
-          playerX.setManualPause(true);
+          playerX.setManualPause(true, 'init');
         }
-        const trackLoaded = playerX.loadTrack(trackWithDash, progress, play);
+        teslaSetMetadataFromTrack(currentTrack);
+        const trackLoaded = playerX.loadTrack(trackWithDash, progress, play, 'init');
         if (!trackLoaded) {
           dispatch.playerModel.setPlayerState({
             playerPlaying: false,
@@ -869,8 +881,9 @@ const effects = (dispatch) => ({
 
   playerResume(payload, rootState) {
     // console.log('%c--- playerResume ---', 'color:#5c16b1');
+    const resumeReason = typeof payload === 'string' ? payload : 'user-play';
     dispatch.sessionModel.setSessionState({ _manualPause: false });
-    playerX.clearManualPauseFlag();
+    playerX.clearManualPauseFlag(resumeReason);
     const playerTrackError = rootState.playerModel.playerTrackError;
     const playingTrackIndex = rootState.sessionModel.playingTrackIndex;
     const liveProgress = playerX.getPlaybackProgressMs();
@@ -889,7 +902,7 @@ const effects = (dispatch) => ({
       if (lostSource) {
         dispatch.playerModel.playerLoadIndex({ index: playingTrackIndex, play: true, progress });
       } else {
-        playerX.resume();
+        playerX.resume(resumeReason);
         playerX.nudgeActivePlayback();
       }
       dispatch.playerModel.setPlayerState({
@@ -918,17 +931,20 @@ const effects = (dispatch) => ({
       const playingTrackList = rootState.sessionModel.playingTrackList;
       const currentTrack = playingTrackList[playingTrackKeys[playingTrackIndex]];
       bridge.logPlaybackProgress(currentTrack, payload);
+    } else {
+      flushStorePersistence();
     }
   },
 
   playerPause(payload, rootState) {
     // console.log('%c--- playerPause ---', 'color:#5c16b1');
+    const pauseSource = typeof payload === 'string' ? payload : 'user';
     const liveProgress = playerX.getPlaybackProgressMs();
     if (liveProgress > 0) {
       dispatch.sessionModel.setPlayingTrackProgress(liveProgress);
     }
     dispatch.sessionModel.setSessionState({ _manualPause: true });
-    playerX.pause();
+    playerX.pause(pauseSource);
     // log playback state to server
     if (rootState.playerModel.playerPlaying) {
       dispatch.playerModel.setPlayerState({
@@ -943,9 +959,35 @@ const effects = (dispatch) => ({
       bridge.logPlaybackPause(currentTrack, playingTrackProgress);
       analyticsEvent(toUpperFirst(currentService) + ' / Music / Pause');
     }
+    flushStorePersistence();
   },
 
-  // Tesla: hard stop releases the stream; queue and position stay so Play reloads the track.
+  // Sync Redux when the vehicle/browser pauses the <audio> element externally
+  // (e.g. Grok voice assistant, phone call, audio focus loss).
+  playerExternalPause(payload, rootState) {
+    const liveProgress = playerX.getPlaybackProgressMs();
+    if (liveProgress > 0) {
+      dispatch.sessionModel.setPlayingTrackProgress(liveProgress);
+    }
+    dispatch.sessionModel.setSessionState({ _manualPause: true });
+    if (rootState.playerModel.playerPlaying) {
+      dispatch.playerModel.setPlayerState({
+        playerPlaying: false,
+      });
+      const playingTrackIndex = rootState.sessionModel.playingTrackIndex;
+      const playingTrackKeys = rootState.sessionModel.playingTrackKeys;
+      const playingTrackList = rootState.sessionModel.playingTrackList;
+      const currentTrack = playingTrackList?.[playingTrackKeys?.[playingTrackIndex]];
+      if (currentTrack) {
+        const playingTrackProgress = liveProgress > 0 ? liveProgress : rootState.sessionModel.playingTrackProgress;
+        bridge.logPlaybackPause(currentTrack, playingTrackProgress);
+      }
+    }
+    flushStorePersistence();
+  },
+
+  // Tesla: hard stop / exit signal releases the stream and keep-alive; queue and position stay
+  // persisted so Play (or a single tap after the exit lock expires) reloads the track immediately.
   playerStop(payload, rootState) {
     const liveProgress = playerX.getPlaybackProgressMs();
     if (liveProgress > 0) {
@@ -967,10 +1009,13 @@ const effects = (dispatch) => ({
       bridge.logPlaybackPause(currentTrack, progress);
       analyticsEvent(toUpperFirst(currentService) + ' / Music / Stop');
     }
+    flushStorePersistence();
   },
 
   playerRestart(payload, rootState) {
     // console.log('%c--- playerRestart ---', 'color:#5c16b1');
+    dispatch.sessionModel.setSessionState({ _manualPause: false });
+    playerX.clearManualPauseFlag('user-restart');
     playerX.restart();
     dispatch.playerModel.setPlayerState({
       playerPlaying: true,
@@ -1252,6 +1297,10 @@ const effects = (dispatch) => ({
   },
 
   playerAutoNext(payload, rootState) {
+    if (rootState.sessionModel._manualPause || playerX.isManualPause()) {
+      playerX.logSuppressedPhantomPlay('store-auto-next');
+      return;
+    }
     const playingTrackIndex = rootState.sessionModel.playingTrackIndex;
     const playingTrackCount = rootState.sessionModel.playingTrackCount;
     const playingRepeatOnce = rootState.sessionModel.playingRepeatOnce;
@@ -1419,6 +1468,11 @@ const effects = (dispatch) => ({
    * and playback can advance with playerNext.
    */
   async playerLoadAdjacentAlbum(payload, rootState) {
+    if (rootState.sessionModel._manualPause || playerX.isManualPause()) {
+      dispatch.sessionModel.setSessionState({ _adjacentAlbumLoading: false });
+      playerX.logSuppressedPhantomPlay('store-adjacent-album');
+      return;
+    }
     const attempt = typeof payload === 'object' && payload?.attempt != null ? payload.attempt : 0;
     const libraryId = rootState.sessionModel.playingLibraryId || rootState.sessionModel.currentLibrary?.libraryId;
     const playingTrackList = rootState.sessionModel.playingTrackList;
@@ -1466,6 +1520,12 @@ const effects = (dispatch) => ({
         step,
       });
 
+      if (store.getState().sessionModel._manualPause || playerX.isManualPause()) {
+        dispatch.sessionModel.setSessionState({ _adjacentAlbumLoading: false });
+        playerX.logSuppressedPhantomPlay('store-adjacent-album', 'after=resolve');
+        return;
+      }
+
       if (!adjacentAlbum) {
         dispatch.sessionModel.setSessionState({ _adjacentAlbumLoading: false });
         // Retry a few times — artist discography may still be loading on Tesla.
@@ -1484,6 +1544,12 @@ const effects = (dispatch) => ({
       holdMediaFocus();
       // Append to queue so the Queue panel shows tracks; then start the next index.
       await dispatch.playerModel.addAlbumToQueue({ albumId: adjacentAlbum.albumId });
+
+      if (store.getState().sessionModel._manualPause || playerX.isManualPause()) {
+        dispatch.sessionModel.setSessionState({ _adjacentAlbumLoading: false });
+        playerX.logSuppressedPhantomPlay('store-adjacent-album', 'after=queue');
+        return;
+      }
 
       dispatch.sessionModel.setSessionState({
         _adjacentAlbumLoading: false,
