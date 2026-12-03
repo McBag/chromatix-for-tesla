@@ -945,6 +945,30 @@ const effects = (dispatch) => ({
     }
   },
 
+  // Tesla: hard stop releases the stream; queue and position stay so Play reloads the track.
+  playerStop(payload, rootState) {
+    const liveProgress = playerX.getPlaybackProgressMs();
+    if (liveProgress > 0) {
+      dispatch.sessionModel.setPlayingTrackProgress(liveProgress);
+    }
+    dispatch.sessionModel.setSessionState({ _manualPause: true });
+    playerX.hardStop();
+    dispatch.playerModel.setPlayerState({
+      playerPlaying: false,
+      playerLoading: false,
+    });
+    const currentService = rootState.appModel.currentService;
+    const playingTrackIndex = rootState.sessionModel.playingTrackIndex;
+    const playingTrackKeys = rootState.sessionModel.playingTrackKeys;
+    const playingTrackList = rootState.sessionModel.playingTrackList;
+    const currentTrack = playingTrackList?.[playingTrackKeys?.[playingTrackIndex]];
+    if (currentTrack) {
+      const progress = liveProgress > 0 ? liveProgress : rootState.sessionModel.playingTrackProgress;
+      bridge.logPlaybackPause(currentTrack, progress);
+      analyticsEvent(toUpperFirst(currentService) + ' / Music / Stop');
+    }
+  },
+
   playerRestart(payload, rootState) {
     // console.log('%c--- playerRestart ---', 'color:#5c16b1');
     playerX.restart();

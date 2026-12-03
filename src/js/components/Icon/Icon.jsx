@@ -105,6 +105,7 @@ import SkipForwardIcon from './icons/general-compressed/skip-forward.svg?react';
 import StarEmptyIcon from './icons/general-original/star-empty.svg?react';
 import StarFullIcon from './icons/general-original/star-full.svg?react';
 import StarHalfIcon from './icons/general-original/star-half.svg?react';
+import StopFilledIcon from './icons/general-compressed/stop-filled.svg?react';
 import VanishedCircleIcon from './icons/general-compressed/vanished-circle.svg?react';
 // import VolDownIcon from './icons/general-compressed/vol-down.svg?react';
 import VolHighIcon from './icons/general-compressed/vol-high.svg?react';
@@ -229,6 +230,7 @@ export const generalIcons = {
   StarEmptyIcon,
   StarFullIcon,
   StarHalfIcon,
+  StopFilledIcon,
   VanishedCircleIcon,
   // VolDownIcon,
   VolHighIcon,

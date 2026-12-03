@@ -689,6 +689,63 @@ describe('Player Service', () => {
       expect(navigator.mediaSession.playbackState).toBe('paused');
     });
 
+    test('hard stop after a held pause releases the stream and the silent keep-alive', async () => {
+      const silent = silentEl();
+      player.pause();
+      expect(silent!.paused).toBe(false);
+
+      player.hardStop();
+
+      expect(player.isHardStopped()).toBe(true);
+      expect(player.isManualPause()).toBe(true);
+      expect(elementA().paused).toBe(true);
+      expect(elementA().src).toBe('');
+      expect(silent!.src).toBe('');
+      expect(silent!.paused).toBe(true);
+      expect(lastCtx?.state).toBe('closed');
+      expect(navigator.mediaSession.playbackState).toBe('none');
+    });
+
+    test('keep-alive and Media Session re-asserts stay off while hard-stopped', async () => {
+      player.hardStop();
+      const ctxAfterStop = lastCtx;
+      const loopsAfterStop = createdElements.filter((el) => el.loop).length;
+
+      player.ensureAudioKeepAlive();
+      player.syncHiddenMediaSession(10, 200);
+      player.setManualPause(true);
+      player.pause();
+
+      expect(lastCtx).toBe(ctxAfterStop);
+      expect(lastCtx?.state).toBe('closed');
+      expect(createdElements.filter((el) => el.loop && el.src).length).toBe(0);
+      expect(createdElements.filter((el) => el.loop).length).toBe(loopsAfterStop);
+      expect(navigator.mediaSession.playbackState).toBe('none');
+      expect(player.isHardStopped()).toBe(true);
+    });
+
+    test('play after a hard stop reloads the track and restarts the keep-alive', async () => {
+      player.hardStop();
+      player.clearManualPauseFlag();
+      player.loadTrack('http://example.com/track1.mp3', 42000, true, 200000);
+      await Promise.resolve();
+
+      expect(player.isHardStopped()).toBe(false);
+      expect(player.isManualPause()).toBe(false);
+      expect(elementA().src).toBe('http://example.com/track1.mp3');
+      expect(elementA().currentTime).toBe(42);
+      expect(navigator.mediaSession.playbackState).toBe('playing');
+      expect(lastCtx?.state).toBe('running');
+      const newSilent = createdElements.filter((el) => el.loop).at(-1);
+      expect(newSilent?.src).toBeTruthy();
+      expect(newSilent?.paused).toBe(false);
+
+      player.pause();
+      expect(player.isManualPause()).toBe(true);
+      expect(newSilent?.paused).toBe(false);
+      expect(navigator.mediaSession.playbackState).toBe('paused');
+    });
+
     test('legacy teardown still closes keep-alive when the hold flag is off', async () => {
       player.mediaSessionPausePolicy.keepMediaSessionOnManualPause = false;
       const silent = silentEl();

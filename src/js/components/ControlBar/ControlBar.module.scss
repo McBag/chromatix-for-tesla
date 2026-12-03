@@ -269,6 +269,7 @@ button.queue,
 button.repeat,
 button.rewind,
 button.shuffle,
+button.stop,
 button.volume,
 span.settings,
 .offline {
@@ -372,6 +373,10 @@ button.forward {
 button.shuffle,
 button.repeat {
   padding: 11px;
+}
+
+button.stop {
+  padding: 13px;
 }
 
 button.expand {

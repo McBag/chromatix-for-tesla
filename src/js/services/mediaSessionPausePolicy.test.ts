@@ -18,7 +18,14 @@ describe('mediaSessionPausePolicy', () => {
     applyMediaSessionPausePolicyFromSearch('');
     expect(mediaSessionPausePolicy).toEqual(defaultMediaSessionPausePolicy);
     expect(mediaSessionPausePolicy.keepSilentKeepAlivePlayingOnPause).toBe(true);
-    expect(describeMediaSessionPausePolicy()).toBe('hold=1 silentPlaying=1 stopAsPause=0');
+    expect(mediaSessionPausePolicy.hardStopOnMediaSessionDoubleTap).toBe(true);
+    expect(describeMediaSessionPausePolicy()).toBe('hold=1 silentPlaying=1 stopAsPause=0 hardStop=1');
+  });
+
+  test('?msHardStop=0 switches the double-tap hard stop off', () => {
+    expect(parseMediaSessionPausePolicySearch('?msHardStop=0')).toEqual({
+      hardStopOnMediaSessionDoubleTap: false,
+    });
   });
 
   test('parses debug URL flags', () => {
@@ -42,7 +49,7 @@ describe('mediaSessionPausePolicy', () => {
     expect(mediaSessionPausePolicy.keepSilentKeepAlivePlayingOnPause).toBe(true);
     expect(mediaSessionPausePolicy.registerMediaSessionStopAsPause).toBe(true);
     expect(seen.length).toBeGreaterThanOrEqual(1);
-    expect(seen.at(-1)).toBe('hold=1 silentPlaying=1 stopAsPause=1');
+    expect(seen.at(-1)).toBe('hold=1 silentPlaying=1 stopAsPause=1 hardStop=1');
     unsubscribe();
   });
 });

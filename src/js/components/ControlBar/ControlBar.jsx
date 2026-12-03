@@ -181,6 +181,7 @@ export const PrimaryControls = ({ fullPageMode }) => {
         !isDisabled && (!playerPlaying ? dispatch.playerModel.playerResume() : dispatch.playerModel.playerPause()),
       play: () => !isDisabled && dispatch.playerModel.playerResume(),
       pause: () => !isDisabled && dispatch.playerModel.playerPause(),
+      stop: () => !isDisabled && dispatch.playerModel.playerStop(),
       prev: () => !isDisabled && dispatch.playerModel.playerPrev(),
       next: () => !isDisabled && dispatch.playerModel.playerNext(),
     }),
@@ -235,6 +236,16 @@ export const PrimaryControls = ({ fullPageMode }) => {
           {playerLoading && <div className={style.loading}></div>}
         </button>
       )}
+      <button
+        type="button"
+        className={style.stop}
+        onClick={dispatch.playerModel.playerStop}
+        disabled={isDisabled}
+        aria-label="Stop"
+        title="Stop"
+      >
+        <Icon icon="StopFilledIcon" cover />
+      </button>
       <button type="button" className={style.forward} onClick={dispatch.playerModel.playerNext} disabled={isDisabled}>
         <Icon icon="FastForwardIcon" cover stroke />
       </button>

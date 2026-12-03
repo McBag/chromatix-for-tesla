@@ -63,6 +63,8 @@ let hiddenLoadRecoveryId: number | null = null;
 let hiddenLoadRecoveryTimeoutId: number | null = null;
 let hiddenLoadRecoveryToken = 0;
 let pausedByUser = false;
+// Set by hardStop(); blocks keep-alive and Media Session re-asserts until the next play.
+let hardStopped = false;
 let activePlayToken = 0;
 let onTrackEndedCallback: (() => void) | null = null;
 let advanceFired = false;
@@ -750,7 +752,7 @@ const holdAudioKeepAliveForPause = (): void => {
 };
 
 export const ensureAudioKeepAlive = (): void => {
-  if (typeof window === 'undefined') return;
+  if (typeof window === 'undefined' || hardStopped) return;
   if (pausedByUser && !shouldHoldKeepAliveWhilePaused()) return;
 
   ensureWebAudioKeepAlive();
@@ -1158,7 +1160,7 @@ const applyMediaSessionPosition = (
 };
 
 export const syncHiddenMediaSession = (positionSec?: number, durationSec?: number): void => {
-  if (!('mediaSession' in navigator)) return;
+  if (!('mediaSession' in navigator) || hardStopped) return;
   if (pausedByUser) {
     if (!mediaSessionPausePolicy.keepMediaSessionOnManualPause) return;
     applyMediaSessionPosition('paused', positionSec, durationSec);
@@ -1328,6 +1330,11 @@ const playWhenReady = (element: HTMLAudioElement, playToken: number): void => {
 };
 
 export const setManualPause = (paused: boolean): void => {
+  if (paused && hardStopped) {
+    pausedByUser = true;
+    return;
+  }
+  if (!paused) hardStopped = false;
   if (paused && pausedByUser) {
     if (mediaSessionPausePolicy.keepMediaSessionOnManualPause) {
       syncHiddenMediaSession();
@@ -1358,7 +1365,7 @@ export const setManualPause = (paused: boolean): void => {
 };
 
 subscribeMediaSessionPausePolicy(() => {
-  if (!pausedByUser) return;
+  if (!pausedByUser || hardStopped) return;
   if (mediaSessionPausePolicy.keepMediaSessionOnManualPause) {
     holdAudioKeepAliveForPause();
     syncHiddenMediaSession();
@@ -1394,6 +1401,7 @@ export const loadTrack = (
   const playToken = ++activePlayToken;
 
   if (play) {
+    hardStopped = false;
     setMediaSessionPlaying();
     ensureAudioKeepAlive();
   }
@@ -1468,8 +1476,31 @@ export const pause = (): void => {
   }
 };
 
+/**
+ * Hard stop (Tesla-bar double tap or the Stop button): end playback, drop the
+ * stream connection on both elements and tear down the silent keep-alive. The
+ * manual-pause flag stays set so nothing auto-resumes; the next play reloads the
+ * track (the store keeps the queue and position).
+ */
+export const hardStop = (): void => {
+  pausedByUser = true;
+  hardStopped = true;
+  clearMediaSessionPauseOrigin();
+  activePlayToken += 1;
+  unload();
+  [playerElement, standbyElement].forEach((element) => {
+    if (!element) return;
+    element.removeAttribute('src');
+    element.load();
+  });
+  dlog(`STOP hard: stream released, keep-alive stopped ${keepAliveDebugState()}`);
+};
+
+export const isHardStopped = (): boolean => hardStopped;
+
 export const resume = (): void => {
   pausedByUser = false;
+  hardStopped = false;
   clearMediaSessionPauseOrigin();
   dlog(
     `MS/player resume ${describeMediaSessionPausePolicy()} ${keepAliveDebugState()} active=${playerElement?.paused ? 'paused' : 'playing'}`
@@ -1494,6 +1525,7 @@ export const resume = (): void => {
 
 export const clearManualPauseFlag = (): void => {
   pausedByUser = false;
+  hardStopped = false;
   clearMediaSessionPauseOrigin();
 };
 

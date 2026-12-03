@@ -14,6 +14,7 @@
 //   ?msSilent=0  -> pause the silent keep-alive during pause (default 1, stays playing)
 //   ?msHold=0    -> tear down keep-alive on pause (default 1)
 //   ?msStop=1    -> register stop as a session-preserving pause (default 0)
+//   ?msHardStop=0 -> quick second bar tap no longer hard-stops the stream (default 1)
 //
 // When enabled it instruments every audio element, play()/pause()/load()
 // calls (with caller names from the stack), the Media Session API,
@@ -498,6 +499,7 @@ const buildOverlay = (): void => {
   const silentBtn = mkPolicyBtn('');
   const holdBtn = mkPolicyBtn('');
   const stopBtn = mkPolicyBtn('');
+  const hardStopBtn = mkPolicyBtn('');
   const paintPolicyButtons = (): void => {
     const policy = mediaSessionPausePolicy;
     silentBtn.textContent = policy.keepSilentKeepAlivePlayingOnPause ? 'Silent: play' : 'Silent: pause';
@@ -506,6 +508,8 @@ const buildOverlay = (): void => {
     holdBtn.style.background = policy.keepMediaSessionOnManualPause ? '#084' : '#a60';
     stopBtn.textContent = policy.registerMediaSessionStopAsPause ? 'Stop→Pause: on' : 'Stop→Pause: off';
     stopBtn.style.background = policy.registerMediaSessionStopAsPause ? '#a60' : '#444';
+    hardStopBtn.textContent = policy.hardStopOnMediaSessionDoubleTap ? 'HardStop 2×: on' : 'HardStop 2×: off';
+    hardStopBtn.style.background = policy.hardStopOnMediaSessionDoubleTap ? '#084' : '#a60';
   };
   paintPolicyButtons();
   silentBtn.onclick = () => {
@@ -529,14 +533,21 @@ const buildOverlay = (): void => {
     paintPolicyButtons();
     dlog(`MS policy ${describeMediaSessionPausePolicy()}`);
   };
-  policyBar.append(silentBtn, holdBtn, stopBtn);
+  hardStopBtn.onclick = () => {
+    setMediaSessionPausePolicy({
+      hardStopOnMediaSessionDoubleTap: !mediaSessionPausePolicy.hardStopOnMediaSessionDoubleTap,
+    });
+    paintPolicyButtons();
+    dlog(`MS policy ${describeMediaSessionPausePolicy()}`);
+  };
+  policyBar.append(silentBtn, holdBtn, stopBtn, hardStopBtn);
 
   root.append(bar, ua, policyBar, list);
 
   const colorFor = (msg: string): string => {
     if (msg.startsWith('CALL play')) return '#7f7';
     if (msg.startsWith('CALL pause')) return '#f88';
-    if (msg.startsWith('PLAY REJECTED') || msg.startsWith('JS')) return '#f55';
+    if (msg.startsWith('PLAY REJECTED') || msg.startsWith('JS') || msg.startsWith('STOP')) return '#f55';
     if (msg.startsWith('MS ACTION')) return '#ff0';
     if (msg.startsWith('MS')) return '#fc6';
     if (msg.startsWith('STORE')) return '#6cf';

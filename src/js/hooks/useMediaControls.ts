@@ -6,6 +6,8 @@ import * as playerX from 'js/services/player';
 import {
   clearMediaSessionPauseOrigin,
   isMediaSessionManualPause,
+  mediaSessionDoubleTapStopMs,
+  mediaSessionDuplicatePauseMs,
   mediaSessionPauseToggleDebounceMs,
   msSinceLastMediaSessionPause,
   noteMediaSessionPause,
@@ -20,6 +22,7 @@ import {
 interface MediaControlHandlers {
   play: () => void;
   pause: () => void;
+  stop?: () => void;
   prev: () => void;
   next: () => void;
 }
@@ -123,25 +126,38 @@ const useMediaControls = (handlers: MediaControlHandlers): null => {
           return;
         }
 
+        const hardStopOnDoubleTap = mediaSessionPausePolicy.hardStopOnMediaSessionDoubleTap;
+        const sinceLastPause = msSinceLastMediaSessionPause();
         const decision = resolveMediaSessionPauseAction({
           sincePlayIntentMs: sincePlay,
           playIntentGuardMs: playIntentPauseGuardMs,
           isManualPause: playerX.isManualPause(),
           isMediaSessionManualPause: isMediaSessionManualPause(),
-          msSinceLastMediaSessionPause: msSinceLastMediaSessionPause(),
+          msSinceLastMediaSessionPause: sinceLastPause,
           toggleDebounceMs: mediaSessionPauseToggleDebounceMs,
+          hardStopOnDoubleTap,
         });
 
         if (decision === 'resume') {
           resumeFromMediaSession(source);
           return;
         }
+        if (decision === 'hard-stop') {
+          dlog(`MS ${source} double-tap ${sinceLastPause} ms (< ${mediaSessionDoubleTapStopMs} ms) -> STOP hard`);
+          handlersRef.current.stop?.();
+          return;
+        }
         if (decision === 'ignore-duplicate') {
-          dlog(`MS ${source} IGNORED (duplicate within ${mediaSessionPauseToggleDebounceMs} ms)`);
+          const windowMs = hardStopOnDoubleTap ? mediaSessionDuplicatePauseMs : mediaSessionPauseToggleDebounceMs;
+          dlog(`MS ${source} IGNORED (duplicate within ${windowMs} ms, ${sinceLastPause} ms)`);
           return;
         }
         if (decision === 'ignore-in-app-pause') {
-          dlog(`MS ${source} IGNORED (in-app pause, not Tesla-bar toggle)`);
+          dlog(
+            playerX.isHardStopped()
+              ? `MS ${source} IGNORED (hard-stopped, start again with Play)`
+              : `MS ${source} IGNORED (in-app pause, not Tesla-bar toggle)`
+          );
           return;
         }
 
