@@ -14,7 +14,7 @@ This fork is maintained for the Tesla in-car browser (split pane, background tab
 
 - The web app opens on the **login form** (`PageLogin`) instead of the upstream marketing page, so the first screen in the car is a login. The Electron desktop app still uses the shorter landing page with login buttons.
 - Larger back/forward **nav arrows**: a 24×24 icon inside a 52×48 touch target.
-- Compact ControlBar for the Tesla split-browser pane: **52px** play button (44px for the other transport buttons), 108px bar height, and a full-width scrubber under the controls. From 1100px wide the bar steps up (60px play button).
+- Compact ControlBar for the Tesla split-browser pane: **52px** play and stop buttons (44px for the other transport buttons), 108px bar height, and a full-width scrubber under the controls. From 1100px wide the bar steps up (60px play and stop buttons).
 - Larger sidebar **search field** (16px text, 46px minimum height).
 - Album-card **queue and play buttons** are always visible (no hover), 40px hits, with the queue button in the primary colour. The Library section stays expanded (no collapse chevron).
 - **AlphabetNav** letter jump bar on artist lists, in a reserved gutter so letters do not overlay cards.

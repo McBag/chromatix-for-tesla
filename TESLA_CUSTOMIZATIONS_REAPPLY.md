@@ -234,18 +234,18 @@ Tesla’s browser sits in the **right half** of the 15.4″ screen (~900–1100�
 
 | Area        | Content                                                         |
 | ----------- | --------------------------------------------------------------- |
-| Transport   | Shuffle / prev / play-pause / next / repeat (auto width)        |
+| Transport   | Shuffle / prev / play-pause / stop / next / repeat (auto width) |
 | Now playing | Cover, title, artist, **album** (if enabled), favourite, rating |
 | Secondary   | Full page, queue, volume                                        |
 | Scrubber    | Full-width row under the three columns                          |
 
 ### Sizing
 
-| Viewport        | Play | Other buttons | Bar height | Sidebar |
-| --------------- | ---- | ------------- | ---------- | ------- |
-| default / Tesla | 52   | 44            | 108        | 168–180 |
-| ≥ 1100px        | 60   | 48            | 120        | 200     |
-| ≥ 1280px        | 60   | 48            | 120        | 220     |
+| Viewport        | Play / Stop | Other buttons | Bar height | Sidebar |
+| --------------- | ----------- | ------------- | ---------- | ------- |
+| default / Tesla | 52          | 44            | 108        | 168–180 |
+| ≥ 1100px        | 60          | 48            | 120        | 200     |
+| ≥ 1280px        | 60          | 48            | 120        | 220     |
 
 Buttons are locked with `flex: 0 0 auto`, `min/max-width/height`, `aspect-ratio: 1`, `appearance: none` (same trick as album-card play buttons).
 
