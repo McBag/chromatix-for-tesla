@@ -3,11 +3,7 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
-import {
-  clearMediaSessionPauseOrigin,
-  mediaSessionDoubleTapStopMs,
-  mediaSessionDuplicatePauseMs,
-} from 'js/services/mediaSessionPauseAction';
+import { clearMediaSessionPauseOrigin, mediaSessionDuplicatePauseMs } from 'js/services/mediaSessionPauseAction';
 import { defaultMediaSessionPausePolicy, mediaSessionPausePolicy } from 'js/services/mediaSessionPausePolicy';
 import type { PauseSource } from 'js/services/pauseLock';
 
@@ -82,7 +78,13 @@ describe('Testing "useMediaControls" Tesla-bar square taps and pause lock', () =
       fake.pausedAt = Date.now();
       fake.exitLockUntil = 0;
     }),
-    stop: vi.fn(() => {
+    prev: vi.fn(),
+    next: vi.fn(),
+  };
+
+  // The ControlBar Stop button (`playerStop`) is not a Media Session handler.
+  const stopButton = {
+    press: vi.fn(() => {
       fake.manualPause = true;
       fake.hardStopped = true;
       fake.pauseSource = 'exit';
@@ -92,8 +94,6 @@ describe('Testing "useMediaControls" Tesla-bar square taps and pause lock', () =
         : 0;
       clearMediaSessionPauseOrigin();
     }),
-    prev: vi.fn(),
-    next: vi.fn(),
   };
 
   // Tesla fires the same Media Session action for the centre square.
@@ -141,11 +141,11 @@ describe('Testing "useMediaControls" Tesla-bar square taps and pause lock', () =
     vi.useRealTimers();
   });
 
-  test('a single tap pauses immediately, without waiting for the double-tap window', () => {
+  test('a single tap pauses immediately', () => {
     tap();
     expect(handlers.pause).toHaveBeenCalledTimes(1);
     expect(handlers.pause).toHaveBeenCalledWith('media-session');
-    expect(handlers.stop).not.toHaveBeenCalled();
+    expect(stopButton.press).not.toHaveBeenCalled();
     expect(handlers.play).not.toHaveBeenCalled();
   });
 
@@ -154,18 +154,18 @@ describe('Testing "useMediaControls" Tesla-bar square taps and pause lock', () =
     wait(mediaSessionDuplicatePauseMs - 150);
     tap();
     expect(handlers.pause).toHaveBeenCalledTimes(1);
-    expect(handlers.stop).not.toHaveBeenCalled();
     expect(handlers.play).not.toHaveBeenCalled();
   });
 
-  test('a second single tap outside the double-tap window resumes', () => {
+  test('a deliberate second tap resumes and never hard-stops, even when quick', () => {
     tap();
-    wait(mediaSessionDoubleTapStopMs + 500);
+    wait(mediaSessionDuplicatePauseMs + 150);
     tap();
     expect(handlers.pause).toHaveBeenCalledTimes(1);
     expect(handlers.play).toHaveBeenCalledTimes(1);
-    expect(handlers.stop).not.toHaveBeenCalled();
+    expect(stopButton.press).not.toHaveBeenCalled();
     expect(fake.manualPause).toBe(false);
+    expect(fake.hardStopped).toBe(false);
   });
 
   test('pause and resume keep toggling across several single taps', () => {
@@ -178,18 +178,16 @@ describe('Testing "useMediaControls" Tesla-bar square taps and pause lock', () =
     tap();
     expect(handlers.pause).toHaveBeenCalledTimes(2);
     expect(handlers.play).toHaveBeenCalledTimes(2);
-    expect(handlers.stop).not.toHaveBeenCalled();
+    expect(stopButton.press).not.toHaveBeenCalled();
   });
 
-  test('a quick double tap hard-stops (exit-signal) and never resumes in between', () => {
+  test('the Stop button hard-stops (exit-signal) from the paused state and from playback', () => {
     tap();
-    wait(350);
-    tap();
-    expect(handlers.pause).toHaveBeenCalledTimes(1);
-    expect(handlers.stop).toHaveBeenCalledTimes(1);
-    expect(handlers.play).not.toHaveBeenCalled();
+    wait(1000);
+    stopButton.press();
     expect(fake.hardStopped).toBe(true);
     expect(fake.pauseSource).toBe('exit');
+    expect(handlers.play).not.toHaveBeenCalled();
   });
 
   test('phantom Media Session play and track-skip events are suppressed while paused', () => {
@@ -221,10 +219,8 @@ describe('Testing "useMediaControls" Tesla-bar square taps and pause lock', () =
   });
 
   test('during the 2-minute exit lock, both ms-play and ms-pause are suppressed; after expiry a single tap resumes', () => {
-    tap();
-    wait(350);
-    tap();
-    expect(handlers.stop).toHaveBeenCalledTimes(1);
+    stopButton.press();
+    expect(stopButton.press).toHaveBeenCalledTimes(1);
 
     // 100 ms, 30 s, 119 s after exit signal -> all suppressed
     wait(100);
@@ -247,14 +243,12 @@ describe('Testing "useMediaControls" Tesla-bar square taps and pause lock', () =
     // Next tap pauses again as normal
     wait(2500);
     tap();
-    expect(handlers.pause).toHaveBeenCalledTimes(2);
+    expect(handlers.pause).toHaveBeenCalledTimes(1);
   });
 
   test('after exit lock expires, Media Session play also resumes on single tap unless strict mode is active', () => {
-    tap();
-    wait(350);
-    tap();
-    expect(handlers.stop).toHaveBeenCalledTimes(1);
+    stopButton.press();
+    expect(stopButton.press).toHaveBeenCalledTimes(1);
 
     // Wait past the 2-minute exit lock
     wait(125_000);
@@ -266,9 +260,7 @@ describe('Testing "useMediaControls" Tesla-bar square taps and pause lock', () =
 
   test('in strict mode (?pauseLock=strict), Media Session play and pause remain suppressed even after exit lock expires', () => {
     mediaSessionPausePolicy.allowMediaSessionResumeAfterExitLock = false;
-    tap();
-    wait(350);
-    tap();
+    stopButton.press();
 
     wait(180_000);
     actionHandlers.play?.();
@@ -280,9 +272,7 @@ describe('Testing "useMediaControls" Tesla-bar square taps and pause lock', () =
 
   test('with ?pauseLock=0, Media Session play resumes immediately even while paused', () => {
     mediaSessionPausePolicy.pauseLockEnabled = false;
-    tap();
-    wait(350);
-    tap();
+    stopButton.press();
     wait(3000);
 
     actionHandlers.play?.();
@@ -290,15 +280,19 @@ describe('Testing "useMediaControls" Tesla-bar square taps and pause lock', () =
     expect(fake.manualPause).toBe(false);
   });
 
-  test('with the hard stop switched off, a quick second tap is only debounced', () => {
-    mediaSessionPausePolicy.hardStopOnMediaSessionDoubleTap = false;
+  test('a deliberate in-page Play after Stop ends the exit lock early; the next bar tap pauses again', () => {
+    stopButton.press();
+    wait(30_000);
     tap();
-    wait(350);
-    tap();
-    expect(handlers.stop).not.toHaveBeenCalled();
     expect(handlers.play).not.toHaveBeenCalled();
-    wait(1000);
+
+    handlers.play();
+    expect(fake.hardStopped).toBe(false);
+    expect(fake.pauseSource).toBeNull();
+    expect(fake.exitLockUntil).toBe(0);
+
+    wait(3000);
     tap();
-    expect(handlers.play).toHaveBeenCalledTimes(1);
+    expect(handlers.pause).toHaveBeenCalledWith('media-session');
   });
 });

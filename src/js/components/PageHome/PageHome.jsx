@@ -128,9 +128,9 @@ export const PageHome = () => {
               </li>
               <li>
                 Stop / resume from the Tesla media bar is verified working: the first tap on the centre square pauses
-                and keeps the card; a second tap resumes. There is no play triangle — that is a Tesla limitation. A 600
-                ms debounce means one tap cannot pause and immediately resume. This toggle applies only when the pause
-                came from the Tesla bar, not from the in-app pause button.
+                and keeps the card; a second tap resumes. There is no play triangle — that is a Tesla limitation. A 200
+                ms duplicate guard ignores a double-delivered event of the same tap. This toggle applies only when the
+                pause came from the Tesla bar, not from the in-app pause button.
               </li>
             </ul>
           </div>

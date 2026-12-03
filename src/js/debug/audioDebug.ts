@@ -14,7 +14,6 @@
 //   ?msSilent=0  -> pause the silent keep-alive during pause (default 1, stays playing)
 //   ?msHold=0    -> tear down keep-alive on pause (default 1)
 //   ?msStop=1    -> register stop as a session-preserving pause (default 0)
-//   ?msHardStop=0     -> quick second bar tap no longer hard-stops the stream (default 1)
 //   ?pauseLock=0      -> disable pause lock & external-pause locking (default 1)
 //   ?pauseLock=strict -> keep Media Session play blocked even after exit lock expires
 //   ?pauseLockMin=2   -> exit-signal timed lock duration in minutes (default 2, 0=off)
@@ -502,7 +501,6 @@ const buildOverlay = (): void => {
   const silentBtn = mkPolicyBtn('');
   const holdBtn = mkPolicyBtn('');
   const stopBtn = mkPolicyBtn('');
-  const hardStopBtn = mkPolicyBtn('');
   const pauseLockBtn = mkPolicyBtn('');
   const paintPolicyButtons = (): void => {
     const policy = mediaSessionPausePolicy;
@@ -512,8 +510,6 @@ const buildOverlay = (): void => {
     holdBtn.style.background = policy.keepMediaSessionOnManualPause ? '#084' : '#a60';
     stopBtn.textContent = policy.registerMediaSessionStopAsPause ? 'Stop→Pause: on' : 'Stop→Pause: off';
     stopBtn.style.background = policy.registerMediaSessionStopAsPause ? '#a60' : '#444';
-    hardStopBtn.textContent = policy.hardStopOnMediaSessionDoubleTap ? 'HardStop 2×: on' : 'HardStop 2×: off';
-    hardStopBtn.style.background = policy.hardStopOnMediaSessionDoubleTap ? '#084' : '#a60';
     pauseLockBtn.textContent = policy.pauseLockEnabled
       ? `PauseLock: ${policy.allowMediaSessionResumeAfterExitLock ? `${policy.exitPauseLockMinutes}m` : 'strict'}`
       : 'PauseLock: off';
@@ -541,13 +537,6 @@ const buildOverlay = (): void => {
     paintPolicyButtons();
     dlog(`MS policy ${describeMediaSessionPausePolicy()}`);
   };
-  hardStopBtn.onclick = () => {
-    setMediaSessionPausePolicy({
-      hardStopOnMediaSessionDoubleTap: !mediaSessionPausePolicy.hardStopOnMediaSessionDoubleTap,
-    });
-    paintPolicyButtons();
-    dlog(`MS policy ${describeMediaSessionPausePolicy()}`);
-  };
   pauseLockBtn.onclick = () => {
     setMediaSessionPausePolicy({
       pauseLockEnabled: !mediaSessionPausePolicy.pauseLockEnabled,
@@ -555,7 +544,7 @@ const buildOverlay = (): void => {
     paintPolicyButtons();
     dlog(`MS policy ${describeMediaSessionPausePolicy()}`);
   };
-  policyBar.append(silentBtn, holdBtn, stopBtn, hardStopBtn, pauseLockBtn);
+  policyBar.append(silentBtn, holdBtn, stopBtn, pauseLockBtn);
 
   root.append(bar, ua, policyBar, list);
 

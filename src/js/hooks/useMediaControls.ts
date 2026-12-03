@@ -6,9 +6,7 @@ import * as playerX from 'js/services/player';
 import {
   clearMediaSessionPauseOrigin,
   isMediaSessionManualPause,
-  mediaSessionDoubleTapStopMs,
   mediaSessionDuplicatePauseMs,
-  mediaSessionPauseToggleDebounceMs,
   msSinceLastMediaSessionPause,
   noteMediaSessionPause,
   resolveMediaSessionPauseAction,
@@ -23,7 +21,6 @@ import { resolveMediaSessionPlayAction, type PauseSource } from 'js/services/pau
 interface MediaControlHandlers {
   play: () => void;
   pause: (source?: PauseSource) => void;
-  stop?: () => void;
   prev: () => void;
   next: () => void;
 }
@@ -156,7 +153,6 @@ const useMediaControls = (handlers: MediaControlHandlers): null => {
           return;
         }
 
-        const hardStopOnDoubleTap = mediaSessionPausePolicy.hardStopOnMediaSessionDoubleTap;
         const sinceLastPause = msSinceLastMediaSessionPause();
         const decision = resolveMediaSessionPauseAction({
           sincePlayIntentMs: sincePlay,
@@ -164,8 +160,6 @@ const useMediaControls = (handlers: MediaControlHandlers): null => {
           isManualPause: playerX.isManualPause(),
           isMediaSessionManualPause: isMediaSessionManualPause(),
           msSinceLastMediaSessionPause: sinceLastPause,
-          toggleDebounceMs: mediaSessionPauseToggleDebounceMs,
-          hardStopOnDoubleTap,
           isHardStopped: playerX.isHardStopped() || playerX.getPauseSource() === 'exit',
           exitLockRemainingMs: playerX.exitLockRemainingMs(),
           msSincePause: playerX.msSinceUserPause(),
@@ -185,16 +179,8 @@ const useMediaControls = (handlers: MediaControlHandlers): null => {
           playerX.logSuppressedPhantomPlay(`ms-${source}`, 'reason=exit-lock');
           return;
         }
-        if (decision === 'hard-stop') {
-          dlog(
-            `MS ${source} double-tap ${sinceLastPause} ms (< ${mediaSessionDoubleTapStopMs} ms) -> STOP hard (exit-signal)`
-          );
-          handlersRef.current.stop?.();
-          return;
-        }
         if (decision === 'ignore-duplicate') {
-          const windowMs = hardStopOnDoubleTap ? mediaSessionDuplicatePauseMs : mediaSessionPauseToggleDebounceMs;
-          dlog(`MS ${source} IGNORED (duplicate within ${windowMs} ms, ${sinceLastPause} ms)`);
+          dlog(`MS ${source} IGNORED (duplicate within ${mediaSessionDuplicatePauseMs} ms, ${sinceLastPause} ms)`);
           return;
         }
         if (decision === 'ignore-in-app-pause') {

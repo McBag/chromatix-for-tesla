@@ -1,9 +1,8 @@
 import {
   clearMediaSessionPauseOrigin,
   isMediaSessionManualPause,
-  mediaSessionDoubleTapStopMs,
   mediaSessionDuplicatePauseMs,
-  mediaSessionPauseToggleDebounceMs,
+  mediaSessionExitDuplicateGuardMs,
   msSinceLastMediaSessionPause,
   noteMediaSessionPause,
   resolveMediaSessionPauseAction,
@@ -11,7 +10,6 @@ import {
 
 const base = {
   playIntentGuardMs: 2000,
-  toggleDebounceMs: mediaSessionPauseToggleDebounceMs,
 };
 
 describe('resolveMediaSessionPauseAction', () => {
@@ -43,7 +41,7 @@ describe('resolveMediaSessionPauseAction', () => {
     ).toBe('pause');
   });
 
-  test('ignores a second Media Session pause within the debounce window', () => {
+  test('ignores a second Media Session pause within the duplicate window', () => {
     expect(
       resolveMediaSessionPauseAction({
         ...base,
@@ -79,13 +77,12 @@ describe('resolveMediaSessionPauseAction', () => {
     ).toBe('ignore-in-app-pause');
   });
 
-  describe('with the double-tap hard stop on', () => {
+  describe('Tesla-bar taps and the Stop-button exit lock', () => {
     const tesla = {
       ...base,
       sincePlayIntentMs: 5000,
       isManualPause: true,
       isMediaSessionManualPause: true,
-      hardStopOnDoubleTap: true,
     };
 
     test('ignores the duplicate event from the same tap', () => {
@@ -95,20 +92,11 @@ describe('resolveMediaSessionPauseAction', () => {
       ).toBe('ignore-duplicate');
     });
 
-    test('hard-stops on a second tap inside the double-tap window', () => {
+    test('a deliberate second tap resumes and never hard-stops, however quick', () => {
       expect(
         resolveMediaSessionPauseAction({ ...tesla, msSinceLastMediaSessionPause: mediaSessionDuplicatePauseMs })
-      ).toBe('hard-stop');
-      expect(resolveMediaSessionPauseAction({ ...tesla, msSinceLastMediaSessionPause: 400 })).toBe('hard-stop');
-      expect(
-        resolveMediaSessionPauseAction({ ...tesla, msSinceLastMediaSessionPause: mediaSessionDoubleTapStopMs - 1 })
-      ).toBe('hard-stop');
-    });
-
-    test('resumes on a later single tap outside the window', () => {
-      expect(
-        resolveMediaSessionPauseAction({ ...tesla, msSinceLastMediaSessionPause: mediaSessionDoubleTapStopMs })
       ).toBe('resume');
+      expect(resolveMediaSessionPauseAction({ ...tesla, msSinceLastMediaSessionPause: 400 })).toBe('resume');
       expect(resolveMediaSessionPauseAction({ ...tesla, msSinceLastMediaSessionPause: 5000 })).toBe('resume');
     });
 
@@ -123,7 +111,7 @@ describe('resolveMediaSessionPauseAction', () => {
       ).toBe('pause');
     });
 
-    test('never hard-stops after an in-app pause or inside the play-intent guard', () => {
+    test('never resumes after an in-app pause or inside the play-intent guard', () => {
       expect(
         resolveMediaSessionPauseAction({
           ...tesla,
@@ -152,12 +140,12 @@ describe('resolveMediaSessionPauseAction', () => {
         })
       ).toBe('ignore-exit-lock');
 
-      // Duplicate tap guard even if exit timer is 0
+      // Echo of the stop itself is ignored even if the exit timer is 0
       expect(
         resolveMediaSessionPauseAction({
           ...hardStoppedInput,
           exitLockRemainingMs: 0,
-          msSincePause: 250,
+          msSincePause: mediaSessionExitDuplicateGuardMs - 1,
         })
       ).toBe('ignore-duplicate');
 
@@ -182,9 +170,9 @@ describe('resolveMediaSessionPauseAction', () => {
     });
   });
 
-  test('the double-tap window sits between the duplicate guard and the old debounce scale', () => {
-    expect(mediaSessionDuplicatePauseMs).toBeLessThan(mediaSessionDoubleTapStopMs);
-    expect(mediaSessionDoubleTapStopMs).toBeGreaterThanOrEqual(mediaSessionPauseToggleDebounceMs);
+  test('the duplicate guards are short and the exit echo guard is the longer one', () => {
+    expect(mediaSessionDuplicatePauseMs).toBeLessThanOrEqual(200);
+    expect(mediaSessionDuplicatePauseMs).toBeLessThan(mediaSessionExitDuplicateGuardMs);
   });
 
   test('noteMediaSessionPause marks origin and can be cleared', () => {

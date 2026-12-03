@@ -798,8 +798,12 @@ describe('Player Service', () => {
     });
 
     test('play after a hard stop reloads the track and restarts the keep-alive', async () => {
+      const pauseLock = await import('./pauseLock');
       player.hardStop();
+      expect(pauseLock.isExitLockActive()).toBe(true);
       player.clearManualPauseFlag();
+      expect(pauseLock.isExitLockActive()).toBe(false);
+      expect(pauseLock.getPauseSource()).toBeNull();
       player.loadTrack('http://example.com/track1.mp3', 42000, true, 200000);
       await Promise.resolve();
 

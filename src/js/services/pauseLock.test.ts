@@ -152,7 +152,7 @@ describe('Testing "pauseLock" module', () => {
       })
     ).toBe('suppress-exit-lock');
 
-    // Exit signal with 0-min lock still ignores immediate duplicate within double-tap guard
+    // Exit signal with 0-min lock still ignores immediate duplicate within the exit duplicate guard
     expect(
       resolveMediaSessionPlayAction({
         pauseLockEnabled: true,

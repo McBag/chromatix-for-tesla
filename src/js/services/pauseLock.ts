@@ -3,7 +3,7 @@
 // ======================================================================
 
 import { dlog } from 'js/debug/audioDebug';
-import { mediaSessionDoubleTapStopMs } from './mediaSessionPauseAction';
+import { mediaSessionExitDuplicateGuardMs } from './mediaSessionPauseAction';
 import { mediaSessionPausePolicy } from './mediaSessionPausePolicy';
 
 // ======================================================================
@@ -158,7 +158,7 @@ export const exitLockRemainingMs = (now: number = Date.now()): number => {
   return Math.max(0, state.exitLockUntil - now);
 };
 
-/** True while the timed exit-signal lock after a double-tap or Stop button is active. */
+/** True while the timed exit-signal lock after the Stop button is active. */
 export const isExitLockActive = (now: number = Date.now()): boolean => exitLockRemainingMs(now) > 0;
 
 /**
@@ -263,7 +263,7 @@ export const resolveMediaSessionPlayAction = ({
   sincePauseMs,
   exitLockRemainingMs: remainingMs,
   allowResumeAfterExitLock,
-  duplicateGuardMs = mediaSessionDoubleTapStopMs,
+  duplicateGuardMs = mediaSessionExitDuplicateGuardMs,
 }: MediaSessionPlayDecisionInput): MediaSessionPlayDecision => {
   if (!pauseLockEnabled || !paused) return 'allow';
 

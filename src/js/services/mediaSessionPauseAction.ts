@@ -1,14 +1,15 @@
-/** Ignore a second Media Session pause from the same tap (router + native, or a double event). */
-export const mediaSessionPauseToggleDebounceMs = 600;
-
 /**
- * With the double-tap hard stop on, a second pause/stop sooner than this is still the same
- * tap (router + native fire within a few ms of each other).
+ * Ignore a second Media Session pause/stop sooner than this: it is the duplicate event of the
+ * same tap (router + native fire within a few ms of each other). A deliberate second tap after
+ * it is a normal resume.
  */
 export const mediaSessionDuplicatePauseMs = 200;
 
-/** A second Tesla-bar tap within this window after the first one hard-stops the stream. */
-export const mediaSessionDoubleTapStopMs = 700;
+/**
+ * After the Stop button (exit signal), ignore a Media Session event this soon after the pause
+ * as an echo of the stop itself, even when the timed exit lock is 0 minutes.
+ */
+export const mediaSessionExitDuplicateGuardMs = 700;
 
 export type MediaSessionPauseDecision =
   | 'ignore-play-intent'
@@ -17,8 +18,7 @@ export type MediaSessionPauseDecision =
   | 'ignore-exit-lock'
   | 'pause'
   | 'resume'
-  | 'resume-from-exit'
-  | 'hard-stop';
+  | 'resume-from-exit';
 
 export type MediaSessionPauseActionInput = {
   sincePlayIntentMs: number;
@@ -26,10 +26,8 @@ export type MediaSessionPauseActionInput = {
   isManualPause: boolean;
   isMediaSessionManualPause: boolean;
   msSinceLastMediaSessionPause: number;
-  toggleDebounceMs?: number;
-  hardStopOnDoubleTap?: boolean;
   duplicatePauseMs?: number;
-  doubleTapStopMs?: number;
+  exitDuplicateGuardMs?: number;
   isHardStopped?: boolean;
   exitLockRemainingMs?: number;
   msSincePause?: number;
@@ -39,9 +37,9 @@ export type MediaSessionPauseActionInput = {
 /**
  * Decide what a Media Session `pause` or `stop` should do.
  * The first tap always pauses at once. A later pause/stop only acts if the current manual
- * pause came from the Tesla bar, not from the in-app pause button. With `hardStopOnDoubleTap`,
- * a second tap inside the double-tap window hard-stops and a later one resumes; without it,
- * the old debounce applies so one tap cannot pause and immediately resume.
+ * pause came from the Tesla bar, not from the in-app pause button: it resumes, except for a
+ * duplicate event of the same tap (under `duplicatePauseMs`). There is no double-tap stop;
+ * only the Stop button hard-stops.
  *
  * After an exit-signal hard stop, all taps are suppressed during the timed exit lock; once
  * it expires, a single tap resumes when `allowResumeAfterExitLock` is enabled.
@@ -52,10 +50,8 @@ export const resolveMediaSessionPauseAction = ({
   isManualPause,
   isMediaSessionManualPause,
   msSinceLastMediaSessionPause,
-  toggleDebounceMs = mediaSessionPauseToggleDebounceMs,
-  hardStopOnDoubleTap = false,
   duplicatePauseMs = mediaSessionDuplicatePauseMs,
-  doubleTapStopMs = mediaSessionDoubleTapStopMs,
+  exitDuplicateGuardMs = mediaSessionExitDuplicateGuardMs,
   isHardStopped = false,
   exitLockRemainingMs = 0,
   msSincePause = Infinity,
@@ -65,19 +61,14 @@ export const resolveMediaSessionPauseAction = ({
   if (isManualPause && isHardStopped) {
     if (exitLockRemainingMs > 0) return 'ignore-exit-lock';
     if (allowResumeAfterExitLock) {
-      // Even with a 0-minute exit timer, ignore a duplicate event of the double-tap itself.
-      if (msSincePause < doubleTapStopMs) return 'ignore-duplicate';
+      // Even with a 0-minute exit timer, ignore an echo event of the stop itself.
+      if (msSincePause < exitDuplicateGuardMs) return 'ignore-duplicate';
       return 'resume-from-exit';
     }
     return 'ignore-in-app-pause';
   }
   if (isManualPause && isMediaSessionManualPause) {
-    if (hardStopOnDoubleTap) {
-      if (msSinceLastMediaSessionPause < duplicatePauseMs) return 'ignore-duplicate';
-      if (msSinceLastMediaSessionPause < doubleTapStopMs) return 'hard-stop';
-      return 'resume';
-    }
-    if (msSinceLastMediaSessionPause < toggleDebounceMs) return 'ignore-duplicate';
+    if (msSinceLastMediaSessionPause < duplicatePauseMs) return 'ignore-duplicate';
     return 'resume';
   }
   if (isManualPause) return 'ignore-in-app-pause';

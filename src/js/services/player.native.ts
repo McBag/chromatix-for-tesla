@@ -1626,7 +1626,7 @@ export const pause = (source: PauseSource = 'user'): void => {
 };
 
 /**
- * Hard stop / exit signal (Tesla-bar double tap or the Stop button): end playback,
+ * Hard stop / exit signal (the Stop button): end playback,
  * drop the stream connection on both elements, tear down the silent keep-alive, and
  * arm the timed exit pause-lock. Media Session metadata and `playbackState = 'paused'`
  * stay intact (without silent noise running) so a later single tap on the Tesla card

@@ -14,18 +14,13 @@ export type MediaSessionPausePolicy = {
    */
   registerMediaSessionStopAsPause: boolean;
   /**
-   * A quick second Tesla-bar pause/stop (see `mediaSessionDoubleTapStopMs`) hard-stops the
-   * stream instead of being ignored. A later single tap still resumes.
-   */
-  hardStopOnMediaSessionDoubleTap: boolean;
-  /**
    * Lock playback after any manual, Tesla-bar, or external (Grok / audio-focus) pause so
    * unsolicited Media Session `play`, direct `<audio>` resume, or visibility/focus events
    * cannot start playback without an explicit user action. Disable with `?pauseLock=0`.
    */
   pauseLockEnabled: boolean;
   /**
-   * Timed lock window (in minutes) attached to the double-tap / Stop exit signal.
+   * Timed lock window (in minutes) attached to the Stop button exit signal.
    * During this window all Media Session taps are blocked; only an explicit in-page Play
    * unlocks early. Configure with `?pauseLockMin=2` (`0` disables the timer).
    */
@@ -42,7 +37,6 @@ export const defaultMediaSessionPausePolicy: MediaSessionPausePolicy = {
   keepMediaSessionOnManualPause: true,
   keepSilentKeepAlivePlayingOnPause: true,
   registerMediaSessionStopAsPause: false,
-  hardStopOnMediaSessionDoubleTap: true,
   pauseLockEnabled: true,
   exitPauseLockMinutes: 2,
   allowMediaSessionResumeAfterExitLock: true,
@@ -59,7 +53,6 @@ const searchBoolKeyMap = {
   msHold: 'keepMediaSessionOnManualPause',
   msSilent: 'keepSilentKeepAlivePlayingOnPause',
   msStop: 'registerMediaSessionStopAsPause',
-  msHardStop: 'hardStopOnMediaSessionDoubleTap',
 } as const;
 
 type BoolPolicyKey = (typeof searchBoolKeyMap)[keyof typeof searchBoolKeyMap];
@@ -169,7 +162,7 @@ const persistPolicy = (): void => {
 };
 
 export const describeMediaSessionPausePolicy = (policy: MediaSessionPausePolicy = mediaSessionPausePolicy): string =>
-  `hold=${policy.keepMediaSessionOnManualPause ? 1 : 0} silentPlaying=${policy.keepSilentKeepAlivePlayingOnPause ? 1 : 0} stopAsPause=${policy.registerMediaSessionStopAsPause ? 1 : 0} hardStop=${policy.hardStopOnMediaSessionDoubleTap ? 1 : 0} pauseLock=${policy.pauseLockEnabled ? 1 : 0} lockMin=${policy.exitPauseLockMinutes} exitTapResume=${policy.allowMediaSessionResumeAfterExitLock ? 1 : 0}`;
+  `hold=${policy.keepMediaSessionOnManualPause ? 1 : 0} silentPlaying=${policy.keepSilentKeepAlivePlayingOnPause ? 1 : 0} stopAsPause=${policy.registerMediaSessionStopAsPause ? 1 : 0} pauseLock=${policy.pauseLockEnabled ? 1 : 0} lockMin=${policy.exitPauseLockMinutes} exitTapResume=${policy.allowMediaSessionResumeAfterExitLock ? 1 : 0}`;
 
 export const setMediaSessionPausePolicy = (patch: Partial<MediaSessionPausePolicy>): void => {
   Object.assign(mediaSessionPausePolicy, patch);
