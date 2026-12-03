@@ -13,12 +13,18 @@ export type MediaSessionPausePolicy = {
    * Off by default — registering it may change the Tesla centre icon.
    */
   registerMediaSessionStopAsPause: boolean;
+  /**
+   * A quick second Tesla-bar pause/stop (see `mediaSessionDoubleTapStopMs`) hard-stops the
+   * stream instead of being ignored. A later single tap still resumes.
+   */
+  hardStopOnMediaSessionDoubleTap: boolean;
 };
 
 export const defaultMediaSessionPausePolicy: MediaSessionPausePolicy = {
   keepMediaSessionOnManualPause: true,
   keepSilentKeepAlivePlayingOnPause: true,
   registerMediaSessionStopAsPause: false,
+  hardStopOnMediaSessionDoubleTap: true,
 };
 
 export const mediaSessionPausePolicy: MediaSessionPausePolicy = {
@@ -32,6 +38,7 @@ const searchKeyMap = {
   msHold: 'keepMediaSessionOnManualPause',
   msSilent: 'keepSilentKeepAlivePlayingOnPause',
   msStop: 'registerMediaSessionStopAsPause',
+  msHardStop: 'hardStopOnMediaSessionDoubleTap',
 } as const;
 
 type PolicyKey = keyof MediaSessionPausePolicy;
@@ -104,7 +111,7 @@ const persistPolicy = (): void => {
 };
 
 export const describeMediaSessionPausePolicy = (policy: MediaSessionPausePolicy = mediaSessionPausePolicy): string =>
-  `hold=${policy.keepMediaSessionOnManualPause ? 1 : 0} silentPlaying=${policy.keepSilentKeepAlivePlayingOnPause ? 1 : 0} stopAsPause=${policy.registerMediaSessionStopAsPause ? 1 : 0}`;
+  `hold=${policy.keepMediaSessionOnManualPause ? 1 : 0} silentPlaying=${policy.keepSilentKeepAlivePlayingOnPause ? 1 : 0} stopAsPause=${policy.registerMediaSessionStopAsPause ? 1 : 0} hardStop=${policy.hardStopOnMediaSessionDoubleTap ? 1 : 0}`;
 
 export const setMediaSessionPausePolicy = (patch: Partial<MediaSessionPausePolicy>): void => {
   Object.assign(mediaSessionPausePolicy, patch);

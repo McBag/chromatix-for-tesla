@@ -173,6 +173,15 @@ export const pause = (): void => {
   }
 };
 
+/** Hard stop: release the DASH and native streams and the silent keep-alive. */
+export const hardStop = (): void => {
+  dashX.unload();
+  nativeX.hardStop();
+  activePlayer = 'native';
+};
+
+export const isHardStopped = (): boolean => nativeX.isHardStopped();
+
 export const resume = (): void => {
   lastPlayIntentAt = Date.now();
   if (activePlayer === 'dash') {

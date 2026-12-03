@@ -1,6 +1,8 @@
 import {
   clearMediaSessionPauseOrigin,
   isMediaSessionManualPause,
+  mediaSessionDoubleTapStopMs,
+  mediaSessionDuplicatePauseMs,
   mediaSessionPauseToggleDebounceMs,
   msSinceLastMediaSessionPause,
   noteMediaSessionPause,
@@ -75,6 +77,69 @@ describe('resolveMediaSessionPauseAction', () => {
         msSinceLastMediaSessionPause: Infinity,
       })
     ).toBe('ignore-in-app-pause');
+  });
+
+  describe('with the double-tap hard stop on', () => {
+    const tesla = {
+      ...base,
+      sincePlayIntentMs: 5000,
+      isManualPause: true,
+      isMediaSessionManualPause: true,
+      hardStopOnDoubleTap: true,
+    };
+
+    test('ignores the duplicate event from the same tap', () => {
+      expect(resolveMediaSessionPauseAction({ ...tesla, msSinceLastMediaSessionPause: 20 })).toBe('ignore-duplicate');
+      expect(
+        resolveMediaSessionPauseAction({ ...tesla, msSinceLastMediaSessionPause: mediaSessionDuplicatePauseMs - 1 })
+      ).toBe('ignore-duplicate');
+    });
+
+    test('hard-stops on a second tap inside the double-tap window', () => {
+      expect(
+        resolveMediaSessionPauseAction({ ...tesla, msSinceLastMediaSessionPause: mediaSessionDuplicatePauseMs })
+      ).toBe('hard-stop');
+      expect(resolveMediaSessionPauseAction({ ...tesla, msSinceLastMediaSessionPause: 400 })).toBe('hard-stop');
+      expect(
+        resolveMediaSessionPauseAction({ ...tesla, msSinceLastMediaSessionPause: mediaSessionDoubleTapStopMs - 1 })
+      ).toBe('hard-stop');
+    });
+
+    test('resumes on a later single tap outside the window', () => {
+      expect(
+        resolveMediaSessionPauseAction({ ...tesla, msSinceLastMediaSessionPause: mediaSessionDoubleTapStopMs })
+      ).toBe('resume');
+      expect(resolveMediaSessionPauseAction({ ...tesla, msSinceLastMediaSessionPause: 5000 })).toBe('resume');
+    });
+
+    test('a first tap while playing still pauses at once', () => {
+      expect(
+        resolveMediaSessionPauseAction({
+          ...tesla,
+          isManualPause: false,
+          isMediaSessionManualPause: false,
+          msSinceLastMediaSessionPause: Infinity,
+        })
+      ).toBe('pause');
+    });
+
+    test('never hard-stops after an in-app pause or inside the play-intent guard', () => {
+      expect(
+        resolveMediaSessionPauseAction({
+          ...tesla,
+          isMediaSessionManualPause: false,
+          msSinceLastMediaSessionPause: 400,
+        })
+      ).toBe('ignore-in-app-pause');
+      expect(
+        resolveMediaSessionPauseAction({ ...tesla, sincePlayIntentMs: 300, msSinceLastMediaSessionPause: 400 })
+      ).toBe('ignore-play-intent');
+    });
+  });
+
+  test('the double-tap window sits between the duplicate guard and the old debounce scale', () => {
+    expect(mediaSessionDuplicatePauseMs).toBeLessThan(mediaSessionDoubleTapStopMs);
+    expect(mediaSessionDoubleTapStopMs).toBeGreaterThanOrEqual(mediaSessionPauseToggleDebounceMs);
   });
 
   test('noteMediaSessionPause marks origin and can be cleared', () => {
