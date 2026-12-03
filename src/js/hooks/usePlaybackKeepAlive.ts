@@ -106,12 +106,12 @@ const usePlaybackKeepAlive = (): null => {
       trackStartRef.current = null; // defer wall-clock seed until we have actual playback progress (prevents premature advance after buffering delay on track switch)
       trackChangedAtRef.current = Date.now();
 
-      if (document.hidden && playerPlaying && !manualPause) {
+      if (document.hidden && playerPlaying && !manualPause && !playerX.isManualPause()) {
         playerX.ensureAudioKeepAlive();
         playerX.handleBecameHidden();
         hiddenRecoveryBurstMs.forEach((delayMs) => {
           window.setTimeout(() => {
-            if (manualPauseRef.current || !playerPlayingRef.current) return;
+            if (manualPauseRef.current || playerX.isManualPause() || !playerPlayingRef.current) return;
             playerX.ensureAudioKeepAlive();
             playerX.nudgeActivePlayback();
             if (!playerX.isActivePlaybackAudible()) {
@@ -141,8 +141,10 @@ const usePlaybackKeepAlive = (): null => {
   ]);
 
   useEffect(() => {
+    const isPausedNow = () => Boolean(manualPauseRef.current || playerX.isManualPause());
+
     const runTick = () => {
-      if (!playerPlayingRef.current || manualPauseRef.current) return;
+      if (!playerPlayingRef.current || isPausedNow()) return;
 
       // Deduplicate ticks when worker + main interval fire close together.
       const now = Date.now();
@@ -296,13 +298,13 @@ const usePlaybackKeepAlive = (): null => {
     const handleVisibilityChange = () => {
       if (document.hidden) {
         runTick();
-        if (!manualPauseRef.current && playerPlayingRef.current) {
+        if (!isPausedNow() && playerPlayingRef.current) {
           playerX.ensureAudioKeepAlive();
           playerX.handleBecameHidden();
           playerX.nudgeActivePlayback();
           hiddenRecoveryBurstMs.forEach((delayMs) => {
             window.setTimeout(() => {
-              if (manualPauseRef.current || !playerPlayingRef.current) return;
+              if (isPausedNow() || !playerPlayingRef.current) return;
               playerX.ensureAudioKeepAlive();
               playerX.nudgeActivePlayback();
               if (!playerX.isActivePlaybackAudible()) {
@@ -311,9 +313,13 @@ const usePlaybackKeepAlive = (): null => {
             }, delayMs);
           });
         }
-      } else if (playerPlayingRef.current && !manualPauseRef.current && !playerX.isActivePlaybackAudible()) {
+      } else if (isPausedNow()) {
+        if (playerPlayingRef.current) {
+          playerX.logSuppressedPhantomPlay('visibilitychange', 'state=visible');
+        }
+      } else if (playerPlayingRef.current && !playerX.isActivePlaybackAudible()) {
         dispatch.playerModel.playerResume();
-      } else if (playerPlayingRef.current && !manualPauseRef.current) {
+      } else if (playerPlayingRef.current) {
         playerX.nudgeActivePlayback();
         playerX.ensureAudioKeepAlive();
       }
@@ -321,7 +327,13 @@ const usePlaybackKeepAlive = (): null => {
     };
 
     const handlePageShow = () => {
-      if (playerPlayingRef.current && !manualPauseRef.current && !playerX.isActivePlaybackAudible()) {
+      if (isPausedNow()) {
+        if (playerPlayingRef.current) {
+          playerX.logSuppressedPhantomPlay('pageshow');
+        }
+        return;
+      }
+      if (playerPlayingRef.current && !playerX.isActivePlaybackAudible()) {
         dispatch.playerModel.playerResume();
       }
     };
@@ -329,7 +341,7 @@ const usePlaybackKeepAlive = (): null => {
     const handleBackgroundLifecycle = () => {
       if (document.hidden) {
         runTick();
-        if (!manualPauseRef.current && playerPlayingRef.current) {
+        if (!isPausedNow() && playerPlayingRef.current) {
           playerX.ensureAudioKeepAlive();
           playerX.handleBecameHidden();
         }
@@ -338,7 +350,13 @@ const usePlaybackKeepAlive = (): null => {
 
     // Keep MediaSession play/pause handlers from dropping us while hidden.
     const handleFocus = () => {
-      if (playerPlayingRef.current && !manualPauseRef.current) {
+      if (isPausedNow()) {
+        if (playerPlayingRef.current) {
+          playerX.logSuppressedPhantomPlay('focus');
+        }
+        return;
+      }
+      if (playerPlayingRef.current) {
         playerX.ensureAudioKeepAlive();
         playerX.nudgeActivePlayback();
       }

@@ -71,6 +71,7 @@ describe('Player Service', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
     vi.resetModules();
+    localStorage.removeItem('chromatix_pause_lock_v1');
     createdElements = [];
     player = await freshPlayer();
   });
@@ -689,8 +690,11 @@ describe('Player Service', () => {
       expect(navigator.mediaSession.playbackState).toBe('paused');
     });
 
-    test('hard stop after a held pause releases the stream and the silent keep-alive', async () => {
+    test('hard stop (exit signal) releases stream and silent keep-alive while keeping Media Session paused and preserving position', async () => {
+      const pauseLock = await import('./pauseLock');
       const silent = silentEl();
+      elementA().currentTime = 77;
+      elementA().mockTriggerEvent('timeupdate');
       player.pause();
       expect(silent!.paused).toBe(false);
 
@@ -698,12 +702,15 @@ describe('Player Service', () => {
 
       expect(player.isHardStopped()).toBe(true);
       expect(player.isManualPause()).toBe(true);
+      expect(pauseLock.getPauseSource()).toBe('exit');
+      expect(pauseLock.isExitLockActive()).toBe(true);
+      expect(player.getCurrentProgress()).toBeCloseTo(77, 1);
       expect(elementA().paused).toBe(true);
       expect(elementA().src).toBe('');
       expect(silent!.src).toBe('');
       expect(silent!.paused).toBe(true);
       expect(lastCtx?.state).toBe('closed');
-      expect(navigator.mediaSession.playbackState).toBe('none');
+      expect(navigator.mediaSession.playbackState).toBe('paused');
     });
 
     test('keep-alive and Media Session re-asserts stay off while hard-stopped', async () => {
@@ -720,8 +727,74 @@ describe('Player Service', () => {
       expect(lastCtx?.state).toBe('closed');
       expect(createdElements.filter((el) => el.loop && el.src).length).toBe(0);
       expect(createdElements.filter((el) => el.loop).length).toBe(loopsAfterStop);
-      expect(navigator.mediaSession.playbackState).toBe('none');
+      expect(navigator.mediaSession.playbackState).toBe('paused');
       expect(player.isHardStopped()).toBe(true);
+    });
+
+    test('direct browser/OS <audio> play or playing while paused is immediately re-paused and restores position', () => {
+      elementA().currentTime = 64;
+      elementA().mockTriggerEvent('timeupdate');
+      player.pause('user');
+      expect(elementA().paused).toBe(true);
+
+      // Simulate vehicle/OS resuming the <audio> element directly while paused
+      elementA().paused = false;
+      elementA().currentTime = 69;
+      elementA().mockTriggerEvent('play');
+
+      expect(elementA().paused).toBe(true);
+      expect(elementA().currentTime).toBeCloseTo(64, 1);
+      expect(navigator.mediaSession.playbackState).toBe('paused');
+    });
+
+    test('ended event while paused never advances to the next track', () => {
+      const onEnded = vi.fn();
+      player.setTrackEndedCallback(onEnded);
+      elementA().currentTime = 199;
+      elementA().mockTriggerEvent('timeupdate');
+      player.pause('user');
+
+      elementA().mockTriggerEvent('ended');
+
+      expect(onEnded).not.toHaveBeenCalled();
+      expect(player.isManualPause()).toBe(true);
+      player.setTrackEndedCallback(null);
+    });
+
+    test('external <audio> pause (e.g. Grok) outside minimize-grace locks playback instead of auto-resuming', async () => {
+      const pauseLock = await import('./pauseLock');
+      const onExternalPause = vi.fn();
+      player.setExternalPauseCallback(onExternalPause);
+      elementA().currentTime = 48;
+      elementA().mockTriggerEvent('timeupdate');
+
+      // Page is visible (not a Tesla minimize pause) -> Grok / system pauses <audio>
+      Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+      elementA().mockTriggerEvent('pause');
+
+      expect(onExternalPause).toHaveBeenCalledTimes(1);
+      expect(player.isManualPause()).toBe(true);
+      expect(pauseLock.getPauseSource()).toBe('external');
+      expect(player.getCurrentProgress()).toBeCloseTo(48, 1);
+
+      // Follow-up background tick must NOT resume
+      player.runBackgroundPlaybackTick();
+      expect(player.isManualPause()).toBe(true);
+      player.setExternalPauseCallback(null);
+    });
+
+    test('auto-pause during the minimize-grace window still re-asserts background playback (does not lock)', () => {
+      const onExternalPause = vi.fn();
+      player.setExternalPauseCallback(onExternalPause);
+
+      Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+      player.handleBecameHidden();
+      elementA().mockTriggerEvent('pause');
+
+      expect(onExternalPause).not.toHaveBeenCalled();
+      expect(player.isManualPause()).toBe(false);
+      player.setExternalPauseCallback(null);
+      Object.defineProperty(document, 'hidden', { configurable: true, value: false });
     });
 
     test('play after a hard stop reloads the track and restarts the keep-alive', async () => {

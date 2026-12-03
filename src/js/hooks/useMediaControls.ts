@@ -18,10 +18,11 @@ import {
   mediaSessionPausePolicy,
   subscribeMediaSessionPausePolicy,
 } from 'js/services/mediaSessionPausePolicy';
+import { resolveMediaSessionPlayAction, type PauseSource } from 'js/services/pauseLock';
 
 interface MediaControlHandlers {
   play: () => void;
-  pause: () => void;
+  pause: (source?: PauseSource) => void;
   stop?: () => void;
   prev: () => void;
   next: () => void;
@@ -81,19 +82,48 @@ const useMediaControls = (handlers: MediaControlHandlers): null => {
       navigator.mediaSession.setActionHandler('nexttrack', noop);
     } else {
       navigator.mediaSession.setActionHandler('play', () => {
-        dlog(
-          `MS play accepted -> resume manualPause=${playerX.isManualPause() ? 1 : 0} ${describeMediaSessionPausePolicy()}`
-        );
-        playerX.clearManualPauseFlag();
+        const decision = resolveMediaSessionPlayAction({
+          pauseLockEnabled: mediaSessionPausePolicy.pauseLockEnabled,
+          isUserPaused: playerX.isManualPause(),
+          pauseSource: playerX.getPauseSource(),
+          isHardStopped: playerX.isHardStopped(),
+          sincePauseMs: playerX.msSinceUserPause(),
+          exitLockRemainingMs: playerX.exitLockRemainingMs(),
+          allowResumeAfterExitLock: mediaSessionPausePolicy.allowMediaSessionResumeAfterExitLock,
+        });
+
+        if (decision === 'suppress-exit-lock' || decision === 'suppress-pause-lock') {
+          playerX.logSuppressedPhantomPlay(
+            'ms-play',
+            `reason=${decision === 'suppress-exit-lock' ? 'exit-lock' : 'pause-lock'} hidden=${typeof document !== 'undefined' && document.hidden ? 1 : 0}`
+          );
+          navigator.mediaSession.playbackState = 'paused';
+          return;
+        }
+
+        if (decision === 'allow-exit-tap-resume') {
+          dlog(
+            `RESUMED-BY-TAP source=ms-play after exit-signal (sincePause=${playerX.msSinceUserPause()}ms) ${describeMediaSessionPausePolicy()}`
+          );
+        } else {
+          dlog(
+            `MS play accepted -> resume manualPause=${playerX.isManualPause() ? 1 : 0} ${describeMediaSessionPausePolicy()}`
+          );
+        }
+        playerX.clearManualPauseFlag(decision === 'allow-exit-tap-resume' ? 'resumed-by-tap' : 'ms-play');
         playerX.ensureAudioKeepAlive();
         handlersRef.current.play();
         playerX.nudgeActivePlayback();
       });
 
-      const resumeFromMediaSession = (source: 'pause' | 'stop'): void => {
-        dlog(`MS ${source} while manual-paused -> resume`);
+      const resumeFromMediaSession = (source: 'pause' | 'stop', fromExit: boolean): void => {
+        if (fromExit) {
+          dlog(`RESUMED-BY-TAP source=ms-${source} after exit-signal (sincePause=${playerX.msSinceUserPause()}ms)`);
+        } else {
+          dlog(`RESUMED-BY-TAP source=ms-${source} (MS ${source} while manual-paused -> resume)`);
+        }
         clearMediaSessionPauseOrigin();
-        playerX.clearManualPauseFlag();
+        playerX.clearManualPauseFlag('resumed-by-tap');
         playerX.ensureAudioKeepAlive();
         handlersRef.current.play();
         playerX.nudgeActivePlayback();
@@ -115,7 +145,7 @@ const useMediaControls = (handlers: MediaControlHandlers): null => {
           if (settled && playerX.isActivePlaybackAudible()) {
             noteMediaSessionPause();
             dlog(`MS ${source} accepted (hidden, settled) -> playerPause (hold session)`);
-            handlersRef.current.pause();
+            handlersRef.current.pause('media-session');
             return;
           }
           lastSystemPauseAtRef.current = now;
@@ -136,14 +166,29 @@ const useMediaControls = (handlers: MediaControlHandlers): null => {
           msSinceLastMediaSessionPause: sinceLastPause,
           toggleDebounceMs: mediaSessionPauseToggleDebounceMs,
           hardStopOnDoubleTap,
+          isHardStopped: playerX.isHardStopped() || playerX.getPauseSource() === 'exit',
+          exitLockRemainingMs: playerX.exitLockRemainingMs(),
+          msSincePause: playerX.msSinceUserPause(),
+          allowResumeAfterExitLock:
+            mediaSessionPausePolicy.pauseLockEnabled && mediaSessionPausePolicy.allowMediaSessionResumeAfterExitLock,
         });
 
         if (decision === 'resume') {
-          resumeFromMediaSession(source);
+          resumeFromMediaSession(source, false);
+          return;
+        }
+        if (decision === 'resume-from-exit') {
+          resumeFromMediaSession(source, true);
+          return;
+        }
+        if (decision === 'ignore-exit-lock') {
+          playerX.logSuppressedPhantomPlay(`ms-${source}`, 'reason=exit-lock');
           return;
         }
         if (decision === 'hard-stop') {
-          dlog(`MS ${source} double-tap ${sinceLastPause} ms (< ${mediaSessionDoubleTapStopMs} ms) -> STOP hard`);
+          dlog(
+            `MS ${source} double-tap ${sinceLastPause} ms (< ${mediaSessionDoubleTapStopMs} ms) -> STOP hard (exit-signal)`
+          );
           handlersRef.current.stop?.();
           return;
         }
@@ -156,14 +201,14 @@ const useMediaControls = (handlers: MediaControlHandlers): null => {
           dlog(
             playerX.isHardStopped()
               ? `MS ${source} IGNORED (hard-stopped, start again with Play)`
-              : `MS ${source} IGNORED (in-app pause, not Tesla-bar toggle)`
+              : `MS ${source} IGNORED (${playerX.getPauseSource() ?? 'in-app'} pause, not Tesla-bar toggle)`
           );
           return;
         }
 
         noteMediaSessionPause();
         dlog(`MS ${source} accepted -> playerPause (hold session)`);
-        handlersRef.current.pause();
+        handlersRef.current.pause('media-session');
       };
 
       navigator.mediaSession.setActionHandler('pause', () => {
@@ -171,15 +216,31 @@ const useMediaControls = (handlers: MediaControlHandlers): null => {
       });
 
       navigator.mediaSession.setActionHandler('seekbackward', (details: SeekDetails | null) => {
+        if (mediaSessionPausePolicy.pauseLockEnabled && playerX.isManualPause()) {
+          playerX.logSuppressedPhantomPlay('ms-seekbackward');
+          return;
+        }
         seekBy(-1, details?.seekOffset);
       });
       navigator.mediaSession.setActionHandler('seekforward', (details: SeekDetails | null) => {
+        if (mediaSessionPausePolicy.pauseLockEnabled && playerX.isManualPause()) {
+          playerX.logSuppressedPhantomPlay('ms-seekforward');
+          return;
+        }
         seekBy(1, details?.seekOffset);
       });
       navigator.mediaSession.setActionHandler('previoustrack', () => {
+        if (mediaSessionPausePolicy.pauseLockEnabled && playerX.isManualPause()) {
+          playerX.logSuppressedPhantomPlay('ms-previoustrack');
+          return;
+        }
         handlersRef.current.prev();
       });
       navigator.mediaSession.setActionHandler('nexttrack', () => {
+        if (mediaSessionPausePolicy.pauseLockEnabled && playerX.isManualPause()) {
+          playerX.logSuppressedPhantomPlay('ms-nexttrack');
+          return;
+        }
         handlersRef.current.next();
       });
 

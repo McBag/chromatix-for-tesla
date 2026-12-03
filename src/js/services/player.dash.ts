@@ -5,7 +5,9 @@
 import * as dashjs from 'dashjs';
 import type { PlayerInitParams } from 'types/player';
 import { endedAtDecodedDuration, resolveTrustedDurationSec } from 'js/utils/trustedDuration';
-import { isManualPause } from './player.native';
+import { mediaSessionPausePolicy } from './mediaSessionPausePolicy';
+import { logSuppressedPhantomPlay } from './pauseLock';
+import { isInMinimizePauseGrace, isManualPause, triggerExternalPause } from './player.native';
 
 // ======================================================================
 // STATE
@@ -25,6 +27,7 @@ let lastGoodPositionSec = 0;
 let expectedDurationSec = 0;
 let pendingSeekSec: number | null = null;
 let progressHasMoved = false;
+let intentionalPauseAt = 0;
 
 // ======================================================================
 // INITIALISE
@@ -62,9 +65,64 @@ export const init = ({
   audioElement.addEventListener('timeupdate', () => {
     snapshotElementPosition();
   });
+  const suppressDashPhantomPlay = (source: 'dash-play' | 'dash-playing'): void => {
+    const element = audioElement;
+    if (!element) return;
+    const beforeTime = Number.isFinite(element.currentTime) ? element.currentTime : 0;
+    logSuppressedPhantomPlay(source, `pos=${beforeTime.toFixed(1)}s saved=${lastGoodPositionSec.toFixed(1)}s`);
+    intentionalPauseAt = Date.now();
+    try {
+      mediaPlayer?.pause();
+    } catch {
+      // ignore
+    }
+    try {
+      element.pause();
+    } catch {
+      // ignore
+    }
+    if (lastGoodPositionSec > 0 && Math.abs(beforeTime - lastGoodPositionSec) > 0.4) {
+      try {
+        mediaPlayer?.seek(lastGoodPositionSec);
+        element.currentTime = lastGoodPositionSec;
+      } catch {
+        pendingSeekSec = lastGoodPositionSec;
+      }
+    }
+    if ('mediaSession' in navigator) {
+      navigator.mediaSession.playbackState = 'paused';
+    }
+  };
+  audioElement.addEventListener('play', () => {
+    if (isManualPause() && mediaSessionPausePolicy.pauseLockEnabled) {
+      suppressDashPhantomPlay('dash-play');
+    }
+  });
+  audioElement.addEventListener('playing', () => {
+    if (isManualPause() && mediaSessionPausePolicy.pauseLockEnabled) {
+      suppressDashPhantomPlay('dash-playing');
+    }
+  });
+  audioElement.addEventListener('pause', () => {
+    if (isResetting || needsReinit || isElementAtTrackEnd()) return;
+    if (intentionalPauseAt > 0) {
+      const elapsed = Date.now() - intentionalPauseAt;
+      intentionalPauseAt = 0;
+      if (elapsed < 1000) return;
+    }
+    if (isManualPause()) return;
+    if (mediaSessionPausePolicy.pauseLockEnabled && !isInMinimizePauseGrace()) {
+      snapshotElementPosition();
+      triggerExternalPause('dash audio element paused outside app');
+    }
+  });
   audioElement.addEventListener('ended', () => {
     const element = audioElement;
     if (!element) return;
+    if (isManualPause()) {
+      logSuppressedPhantomPlay('dash-ended', `pos=${lastGoodPositionSec.toFixed(1)}s`);
+      return;
+    }
     if (
       endedAtDecodedDuration({
         ended: true,
@@ -173,6 +231,7 @@ export const loadTrack = (
   // Call play() synchronously — dash.js's autoPlay invokes it after async manifest
   // fetch, by which point the browser's user-gesture context may have expired.
   if (play) {
+    intentionalPauseAt = 0;
     audioElement.play().catch((_e) => null);
   }
   // isResetting cleared when loadstart fires
@@ -184,6 +243,7 @@ export const loadTrack = (
 
 export const pause = (): void => {
   snapshotElementPosition();
+  intentionalPauseAt = Date.now();
   if (mediaPlayer && supported) {
     mediaPlayer.pause();
   }
@@ -193,10 +253,12 @@ export const pause = (): void => {
 };
 
 export const resume = (): void => {
+  intentionalPauseAt = 0;
   recoverToSavedPosition(true);
 };
 
 export const restart = (): void => {
+  intentionalPauseAt = 0;
   lastGoodPositionSec = 0;
   pendingSeekSec = null;
   if (mediaPlayer && supported) {

@@ -29,7 +29,7 @@ const useTeslaOptimization = (): null => {
     }
 
     const syncMediaSession = () => {
-      if (!playerPlayingRef.current || manualPauseRef.current) return;
+      if (!playerPlayingRef.current || manualPauseRef.current || playerX.isManualPause()) return;
 
       const trackKey = playingTrackKeys?.[playingTrackIndex];
       const currentTrack = trackKey != null ? playingTrackList?.[trackKey] : null;
@@ -63,7 +63,7 @@ const useTeslaOptimization = (): null => {
 
     const handleVisibility = () => {
       syncMediaSession();
-      if (document.hidden && playerPlayingRef.current && !manualPauseRef.current) {
+      if (document.hidden && playerPlayingRef.current && !manualPauseRef.current && !playerX.isManualPause()) {
         playerX.handleBecameHidden();
       }
       startMediaSessionPoll();

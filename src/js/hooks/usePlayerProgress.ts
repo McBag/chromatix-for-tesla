@@ -142,11 +142,13 @@ const usePlayerProgress = (options: UsePlayerProgressOptions = {}): UsePlayerPro
     };
   }, [playerInited, playingTrackIndex, updateTrackProgress]);
 
-  // If a new track is selected, reset track progress
+  // If a new track is selected, sync progress from the player (0 for new tracks,
+  // saved position when restoring a paused track after reload/tab discard).
   useEffect(() => {
     if (didMountRef.current) {
       counterRef.current = 0;
-      setTrackProgress(0);
+      const restoredMs = Math.round(playerX.getCurrentProgress()) * 1000;
+      setTrackProgress(restoredMs > 0 ? restoredMs : 0);
     } else {
       didMountRef.current = true;
     }

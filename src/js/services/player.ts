@@ -4,6 +4,15 @@
 
 import * as dashX from './player.dash';
 import * as nativeX from './player.native';
+import {
+  clearPauseLock,
+  exitLockRemainingMs,
+  getPauseSource,
+  isExitLockActive,
+  logSuppressedPhantomPlay,
+  msSinceUserPause,
+  type PauseSource,
+} from './pauseLock';
 import type { PlayerInitParams } from 'types/player';
 import requiresTranscoding from 'js/utils/requiresTranscoding';
 
@@ -62,6 +71,10 @@ export const init = (params: PlayerInitParams): void => {
   if (typeof window !== 'undefined' && !onlineRecoveryBound) {
     onlineRecoveryBound = true;
     window.addEventListener('online', () => {
+      if (nativeX.isManualPause()) {
+        logSuppressedPhantomPlay('net-online');
+        return;
+      }
       recoverToSavedPosition();
     });
   }
@@ -100,10 +113,15 @@ export const unload = (): void => {
  * available), so callers can surface an error state without needing to
  * replicate the routing logic.
  */
-export const loadTrack = (track: PlayerTrack, progress: number = 0, play: boolean = true): boolean => {
+export const loadTrack = (
+  track: PlayerTrack,
+  progress: number = 0,
+  play: boolean = true,
+  pauseSource: PauseSource = 'init'
+): boolean => {
   if (play) lastPlayIntentAt = Date.now();
-  if (play) nativeX.clearManualPauseFlag();
-  else nativeX.setManualPause(true);
+  if (play) nativeX.clearManualPauseFlag('load-track');
+  else nativeX.setManualPause(true, pauseSource);
 
   const transcoding = requiresTranscoding(track.codec);
   if (transcoding && track.dashSrc && dashX.isSupported()) {
@@ -162,14 +180,14 @@ export const maybeWarmStartNext = (): void => {
 // PLAYBACK CONTROLS
 // ======================================================================
 
-export const pause = (): void => {
+export const pause = (source: PauseSource = 'user'): void => {
   // The pause flag lives on the native module. DASH used to skip it, so a
   // minimized tab or a reconnect resumed a track the user had paused.
-  nativeX.setManualPause(true);
+  nativeX.setManualPause(true, source);
   if (activePlayer === 'dash') {
     dashX.pause();
   } else {
-    nativeX.pause();
+    nativeX.pause(source);
   }
 };
 
@@ -182,12 +200,13 @@ export const hardStop = (): void => {
 
 export const isHardStopped = (): boolean => nativeX.isHardStopped();
 
-export const resume = (): void => {
+export const resume = (reason: string = 'user-play'): void => {
   lastPlayIntentAt = Date.now();
   if (activePlayer === 'dash') {
+    nativeX.clearManualPauseFlag(reason);
     dashX.resume();
   } else {
-    nativeX.resume();
+    nativeX.resume(reason);
   }
 };
 
@@ -202,7 +221,9 @@ export const recoverToSavedPosition = (): void => {
 };
 
 export const restart = (): void => {
+  lastPlayIntentAt = Date.now();
   if (activePlayer === 'dash') {
+    nativeX.clearManualPauseFlag('user-restart');
     dashX.restart();
   } else {
     nativeX.restart();
@@ -257,20 +278,37 @@ export const setTrackEndedCallback = (handler: (() => void) | null): void => {
   nativeX.setTrackEndedCallback(handler);
 };
 
+export const setExternalPauseCallback = (handler: (() => void) | null): void => {
+  nativeX.setExternalPauseCallback(handler);
+};
+
+export const hydratePauseLockState = (): void => {
+  nativeX.hydratePauseLockState();
+};
+
 export const requestTrackAdvance = (): void => {
   // Latch + callback live on native regardless of which engine is active.
   nativeX.requestTrackAdvance();
 };
 
-export const clearManualPauseFlag = (): void => {
-  nativeX.clearManualPauseFlag();
+export const clearManualPauseFlag = (reason: string = 'user-play'): void => {
+  nativeX.clearManualPauseFlag(reason);
 };
 
-export const setManualPause = (paused: boolean): void => {
-  nativeX.setManualPause(paused);
+export const setManualPause = (paused: boolean, source: PauseSource = 'user'): void => {
+  nativeX.setManualPause(paused, source);
 };
 
 export const isManualPause = (): boolean => nativeX.isManualPause();
+
+export {
+  clearPauseLock,
+  exitLockRemainingMs,
+  getPauseSource,
+  isExitLockActive,
+  logSuppressedPhantomPlay,
+  msSinceUserPause,
+};
 
 export { describeMediaSessionPausePolicy, mediaSessionPausePolicy, setMediaSessionPausePolicy } from './player.native';
 
@@ -313,7 +351,7 @@ export const isHiddenLoadRecoveryActive = (): boolean => {
 
 export const syncHiddenMediaSession = (positionSec?: number, durationSec?: number): void => {
   if (activePlayer === 'dash') {
-    if (!('mediaSession' in navigator)) return;
+    if (!('mediaSession' in navigator) || nativeX.isHardStopped()) return;
     if (nativeX.isManualPause() && !nativeX.mediaSessionPausePolicy.keepMediaSessionOnManualPause) return;
     navigator.mediaSession.playbackState = nativeX.isManualPause() ? 'paused' : 'playing';
     if (typeof navigator.mediaSession.setPositionState !== 'function') return;

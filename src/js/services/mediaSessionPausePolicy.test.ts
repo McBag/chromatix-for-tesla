@@ -14,17 +14,40 @@ describe('mediaSessionPausePolicy', () => {
     Object.assign(mediaSessionPausePolicy, defaultMediaSessionPausePolicy);
   });
 
-  test('defaults hold the session and keep the silent loop playing', () => {
+  test('defaults hold the session, keep the silent loop playing, and enable pause lock', () => {
     applyMediaSessionPausePolicyFromSearch('');
     expect(mediaSessionPausePolicy).toEqual(defaultMediaSessionPausePolicy);
     expect(mediaSessionPausePolicy.keepSilentKeepAlivePlayingOnPause).toBe(true);
     expect(mediaSessionPausePolicy.hardStopOnMediaSessionDoubleTap).toBe(true);
-    expect(describeMediaSessionPausePolicy()).toBe('hold=1 silentPlaying=1 stopAsPause=0 hardStop=1');
+    expect(mediaSessionPausePolicy.pauseLockEnabled).toBe(true);
+    expect(mediaSessionPausePolicy.exitPauseLockMinutes).toBe(2);
+    expect(mediaSessionPausePolicy.allowMediaSessionResumeAfterExitLock).toBe(true);
+    expect(describeMediaSessionPausePolicy()).toBe(
+      'hold=1 silentPlaying=1 stopAsPause=0 hardStop=1 pauseLock=1 lockMin=2 exitTapResume=1'
+    );
   });
 
   test('?msHardStop=0 switches the double-tap hard stop off', () => {
     expect(parseMediaSessionPausePolicySearch('?msHardStop=0')).toEqual({
       hardStopOnMediaSessionDoubleTap: false,
+    });
+  });
+
+  test('parses pause-lock URL flags (?pauseLock, ?pauseLockMin, ?pauseLockStrict)', () => {
+    expect(parseMediaSessionPausePolicySearch('?pauseLock=0')).toEqual({
+      pauseLockEnabled: false,
+    });
+    expect(parseMediaSessionPausePolicySearch('?pauseLock=strict&pauseLockMin=5')).toEqual({
+      pauseLockEnabled: true,
+      allowMediaSessionResumeAfterExitLock: false,
+      exitPauseLockMinutes: 5,
+    });
+    expect(parseMediaSessionPausePolicySearch('?pauseLockMin=0&pauseLockStrict=1')).toEqual({
+      exitPauseLockMinutes: 0,
+      allowMediaSessionResumeAfterExitLock: false,
+    });
+    expect(parseMediaSessionPausePolicySearch('?pauseLockMin=999')).toEqual({
+      exitPauseLockMinutes: 60,
     });
   });
 
@@ -49,7 +72,7 @@ describe('mediaSessionPausePolicy', () => {
     expect(mediaSessionPausePolicy.keepSilentKeepAlivePlayingOnPause).toBe(true);
     expect(mediaSessionPausePolicy.registerMediaSessionStopAsPause).toBe(true);
     expect(seen.length).toBeGreaterThanOrEqual(1);
-    expect(seen.at(-1)).toBe('hold=1 silentPlaying=1 stopAsPause=1 hardStop=1');
+    expect(seen.at(-1)).toBe('hold=1 silentPlaying=1 stopAsPause=1 hardStop=1 pauseLock=1 lockMin=2 exitTapResume=1');
     unsubscribe();
   });
 });

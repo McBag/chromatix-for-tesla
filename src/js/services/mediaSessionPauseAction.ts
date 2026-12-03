@@ -11,7 +11,14 @@ export const mediaSessionDuplicatePauseMs = 200;
 export const mediaSessionDoubleTapStopMs = 700;
 
 export type MediaSessionPauseDecision =
-  'ignore-play-intent' | 'ignore-duplicate' | 'ignore-in-app-pause' | 'pause' | 'resume' | 'hard-stop';
+  | 'ignore-play-intent'
+  | 'ignore-duplicate'
+  | 'ignore-in-app-pause'
+  | 'ignore-exit-lock'
+  | 'pause'
+  | 'resume'
+  | 'resume-from-exit'
+  | 'hard-stop';
 
 export type MediaSessionPauseActionInput = {
   sincePlayIntentMs: number;
@@ -23,6 +30,10 @@ export type MediaSessionPauseActionInput = {
   hardStopOnDoubleTap?: boolean;
   duplicatePauseMs?: number;
   doubleTapStopMs?: number;
+  isHardStopped?: boolean;
+  exitLockRemainingMs?: number;
+  msSincePause?: number;
+  allowResumeAfterExitLock?: boolean;
 };
 
 /**
@@ -31,6 +42,9 @@ export type MediaSessionPauseActionInput = {
  * pause came from the Tesla bar, not from the in-app pause button. With `hardStopOnDoubleTap`,
  * a second tap inside the double-tap window hard-stops and a later one resumes; without it,
  * the old debounce applies so one tap cannot pause and immediately resume.
+ *
+ * After an exit-signal hard stop, all taps are suppressed during the timed exit lock; once
+ * it expires, a single tap resumes when `allowResumeAfterExitLock` is enabled.
  */
 export const resolveMediaSessionPauseAction = ({
   sincePlayIntentMs,
@@ -42,8 +56,21 @@ export const resolveMediaSessionPauseAction = ({
   hardStopOnDoubleTap = false,
   duplicatePauseMs = mediaSessionDuplicatePauseMs,
   doubleTapStopMs = mediaSessionDoubleTapStopMs,
+  isHardStopped = false,
+  exitLockRemainingMs = 0,
+  msSincePause = Infinity,
+  allowResumeAfterExitLock = false,
 }: MediaSessionPauseActionInput): MediaSessionPauseDecision => {
   if (sincePlayIntentMs < playIntentGuardMs) return 'ignore-play-intent';
+  if (isManualPause && isHardStopped) {
+    if (exitLockRemainingMs > 0) return 'ignore-exit-lock';
+    if (allowResumeAfterExitLock) {
+      // Even with a 0-minute exit timer, ignore a duplicate event of the double-tap itself.
+      if (msSincePause < doubleTapStopMs) return 'ignore-duplicate';
+      return 'resume-from-exit';
+    }
+    return 'ignore-in-app-pause';
+  }
   if (isManualPause && isMediaSessionManualPause) {
     if (hardStopOnDoubleTap) {
       if (msSinceLastMediaSessionPause < duplicatePauseMs) return 'ignore-duplicate';

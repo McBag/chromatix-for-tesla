@@ -135,6 +135,51 @@ describe('resolveMediaSessionPauseAction', () => {
         resolveMediaSessionPauseAction({ ...tesla, sincePlayIntentMs: 300, msSinceLastMediaSessionPause: 400 })
       ).toBe('ignore-play-intent');
     });
+
+    test('suppresses taps during exit lock and resumes on a single tap once it expires', () => {
+      const hardStoppedInput = {
+        ...tesla,
+        isMediaSessionManualPause: false,
+        msSinceLastMediaSessionPause: Infinity,
+        isHardStopped: true,
+        allowResumeAfterExitLock: true,
+      };
+      expect(
+        resolveMediaSessionPauseAction({
+          ...hardStoppedInput,
+          exitLockRemainingMs: 90_000,
+          msSincePause: 30_000,
+        })
+      ).toBe('ignore-exit-lock');
+
+      // Duplicate tap guard even if exit timer is 0
+      expect(
+        resolveMediaSessionPauseAction({
+          ...hardStoppedInput,
+          exitLockRemainingMs: 0,
+          msSincePause: 250,
+        })
+      ).toBe('ignore-duplicate');
+
+      // Once timer expired, a single tap resumes
+      expect(
+        resolveMediaSessionPauseAction({
+          ...hardStoppedInput,
+          exitLockRemainingMs: 0,
+          msSincePause: 125_000,
+        })
+      ).toBe('resume-from-exit');
+
+      // Strict mode ignores taps even after expiry
+      expect(
+        resolveMediaSessionPauseAction({
+          ...hardStoppedInput,
+          allowResumeAfterExitLock: false,
+          exitLockRemainingMs: 0,
+          msSincePause: 125_000,
+        })
+      ).toBe('ignore-in-app-pause');
+    });
   });
 
   test('the double-tap window sits between the duplicate guard and the old debounce scale', () => {

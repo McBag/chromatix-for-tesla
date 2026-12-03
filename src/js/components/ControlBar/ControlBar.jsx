@@ -180,7 +180,7 @@ export const PrimaryControls = ({ fullPageMode }) => {
       playPause: () =>
         !isDisabled && (!playerPlaying ? dispatch.playerModel.playerResume() : dispatch.playerModel.playerPause()),
       play: () => !isDisabled && dispatch.playerModel.playerResume(),
-      pause: () => !isDisabled && dispatch.playerModel.playerPause(),
+      pause: (source) => !isDisabled && dispatch.playerModel.playerPause(source),
       stop: () => !isDisabled && dispatch.playerModel.playerStop(),
       prev: () => !isDisabled && dispatch.playerModel.playerPrev(),
       next: () => !isDisabled && dispatch.playerModel.playerNext(),

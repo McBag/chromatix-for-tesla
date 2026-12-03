@@ -14,7 +14,10 @@
 //   ?msSilent=0  -> pause the silent keep-alive during pause (default 1, stays playing)
 //   ?msHold=0    -> tear down keep-alive on pause (default 1)
 //   ?msStop=1    -> register stop as a session-preserving pause (default 0)
-//   ?msHardStop=0 -> quick second bar tap no longer hard-stops the stream (default 1)
+//   ?msHardStop=0     -> quick second bar tap no longer hard-stops the stream (default 1)
+//   ?pauseLock=0      -> disable pause lock & external-pause locking (default 1)
+//   ?pauseLock=strict -> keep Media Session play blocked even after exit lock expires
+//   ?pauseLockMin=2   -> exit-signal timed lock duration in minutes (default 2, 0=off)
 //
 // When enabled it instruments every audio element, play()/pause()/load()
 // calls (with caller names from the stack), the Media Session API,
@@ -500,6 +503,7 @@ const buildOverlay = (): void => {
   const holdBtn = mkPolicyBtn('');
   const stopBtn = mkPolicyBtn('');
   const hardStopBtn = mkPolicyBtn('');
+  const pauseLockBtn = mkPolicyBtn('');
   const paintPolicyButtons = (): void => {
     const policy = mediaSessionPausePolicy;
     silentBtn.textContent = policy.keepSilentKeepAlivePlayingOnPause ? 'Silent: play' : 'Silent: pause';
@@ -510,6 +514,10 @@ const buildOverlay = (): void => {
     stopBtn.style.background = policy.registerMediaSessionStopAsPause ? '#a60' : '#444';
     hardStopBtn.textContent = policy.hardStopOnMediaSessionDoubleTap ? 'HardStop 2×: on' : 'HardStop 2×: off';
     hardStopBtn.style.background = policy.hardStopOnMediaSessionDoubleTap ? '#084' : '#a60';
+    pauseLockBtn.textContent = policy.pauseLockEnabled
+      ? `PauseLock: ${policy.allowMediaSessionResumeAfterExitLock ? `${policy.exitPauseLockMinutes}m` : 'strict'}`
+      : 'PauseLock: off';
+    pauseLockBtn.style.background = policy.pauseLockEnabled ? '#084' : '#a60';
   };
   paintPolicyButtons();
   silentBtn.onclick = () => {
@@ -540,14 +548,29 @@ const buildOverlay = (): void => {
     paintPolicyButtons();
     dlog(`MS policy ${describeMediaSessionPausePolicy()}`);
   };
-  policyBar.append(silentBtn, holdBtn, stopBtn, hardStopBtn);
+  pauseLockBtn.onclick = () => {
+    setMediaSessionPausePolicy({
+      pauseLockEnabled: !mediaSessionPausePolicy.pauseLockEnabled,
+    });
+    paintPolicyButtons();
+    dlog(`MS policy ${describeMediaSessionPausePolicy()}`);
+  };
+  policyBar.append(silentBtn, holdBtn, stopBtn, hardStopBtn, pauseLockBtn);
 
   root.append(bar, ua, policyBar, list);
 
   const colorFor = (msg: string): string => {
-    if (msg.startsWith('CALL play')) return '#7f7';
-    if (msg.startsWith('CALL pause')) return '#f88';
-    if (msg.startsWith('PLAY REJECTED') || msg.startsWith('JS') || msg.startsWith('STOP')) return '#f55';
+    if (msg.startsWith('CALL play') || msg.startsWith('RESUMED-BY-TAP')) return '#7f7';
+    if (msg.startsWith('CALL pause') || msg.startsWith('PAUSE external')) return '#f88';
+    if (msg.startsWith('PHANTOM PLAY')) return '#fa4';
+    if (
+      msg.startsWith('PLAY REJECTED') ||
+      msg.startsWith('JS') ||
+      msg.startsWith('STOP') ||
+      msg.startsWith('EXIT-SIGNAL') ||
+      msg.startsWith('PAUSE-LOCK')
+    )
+      return '#f55';
     if (msg.startsWith('MS ACTION')) return '#ff0';
     if (msg.startsWith('MS')) return '#fc6';
     if (msg.startsWith('STORE')) return '#6cf';
