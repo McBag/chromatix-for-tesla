@@ -11,6 +11,14 @@ import {
   subscribeMediaSessionPausePolicy,
 } from './mediaSessionPausePolicy';
 import {
+  beginNetworkStall,
+  cancelNetworkStall,
+  endNetworkStall,
+  isBrowserOffline,
+  isNetworkInducedPause,
+  isNetworkStallActive,
+} from './networkStall';
+import {
   clearPauseLock,
   engagePauseLock,
   exitLockRemainingMs,
@@ -18,6 +26,7 @@ import {
   hydratePauseLock,
   isUserPaused,
   logSuppressedPhantomPlay,
+  msSinceUserPause,
   type PauseSource,
 } from './pauseLock';
 
@@ -86,6 +95,8 @@ let lastHiddenAt = 0;
 let lastTrackStartAt = 0;
 let visibilityListenerBound = false;
 const intentionalPausePending = new WeakMap<HTMLAudioElement, number>();
+// Last `waiting` / `stalled` per element: an app-external pause right after one is the network.
+const lastWaitingAt = new WeakMap<HTMLAudioElement, number>();
 let advanceFired = false;
 let hiddenPlayFailCount = 0;
 let lastProgressSampleMs = 0;
@@ -220,6 +231,22 @@ export const triggerExternalPause = (detail: string = 'audio element paused outs
   onExternalPauseCallback?.();
 };
 
+/**
+ * A network failure noticed shortly after an `'external'` pause means the dead zone
+ * caused that pause (the element paused before the error surfaced). Undo that lock so
+ * the stall controller may resume. User, Tesla-bar, Stop and Grok-bar pauses are never
+ * touched; only a fresh `'external'` lock within `windowMs` qualifies.
+ */
+export const reclassifyRecentExternalPause = (windowMs: number, now: number = Date.now()): boolean => {
+  if (!pausedByUser || hardStopped || getPauseSource() !== 'external') return false;
+  const since = msSinceUserPause(now);
+  if (!(since < windowMs)) return false;
+  pausedByUser = false;
+  clearPauseLock('network-stall');
+  dlog(`NET external pause reclassified as network stall (${since}ms after pause) -> auto-resume allowed`);
+  return true;
+};
+
 /** Restore persisted pause-lock state from `localStorage` on startup. */
 export const hydratePauseLockState = (): void => {
   hydratePauseLock();
@@ -260,6 +287,43 @@ const appendPlayerElement = (element: HTMLAudioElement | null): void => {
 
 const isActivePlayer = (element: HTMLAudioElement): boolean => element === playerElement;
 
+// Buffer ran dry and nothing moves for this long (or the browser is offline): treat it as
+// a dead zone even if the element never pauses or errors.
+const waitingStallMs = 20000;
+let waitingWatchdogId: number | null = null;
+
+const armWaitingWatchdog = (element: HTMLAudioElement): void => {
+  if (typeof window === 'undefined') return;
+  if (isBrowserOffline()) {
+    snapshotElementPosition(element);
+    beginNetworkStall('offline', lastGoodPositionSec);
+    return;
+  }
+  if (waitingWatchdogId != null) window.clearTimeout(waitingWatchdogId);
+  const startPos = Number.isFinite(element.currentTime) ? element.currentTime : 0;
+  waitingWatchdogId = window.setTimeout(() => {
+    waitingWatchdogId = null;
+    if (!isActivePlayer(element) || pausedByUser || !element.src || isNetworkStallActive()) return;
+    const pos = Number.isFinite(element.currentTime) ? element.currentTime : 0;
+    if (element.readyState <= HAVE_CURRENT_DATA && Math.abs(pos - startPos) < 0.5) {
+      dlog(`NET buffer empty for ${waitingStallMs / 1000}s (readyState=${element.readyState}) pos=${pos.toFixed(1)}s`);
+      beginNetworkStall('stalled', lastGoodPositionSec);
+    }
+  }, waitingStallMs);
+};
+
+const isNetworkPauseFor = (element: HTMLAudioElement, now: number = Date.now()): boolean => {
+  const waitingAt = lastWaitingAt.get(element);
+  return isNetworkInducedPause({
+    offline: isBrowserOffline(),
+    stallActive: isNetworkStallActive(),
+    mediaErrorCode: element.error?.code ?? null,
+    networkState: typeof element.networkState === 'number' ? element.networkState : 0,
+    readyState: element.readyState,
+    msSinceWaiting: waitingAt ? now - waitingAt : Infinity,
+  });
+};
+
 const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volumeMuted: boolean): void => {
   pauseElementIntentionally(element);
   element.volume = volumeMuted ? 0 : volumeLevel / 100;
@@ -272,6 +336,20 @@ const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volu
     if (!isActivePlayer(element)) return;
     applyPendingSeek(element);
     onCanPlayCb();
+  });
+  // A seek requested before metadata (resume mid-song after reload) lands as soon as it can.
+  element.addEventListener('loadedmetadata', () => {
+    if (!isActivePlayer(element)) return;
+    applyPendingSeek(element);
+  });
+  element.addEventListener('seeked', () => {
+    if (!isActivePlayer(element) || pendingSeekSec == null) return;
+    // Seeks inside the buffer never fire canplay; clear the target here so a later
+    // recovery cannot jump back to an old seek position.
+    if (Math.abs((element.currentTime || 0) - pendingSeekSec) <= positionDriftSec) {
+      lastGoodPositionSec = pendingSeekSec;
+      pendingSeekSec = null;
+    }
   });
   element.addEventListener('ended', () => {
     if (!isActivePlayer(element)) return;
@@ -329,6 +407,7 @@ const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volu
       return;
     }
     stopHiddenLoadRecovery();
+    endNetworkStall('playing');
     ensureAudioKeepAlive();
     if (!trackEndPollId) {
       startTrackEndPolling();
@@ -338,15 +417,19 @@ const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volu
   element.addEventListener('timeupdate', () => {
     if (!isActivePlayer(element)) return;
     snapshotElementPosition(element);
+    if (!element.seeking) retireStalePendingSeek(element.currentTime || 0);
     if (pausedByUser) return;
     maybeWarmStartNext();
   });
   element.addEventListener('stalled', () => {
+    lastWaitingAt.set(element, Date.now());
     if (isActivePlayer(element) && !pausedByUser) {
       ensureHiddenLoadRecovery();
     }
   });
   element.addEventListener('waiting', () => {
+    lastWaitingAt.set(element, Date.now());
+    if (isActivePlayer(element) && !pausedByUser) armWaitingWatchdog(element);
     if (isActivePlayer(element) && !pausedByUser) {
       ensureHiddenLoadRecovery();
     }
@@ -372,6 +455,17 @@ const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volu
     }
 
     if (pausedByUser) return;
+
+    // Dead zone / empty buffer / failed fetch: not a user or Grok pause. Never lock it;
+    // the network-stall controller resumes at this position when the connection is back.
+    if (isNetworkPauseFor(element)) {
+      snapshotElementPosition(element);
+      dlog(
+        `NET pause treated as network stall (online=${isBrowserOffline() ? 0 : 1} readyState=${element.readyState} networkState=${element.networkState} err=${element.error?.code ?? 0}) pos=${lastGoodPositionSec.toFixed(1)}s`
+      );
+      beginNetworkStall('pause-while-buffering', lastGoodPositionSec);
+      return;
+    }
 
     // External pause (e.g. Grok voice command, phone call, vehicle audio focus loss):
     // lock playback just like a manual pause unless we are inside the brief minimize/track-switch
@@ -1068,7 +1162,7 @@ const isElementAtTrackEnd = (element: HTMLAudioElement): boolean => {
   return progressMs >= durationMs - trackEndEpsilonMs;
 };
 
-export const recoverToSavedPosition = (play: boolean = true): void => {
+export const recoverToSavedPosition = (play: boolean = true, opts?: { force?: boolean }): void => {
   const element = getCurrentPlayerElement();
   if (!element?.src) return;
   if (pausedByUser && !play) return;
@@ -1077,6 +1171,10 @@ export const recoverToSavedPosition = (play: boolean = true): void => {
   retireStalePendingSeek(element.currentTime || 0);
   const target = pendingSeekSec != null ? pendingSeekSec : lastGoodPositionSec;
   const needsReload = Boolean(element.ended || element.error || element.readyState < 1);
+
+  // During a dead zone the stall controller owns reloads (with backoff). Reloading from
+  // every 250 ms poll would hammer a dead connection and reset the buffer each time.
+  if (needsReload && isNetworkStallActive() && !opts?.force) return;
 
   if (needsReload) {
     const src = element.src;
@@ -1466,6 +1564,7 @@ const playWhenReady = (element: HTMLAudioElement, playToken: number): void => {
 };
 
 export const setManualPause = (paused: boolean, source: PauseSource = 'user'): void => {
+  if (paused) cancelNetworkStall(`pause-${source}`);
   if (paused && hardStopped) {
     pausedByUser = true;
     engagePauseLock(source);
@@ -1534,9 +1633,11 @@ export const loadTrack = (
   trackSrc: string,
   progress: number = 0,
   play: boolean = true,
-  durationMs: number = 0
+  durationMs: number = 0,
+  opts?: { forceReload?: boolean }
 ): void => {
   console.log('%c--- player - loadTrack ---', 'color:#a18507');
+  const forceReload = Boolean(opts?.forceReload);
   gaplessGeneration += 1;
   stopHiddenLoadRecovery();
   resetTrackAdvanceLatch();
@@ -1567,7 +1668,13 @@ export const loadTrack = (
   // create a gap and stutter at the start of the next song.
   // A network/decode error leaves src in place. Reloading is the retry; play() on
   // the broken element fails and the queue then skips the song.
-  if (playerElement && sameSrc(playerElement.src, trackSrc) && !playerElement.ended && !playerElement.error) {
+  if (
+    !forceReload &&
+    playerElement &&
+    sameSrc(playerElement.src, trackSrc) &&
+    !playerElement.ended &&
+    !playerElement.error
+  ) {
     if (progress) {
       playerElement.currentTime = progress / 1000;
       lastGoodPositionSec = progress / 1000;
@@ -1589,7 +1696,7 @@ export const loadTrack = (
   warmStartActive = false;
   clearGaplessTimer();
 
-  if (tryAdoptStandby(trackSrc, progress, play, playToken)) {
+  if (!forceReload && tryAdoptStandby(trackSrc, progress, play, playToken)) {
     return;
   }
 
@@ -1639,6 +1746,7 @@ export const hardStop = (): void => {
 
   pausedByUser = true;
   hardStopped = true;
+  cancelNetworkStall('stop');
   clearMediaSessionPauseOrigin();
   activePlayToken += 1;
   engagePauseLock('exit');
@@ -1792,12 +1900,27 @@ export const setProgress = (progress: number): void => {
   const target = Math.max(0, progress / 1000);
   lastGoodPositionSec = target;
   pendingSeekSec = target;
+  const readyState = playerElement.readyState;
   try {
     playerElement.currentTime = target;
   } catch {
-    // applied on canplay
+    // applied on loadedmetadata / canplay
   }
+  // Seeked within the buffer (or the element already reports the target): nothing pending.
+  if (
+    readyState >= 1 &&
+    Math.abs((playerElement.currentTime || 0) - target) <= positionDriftSec &&
+    !playerElement.seeking
+  ) {
+    pendingSeekSec = null;
+  }
+  dlog(
+    `SEEK native target=${target.toFixed(1)}s paused=${playerElement.paused ? 1 : 0} readyState=${readyState}${pendingSeekSec != null ? ' pending' : ''}`
+  );
 };
+
+/** Seek target that has not landed yet, in seconds (`null` when none). */
+export const getPendingSeekSec = (): number | null => pendingSeekSec;
 
 export const getCurrentProgress = (): number => {
   if (!playerElement) return 0;

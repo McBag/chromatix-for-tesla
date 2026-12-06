@@ -276,3 +276,23 @@ export const resolveMediaSessionPlayAction = ({
 
   return 'suppress-pause-lock';
 };
+
+/**
+ * Media Session seek while paused: a seek never starts playback, so it is allowed during
+ * normal pauses (`user`, `media-session`, `init` after a paused reload). It stays blocked
+ * after Stop (`exit` / hard stop) and external (Grok/OS) pauses, where phantom bar events occur.
+ */
+export const isSeekBlockedByPauseLock = ({
+  pauseLockEnabled,
+  isUserPaused: paused,
+  pauseSource,
+  isHardStopped,
+}: {
+  pauseLockEnabled: boolean;
+  isUserPaused: boolean;
+  pauseSource: PauseSource | null;
+  isHardStopped: boolean;
+}): boolean => {
+  if (!pauseLockEnabled || !paused) return false;
+  return isHardStopped || pauseSource === 'exit' || pauseSource === 'external';
+};

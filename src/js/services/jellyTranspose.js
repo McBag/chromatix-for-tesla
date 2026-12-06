@@ -502,7 +502,7 @@ const transposeTrackData = (track, libraryId, serverBaseUrl, accessToken) => {
     duration: track.RunTimeTicks / 10000,
     userRating: null,
     isFavourite: track.UserData?.IsFavorite || false,
-    releaseDate: track.PremiereDate || null,
+    releaseDate: track.PremiereDate || (track.ProductionYear ? track.ProductionYear + '-01-01' : null),
     thumbSm: getThumb(track, serverBaseUrl, accessToken, thumbSizeSmall),
     thumbMd: getThumb(track, serverBaseUrl, accessToken, thumbSizeMedium),
     src,

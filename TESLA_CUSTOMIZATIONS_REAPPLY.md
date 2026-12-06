@@ -125,7 +125,9 @@ npx serve -s build -l 4173
 - **Trusted duration:** `resolveTrustedDurationSec` prefers the live element when it looks complete; uses library metadata when the element duration collapsed (buffered length ≈ `currentTime`). Live duration that is only a few seconds longer than metadata is trusted (metadata can be short).
 - **Track-end advance:** poll + `ended`; `requestTrackAdvance` latch once per track; callback → `playerAutoNext`. Wall-clock fallback only in the **last 2 s** (a stall at 85% is a network freeze, not the end).
 - **Gapless A/B:** next src is preloaded on a standby `<audio>`. The next element `play()`s ~80 ms (visible) / ~320 ms (hidden) before the current one ends, then pointers swap. The old 2.5 s hidden warm-start is gone — it started song N+1 early and, after the latch reset in `loadTrack`, could skip another song. `commitGaplessHandoff` will not fire a second auto-next if Redux already adopted the standby. Keep-alive will not wall-clock-advance in the first 2.5 s after a swap.
+- **Network stall (dead zone, `networkStall.ts`):** an app-external `<audio>` pause is a network stall, not an `'external'` pause lock, when the browser is offline, a stall is active, the element has `MEDIA_ERR_NETWORK` / `NETWORK_NO_SOURCE`, or the buffer is empty (`readyState <= 2`) within 15 s of `waiting`/`stalled`. 20 s of empty buffer without progress also starts a stall. An `'external'` lock younger than 5 s is reclassified when the network failure surfaces right after it (`reclassifyRecentExternalPause`); user, Tesla-bar, Stop and older external pauses are never touched. The controller retries on a 2/4/8/15/30 s backoff (soft `play()` first, then a forced reload via `playerNetworkRetry` → `playerLoadIndex({ forceReload })` with a fresh stream/manifest at the live position), immediately on `online`, waits without reloading while `navigator.onLine === false`, and gives up after 10 minutes (normal external pause, Play resumes). Any pause / Stop cancels it. Polling never hard-reloads during a stall. `playerError` uses `classifyPlaybackError`: network / offline / stall → stall mode; decode → same-track retry; dash.js and format errors probe the host with a `no-cors` HEAD first and only skip a track when the host is reachable. Keep-alive noise is unchanged.
 - **Playback errors:** ignore `MEDIA_ERR_ABORTED` (intentional `src` change). `MEDIA_ERR_NETWORK` / `MEDIA_ERR_DECODE` retry the **same** track at the saved position (≤5), including after pause if the user then resumes. Other errors / exhausted retries still `playerAutoNext` so a truly dead file does not freeze the queue. While `_manualPause` is set, a transient error only flags `playerTrackError` and waits for resume.
+- **Seek after mid-song resume:** native applies `pendingSeekSec` on `loadedmetadata` + `canplay`, clears it on `seeked`, and retires it on `timeupdate` once playback passed it (a stale target used to pull a later recovery back). DASH seeks only through dash.js (`trySeek`, guarded by `isReady()`), keeps an un-issued target pending even when it is behind the current time, applies it on `STREAM_INITIALIZED` / `PLAYBACK_METADATA_LOADED` / `canplay`, and `resume` still plays when the seek has to wait. `player.ts` `setProgress` pushes `setPositionState` immediately, bumps `getSeekGeneration()` (re-seeds the wall-clock end in `usePlaybackKeepAlive`), and the store saves the position (`setSeekCallback`). Media Session `seekforward` / `seekbackward` / `seekto` are allowed during `user` / `media-session` / `init` pauses (`isSeekBlockedByPauseLock`) and blocked after Stop and external pauses. `models.player` also saves the live position on `pagehide` / hidden.
 - **Seek UI:** `RangeSlider` passes the live input value on mouse/touch up; `usePlayerProgress` keeps a ref so debounce + React state cannot seek to the previous second. `playerProgress` always persists (including while paused).
 - **`useTeslaOptimization`:** only `syncHiddenMediaSession` / nudge — **do not** recreate `MediaMetadata` on the poll (cancels cover image loads).
 - **MediaSession title format:** plain track title via `formatMediaSessionTitle`. The `artist` field is `Artist - Album` via `formatMediaSessionArtist` when an album is present (real Unicode, no umlaut rewriting). The `album` field is still set separately.
@@ -208,10 +210,12 @@ controlBarAlbum: true,
 
 ### Tesla player lines
 
-| Line | Field    | Value                                         |
-| ---- | -------- | --------------------------------------------- |
-| 1    | `title`  | Track title (`formatMediaSessionTitle`)       |
-| 2    | `artist` | `Artist - Album` (`formatMediaSessionArtist`) |
+| Line | Field    | Value                                                                                      |
+| ---- | -------- | ------------------------------------------------------------------------------------------ |
+| 1    | `title`  | Track title (`formatMediaSessionTitle`)                                                    |
+| 2    | `artist` | `Artist - Album (Year)` (`formatMediaSessionArtist`); no brackets when the year is unknown |
+
+The year comes from `resolveMediaSessionYear` (`albumYear` / `parentYear` / `releaseDate` / `year`; Plex tracks carry `parentYear` as `releaseDate`, Jellyfin `PremiereDate` or `ProductionYear`). The `album` field is `Album (Year)`. `ControlBar` passes `releaseDate` into `useMediaMeta` so both metadata writers build identical metadata and the same-metadata guard still skips re-sends.
 
 Metadata is set on track load (`teslaSetMetadataFromTrack` in `playerLoadTrackList` / `playerLoadIndex`) and via `useMediaMeta`. Unicode is kept as-is. The `album` field remains set even though Tesla line 2 already includes the album name. A second call with the same title, artist, album, and artwork URLs does not assign a new `MediaMetadata` (Tesla can cancel an in-flight cover load on album change). If a later update has no artwork, the existing cover is kept. With `?debug=1`, each update is logged as `MS artwork action=set|skip|preserve` (tokens redacted).
 
@@ -323,6 +327,7 @@ On merge conflicts in `bridge.js`: **take upstream**, keep Tesla player/store co
 | ------------------------------------------- | ------------------------------------------ |
 | `src/js/utils/teslaArtworkFix.ts`           | MediaSession title/artist + artwork helper |
 | `src/js/utils/trustedDuration.ts`           | Live vs metadata duration for track-end    |
+| `src/js/services/networkStall.ts`           | Dead-zone stall detection + resume backoff |
 | `src/js/hooks/usePlaybackKeepAlive.ts`      | Background multi-song keep-alive           |
 | `src/js/hooks/useTeslaOptimization.ts`      | MediaSession position poll                 |
 | `src/js/hooks/useMediaControls.ts`          | MediaSession actions (ignore hidden pause) |

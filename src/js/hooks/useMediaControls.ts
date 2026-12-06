@@ -16,7 +16,7 @@ import {
   mediaSessionPausePolicy,
   subscribeMediaSessionPausePolicy,
 } from 'js/services/mediaSessionPausePolicy';
-import { resolveMediaSessionPlayAction, type PauseSource } from 'js/services/pauseLock';
+import { isSeekBlockedByPauseLock, resolveMediaSessionPlayAction, type PauseSource } from 'js/services/pauseLock';
 
 interface MediaControlHandlers {
   play: () => void;
@@ -27,6 +27,7 @@ interface MediaControlHandlers {
 
 interface SeekDetails {
   seekOffset?: number;
+  seekTime?: number;
 }
 
 const hiddenPauseGraceMs = 4000;
@@ -69,12 +70,31 @@ const useMediaControls = (handlers: MediaControlHandlers): null => {
       playerX.setProgress(clamped);
     };
 
+    // Seeking never starts playback, so it stays allowed during a normal pause
+    // (UI / Tesla bar / paused reload). Only Stop and external (Grok/OS) pauses
+    // keep blocking it, because those are where phantom bar events show up.
+    const seekBlocked = (action: string): boolean => {
+      const blocked = isSeekBlockedByPauseLock({
+        pauseLockEnabled: mediaSessionPausePolicy.pauseLockEnabled,
+        isUserPaused: playerX.isManualPause(),
+        pauseSource: playerX.getPauseSource(),
+        isHardStopped: playerX.isHardStopped(),
+      });
+      if (blocked) playerX.logSuppressedPhantomPlay(action);
+      return blocked;
+    };
+
     if (!keyboardMediaKeys) {
       dlog('MS handlers noop (keyboardMediaKeys=0)');
       navigator.mediaSession.setActionHandler('play', noop);
       navigator.mediaSession.setActionHandler('pause', noop);
       navigator.mediaSession.setActionHandler('seekbackward', noop);
       navigator.mediaSession.setActionHandler('seekforward', noop);
+      try {
+        navigator.mediaSession.setActionHandler('seekto', noop);
+      } catch {
+        // older Chromium builds without "seekto"
+      }
       navigator.mediaSession.setActionHandler('previoustrack', noop);
       navigator.mediaSession.setActionHandler('nexttrack', noop);
     } else {
@@ -202,19 +222,25 @@ const useMediaControls = (handlers: MediaControlHandlers): null => {
       });
 
       navigator.mediaSession.setActionHandler('seekbackward', (details: SeekDetails | null) => {
-        if (mediaSessionPausePolicy.pauseLockEnabled && playerX.isManualPause()) {
-          playerX.logSuppressedPhantomPlay('ms-seekbackward');
-          return;
-        }
+        if (seekBlocked('ms-seekbackward')) return;
         seekBy(-1, details?.seekOffset);
       });
       navigator.mediaSession.setActionHandler('seekforward', (details: SeekDetails | null) => {
-        if (mediaSessionPausePolicy.pauseLockEnabled && playerX.isManualPause()) {
-          playerX.logSuppressedPhantomPlay('ms-seekforward');
-          return;
-        }
+        if (seekBlocked('ms-seekforward')) return;
         seekBy(1, details?.seekOffset);
       });
+      try {
+        navigator.mediaSession.setActionHandler('seekto', (details: SeekDetails | null) => {
+          if (seekBlocked('ms-seekto')) return;
+          const seekTimeSec = details?.seekTime;
+          if (typeof seekTimeSec !== 'number' || !Number.isFinite(seekTimeSec)) return;
+          const duration = playerX.getCurrentDuration() * 1000;
+          const target = Math.max(0, seekTimeSec * 1000);
+          playerX.setProgress(duration > 0 ? Math.min(target, Math.max(0, duration - 250)) : target);
+        });
+      } catch {
+        // older Chromium builds without "seekto"
+      }
       navigator.mediaSession.setActionHandler('previoustrack', () => {
         if (mediaSessionPausePolicy.pauseLockEnabled && playerX.isManualPause()) {
           playerX.logSuppressedPhantomPlay('ms-previoustrack');
@@ -259,6 +285,11 @@ const useMediaControls = (handlers: MediaControlHandlers): null => {
         navigator.mediaSession.setActionHandler('pause', null);
         navigator.mediaSession.setActionHandler('seekbackward', null);
         navigator.mediaSession.setActionHandler('seekforward', null);
+        try {
+          navigator.mediaSession.setActionHandler('seekto', null);
+        } catch {
+          // older Chromium builds without "seekto"
+        }
         navigator.mediaSession.setActionHandler('previoustrack', null);
         navigator.mediaSession.setActionHandler('nexttrack', null);
         navigator.mediaSession.setActionHandler('stop', null);

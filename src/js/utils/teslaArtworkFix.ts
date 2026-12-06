@@ -11,6 +11,11 @@ interface TrackLike {
   title?: string;
   artist?: string;
   album?: string;
+  /** ISO date / year string from Plex (`parentYear`) or Jellyfin (`PremiereDate` / `ProductionYear`). */
+  releaseDate?: string | null;
+  year?: number | string | null;
+  albumYear?: number | string | null;
+  parentYear?: number | string | null;
   thumbSm?: string;
   thumbMd?: string;
   /** Pre-built MediaSession artwork (e.g. from ControlBar). Preferred over thumbs. */
@@ -25,17 +30,46 @@ export const formatMediaSessionTitle = (title?: string): string => {
   return (title || '').trim() || 'Chromatix';
 };
 
+const yearPattern = /^\s*(\d{4})/;
+
+const toYear = (value: unknown): number | null => {
+  if (value == null) return null;
+  const match = yearPattern.exec(String(value));
+  if (!match) return null;
+  const year = Number(match[1]);
+  // Plex/Jellyfin use 0 / 0001-01-01 placeholders for "unknown".
+  return year >= 1000 && year <= 2999 ? year : null;
+};
+
 /**
- * Tesla media player line 2 (`artist`): "Artist - Album" when an album is
- * present, otherwise just the artist. The MediaMetadata `album` field is
- * still set separately. Unicode is kept as-is.
+ * Album release year for the Tesla media bar, or `null` when unknown.
+ * Accepts `releaseDate` ("1986-01-01", "1986-11-21T00:00:00Z"), `year`, `albumYear`, `parentYear`.
  */
-export const formatMediaSessionArtist = (artist?: string, album?: string): string => {
+export const resolveMediaSessionYear = (
+  track?: Pick<TrackLike, 'releaseDate' | 'year' | 'albumYear' | 'parentYear'> | null
+): number | null => {
+  if (!track) return null;
+  return toYear(track.albumYear) ?? toYear(track.parentYear) ?? toYear(track.releaseDate) ?? toYear(track.year);
+};
+
+/**
+ * Tesla media player line 2 (`artist`): "Artist - Album (Year)" when an album is
+ * present, otherwise just the artist. The year is only appended when it is known.
+ * The MediaMetadata `album` field is still set separately. Unicode is kept as-is.
+ */
+export const formatMediaSessionArtist = (artist?: string, album?: string, year?: number | null): string => {
   const artistLabel = (artist || '').trim();
   const albumLabel = (album || '').trim();
 
-  if (artistLabel && albumLabel) return `${artistLabel} - ${albumLabel}`;
+  if (artistLabel && albumLabel) return `${artistLabel} - ${albumLabel}${year ? ` (${year})` : ''}`;
   return artistLabel;
+};
+
+/** MediaMetadata `album` field: "Album (Year)" when the year is known. */
+export const formatMediaSessionAlbum = (album?: string, year?: number | null): string => {
+  const albumLabel = (album || '').trim();
+  if (!albumLabel) return '';
+  return year ? `${albumLabel} (${year})` : albumLabel;
 };
 
 const buildArtwork = (track: TrackLike): MediaArtwork[] => {
@@ -89,8 +123,9 @@ export const teslaSetMetadataFromTrack = (track: TrackLike | null | undefined): 
   if (!track || !('mediaSession' in navigator)) return;
 
   const title = formatMediaSessionTitle(track.title);
-  const artist = formatMediaSessionArtist(track.artist, track.album);
-  const album = (track.album || '').trim();
+  const year = resolveMediaSessionYear(track);
+  const artist = formatMediaSessionArtist(track.artist, track.album, year);
+  const album = formatMediaSessionAlbum(track.album, year);
   const incomingArtwork = buildArtwork(track);
   const current = navigator.mediaSession.metadata;
   const preservedArtwork = incomingArtwork.length === 0 && artworkSrcs(current?.artwork).length > 0;

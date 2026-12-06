@@ -4,6 +4,17 @@
 
 import * as dashX from './player.dash';
 import * as nativeX from './player.native';
+import { dlog } from 'js/debug/audioDebug';
+import {
+  beginNetworkStall,
+  cancelNetworkStall,
+  configureNetworkStall,
+  externalPauseReclassifyWindowMs,
+  isBrowserOffline,
+  isNetworkStallActive,
+  retryNetworkStallNow,
+  type NetworkStallReason,
+} from './networkStall';
 import {
   clearPauseLock,
   exitLockRemainingMs,
@@ -39,6 +50,13 @@ let activePlayer: ActivePlayer = 'native';
 let onlineRecoveryBound = false;
 // When playback was last started on purpose (play button, media key, track load).
 let lastPlayIntentAt = 0;
+// Bumped on every seek so wall-clock end detection can re-seed from the new position.
+let seekGeneration = 0;
+let onSeekCb: ((progressMs: number) => void) | null = null;
+let onNetworkRetryCb: (() => void) | null = null;
+let onNetworkPauseReclassifiedCb: (() => void) | null = null;
+
+const networkProbeTimeoutMs = 5000;
 
 /** Milliseconds since playback was last started on purpose. */
 export const msSincePlayIntent = (): number => (lastPlayIntentAt ? Date.now() - lastPlayIntentAt : Infinity);
@@ -71,13 +89,55 @@ export const init = (params: PlayerInitParams): void => {
   if (typeof window !== 'undefined' && !onlineRecoveryBound) {
     onlineRecoveryBound = true;
     window.addEventListener('online', () => {
+      if (isNetworkStallActive()) {
+        retryNetworkStallNow('online');
+        return;
+      }
       if (nativeX.isManualPause()) {
         logSuppressedPhantomPlay('net-online');
         return;
       }
       recoverToSavedPosition();
     });
+    window.addEventListener('offline', () => {
+      dlog(`NET offline event manualPause=${nativeX.isManualPause() ? 1 : 0}`);
+      noteNetworkFailure('offline');
+    });
   }
+  configureNetworkStall({
+    isUserPaused: () => nativeX.isManualPause(),
+    // Buffer must hold future data too: a "playing" element that is waiting on a dead
+    // connection reports not-paused but readyState <= HAVE_CURRENT_DATA.
+    isAudible: () => {
+      const el = getCurrentPlayerElement();
+      return Boolean(el && !el.error && el.readyState >= 3 && isActivePlaybackAudible() && !isBrowserOffline());
+    },
+    retry: (attempt) => {
+      ensureAudioKeepAlive();
+      const el = getCurrentPlayerElement();
+      const broken =
+        !el || Boolean(el.error) || el.ended || el.readyState < 1 || (activePlayer === 'native' && !el.src);
+      if (!broken && attempt <= 2) {
+        // Element still intact (only waiting for data): nudge play() first, a mid-track
+        // load() can cost Tesla media focus. Reload only if that does not help.
+        dlog(`NET retry #${attempt} soft (play at position, readyState=${el?.readyState ?? 0})`);
+        if (activePlayer === 'dash') dashX.recoverToSavedPosition(true);
+        else nativeX.recoverToSavedPosition(true);
+        return;
+      }
+      if (onNetworkRetryCb) {
+        onNetworkRetryCb();
+        return;
+      }
+      if (activePlayer === 'dash') dashX.recoverToSavedPosition(true);
+      else nativeX.recoverToSavedPosition(true, { force: true });
+    },
+    giveUp: () => {
+      // Too long without a connection (car parked?): pause normally at the saved position.
+      nativeX.triggerExternalPause('network-timeout');
+      pause('external');
+    },
+  });
 
   dashX.init({
     ...params,
@@ -117,7 +177,8 @@ export const loadTrack = (
   track: PlayerTrack,
   progress: number = 0,
   play: boolean = true,
-  pauseSource: PauseSource = 'init'
+  pauseSource: PauseSource = 'init',
+  opts?: { forceReload?: boolean }
 ): boolean => {
   if (play) lastPlayIntentAt = Date.now();
   if (play) nativeX.clearManualPauseFlag('load-track');
@@ -143,7 +204,7 @@ export const loadTrack = (
     // Native path: either codec is supported, or the src URL already embeds
     // server-side transcoding (e.g. Jellyfin universal endpoint).
     dashX.unload();
-    nativeX.loadTrack(track.src, progress, play, track.duration || 0);
+    nativeX.loadTrack(track.src, progress, play, track.duration || 0, opts);
     activePlayer = 'native';
   }
   return true;
@@ -235,6 +296,64 @@ export const setProgress = (progress: number): void => {
     dashX.setProgress(progress);
   } else {
     nativeX.setProgress(progress);
+  }
+  seekGeneration += 1;
+  // Tesla bar shows the new position right away instead of after the next 3 s poll.
+  const durationSec = getCurrentDuration();
+  syncHiddenMediaSession(Math.max(0, progress / 1000), durationSec > 0 ? durationSec : undefined);
+  onSeekCb?.(Math.max(0, progress));
+};
+
+/** Incremented on every seek (UI scrubber or Tesla bar). */
+export const getSeekGeneration = (): number => seekGeneration;
+
+/** Persist the position after every seek, so a reload resumes where the user seeked to. */
+export const setSeekCallback = (handler: ((progressMs: number) => void) | null): void => {
+  onSeekCb = handler;
+};
+
+// ======================================================================
+// NETWORK STALL (dead zone, e.g. border crossing)
+// ======================================================================
+
+/** Store hooks: reload the current track at its position; sync UI after a reclassified pause. */
+export const setNetworkRecoveryHandlers = (handlers: { retry: () => void; reclassified: () => void } | null): void => {
+  onNetworkRetryCb = handlers?.retry ?? null;
+  onNetworkPauseReclassifiedCb = handlers?.reclassified ?? null;
+};
+
+/**
+ * Report a network failure (offline, fetch/segment error). Enters stall mode unless the
+ * user holds a pause; a fresh `'external'` pause caused by the same failure is undone first.
+ * Returns `true` when stall mode is active afterwards.
+ */
+export const noteNetworkFailure = (reason: NetworkStallReason): boolean => {
+  if (nativeX.isManualPause()) {
+    if (!nativeX.reclassifyRecentExternalPause(externalPauseReclassifyWindowMs)) return false;
+    onNetworkPauseReclassifiedCb?.();
+  }
+  beginNetworkStall(reason, getPlaybackProgressMs() / 1000);
+  return true;
+};
+
+export { cancelNetworkStall, isBrowserOffline, isNetworkStallActive };
+
+/**
+ * Is the media host reachable? An opaque `no-cors` HEAD resolves on any HTTP answer and
+ * rejects on a network failure, so a broken file (reachable) is told apart from a dead zone.
+ */
+export const probeNetwork = async (url: string): Promise<boolean> => {
+  if (isBrowserOffline()) return false;
+  if (typeof fetch !== 'function' || !url || !/^https?:/i.test(url)) return true;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = setTimeout(() => controller?.abort(), networkProbeTimeoutMs);
+  try {
+    await fetch(url, { method: 'HEAD', mode: 'no-cors', cache: 'no-store', signal: controller?.signal });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
   }
 };
 

@@ -15,6 +15,7 @@ import {
   teslaSetMetadataFromTrack,
 } from 'js/utils';
 import * as playerX from 'js/services/player';
+import { classifyPlaybackError } from 'js/services/networkStall';
 import * as bridge from 'js/services/bridge';
 import store, { flushStorePersistence } from 'js/store/store';
 
@@ -237,6 +238,19 @@ const effects = (dispatch) => ({
     }
     playerX.setTrackEndedCallback(() => dispatch.playerModel.playerAutoNext());
     playerX.setExternalPauseCallback(() => dispatch.playerModel.playerExternalPause());
+    playerX.setNetworkRecoveryHandlers({
+      retry: () => dispatch.playerModel.playerNetworkRetry(),
+      // A dead zone caused the "external" pause: keep the UI playing while the stall resumes.
+      reclassified: () => {
+        dispatch.sessionModel.setSessionState({ _manualPause: false });
+        dispatch.playerModel.setPlayerState({ playerPlaying: true });
+      },
+    });
+    // Tesla bar / UI seek: persist the new position at once so a reload resumes there.
+    playerX.setSeekCallback((progressMs) => {
+      dispatch.sessionModel.setPlayingTrackProgress(progressMs);
+      flushStorePersistence();
+    });
     dispatch.playerModel.setPlayerState({
       playerInited: true,
     });
@@ -250,6 +264,20 @@ const effects = (dispatch) => ({
       flushStorePersistence();
       dispatch.playerModel.playerLogQuit();
       playerX.unload();
+    });
+
+    // Tesla may discard the tab without beforeunload. Save the live position (the store
+    // only gets it every 30 s while playing) so a reload resumes at the right spot.
+    const saveLiveProgress = () => {
+      const liveProgress = playerX.getPlaybackProgressMs();
+      if (liveProgress > 0) {
+        dispatch.sessionModel.setPlayingTrackProgress(liveProgress);
+      }
+      flushStorePersistence();
+    };
+    window.addEventListener('pagehide', saveLiveProgress);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) saveLiveProgress();
     });
   },
 
@@ -389,16 +417,63 @@ const effects = (dispatch) => ({
 
       // Flaky connections should resume the same song at the same position —
       // never skip just because a segment failed to fetch.
-      if (isTransient) {
+      const action = classifyPlaybackError({
+        mediaErrorCode: mediaError?.code ?? null,
+        isDashEvent: !mediaError,
+        offline: playerX.isBrowserOffline(),
+        stallActive: playerX.isNetworkStallActive(),
+      });
+      if (action === 'network') {
+        playerX.noteNetworkFailure(errorCode === 'MEDIA_ERR_NETWORK' ? 'media-error-network' : 'offline');
+        return;
+      }
+      if (action === 'transient' || isTransient) {
         dispatch.playerModel.playerRecoverPlayback();
         return;
       }
 
-      dispatch.playerModel.setPlayerState({
-        playerTrackError: true,
+      // Unknown / "format" error: offline loads fail like that too. Only skip the track
+      // when the server is reachable (a really broken file).
+      const failedSrc = playerElement.src;
+      playerX.probeNetwork(failedSrc).then((reachable) => {
+        const latest = store.getState();
+        if (latest.sessionModel._manualPause || playerX.isManualPause()) return;
+        if (!reachable) {
+          playerX.noteNetworkFailure(action === 'probe-transient' ? 'dash-error' : 'load-failed-unreachable');
+          return;
+        }
+        if (action === 'probe-transient') {
+          dispatch.playerModel.playerRecoverPlayback();
+          return;
+        }
+        dispatch.playerModel.setPlayerState({
+          playerTrackError: true,
+        });
+        dispatch.playerModel.playerErrorPlayback(true);
       });
-      dispatch.playerModel.playerErrorPlayback(true);
     }
+  },
+
+  // Network stall retry: reload the current track (fresh DASH manifest / stream URL)
+  // at the live position. Never runs while the user, Stop or Grok holds a pause.
+  playerNetworkRetry(payload, rootState) {
+    if (rootState.sessionModel._manualPause || playerX.isManualPause()) return;
+    const playingTrackIndex = rootState.sessionModel.playingTrackIndex;
+    // Nothing was playing (queue ended / idle app): a dead zone must not start playback.
+    if ((playingTrackIndex !== 0 && !playingTrackIndex) || !rootState.playerModel.playerPlaying) {
+      playerX.cancelNetworkStall('not-playing');
+      return;
+    }
+    const liveProgress = playerX.getPlaybackProgressMs();
+    const storedProgress = rootState.sessionModel.playingTrackProgress || 0;
+    const progress = liveProgress > 0 ? liveProgress : storedProgress;
+    dispatch.sessionModel.setPlayingTrackProgress(progress);
+    dispatch.playerModel.playerLoadIndex({
+      index: playingTrackIndex,
+      play: true,
+      progress,
+      forceReload: true,
+    });
   },
 
   playerRecoverPlayback(payload, rootState) {
@@ -789,7 +864,7 @@ const effects = (dispatch) => ({
       const playingTrackIndex = rootState.sessionModel.playingTrackIndex;
       const playingTrackList = rootState.sessionModel.playingTrackList;
       const playingTrackKeys = rootState.sessionModel.playingTrackKeys;
-      const { index, play, progress } = payload;
+      const { index, play, progress, forceReload } = payload;
       if (index || index === 0) {
         const currentTrack = playingTrackList[playingTrackKeys[index]];
         const serverBaseUrl = rootState.appModel.serverBaseUrl;
@@ -830,7 +905,13 @@ const effects = (dispatch) => ({
           playerX.setManualPause(true, 'init');
         }
         teslaSetMetadataFromTrack(currentTrack);
-        const trackLoaded = playerX.loadTrack(trackWithDash, progress, play, 'init');
+        const trackLoaded = playerX.loadTrack(
+          trackWithDash,
+          progress,
+          play,
+          'init',
+          forceReload ? { forceReload: true } : undefined
+        );
         if (!trackLoaded) {
           dispatch.playerModel.setPlayerState({
             playerPlaying: false,
@@ -842,7 +923,7 @@ const effects = (dispatch) => ({
         dispatch.playerModel.updateNextTrack();
 
         // log playback state to server
-        if (play && trackLoaded) {
+        if (play && trackLoaded && !forceReload) {
           bridge.logPlaybackPlay(currentTrack, progress);
           analyticsEvent(toUpperFirst(currentService) + ' / Music / Play (Track)');
         }

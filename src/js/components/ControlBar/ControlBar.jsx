@@ -201,6 +201,8 @@ export const PrimaryControls = ({ fullPageMode }) => {
       title: trackCurrent.title,
       artist: trackCurrent.artist,
       album: trackCurrent.album,
+      // Same year source as models.player so both metadata writers stay identical (no artwork re-send).
+      releaseDate: trackCurrent.releaseDate,
       thumbMd: trackCurrent.thumbMd,
       thumbSm: trackCurrent.thumbSm,
       artwork,

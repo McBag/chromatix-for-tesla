@@ -5,7 +5,15 @@
 import * as dashjs from 'dashjs';
 import type { PlayerInitParams } from 'types/player';
 import { endedAtDecodedDuration, resolveTrustedDurationSec } from 'js/utils/trustedDuration';
+import { dlog } from 'js/debug/audioDebug';
 import { mediaSessionPausePolicy } from './mediaSessionPausePolicy';
+import {
+  beginNetworkStall,
+  endNetworkStall,
+  isBrowserOffline,
+  isNetworkInducedPause,
+  isNetworkStallActive,
+} from './networkStall';
 import { logSuppressedPhantomPlay } from './pauseLock';
 import { isInMinimizePauseGrace, isManualPause, triggerExternalPause } from './player.native';
 
@@ -26,8 +34,13 @@ let needsReinit = true;
 let lastGoodPositionSec = 0;
 let expectedDurationSec = 0;
 let pendingSeekSec: number | null = null;
+// True once dash.js accepted the pending seek (or it was the load start time). Only an
+// accepted seek may be retired because playback moved past it; a seek that never reached
+// dash.js must still be applied (scrubbing back right after a mid-song resume).
+let pendingSeekIssued = false;
 let progressHasMoved = false;
 let intentionalPauseAt = 0;
+let lastWaitingAt = 0;
 
 // ======================================================================
 // INITIALISE
@@ -87,6 +100,7 @@ export const init = ({
         element.currentTime = lastGoodPositionSec;
       } catch {
         pendingSeekSec = lastGoodPositionSec;
+        pendingSeekIssued = false;
       }
     }
     if ('mediaSession' in navigator) {
@@ -99,10 +113,17 @@ export const init = ({
     }
   });
   audioElement.addEventListener('playing', () => {
-    if (isManualPause() && mediaSessionPausePolicy.pauseLockEnabled) {
-      suppressDashPhantomPlay('dash-playing');
+    if (isManualPause()) {
+      if (mediaSessionPausePolicy.pauseLockEnabled) suppressDashPhantomPlay('dash-playing');
+      return;
     }
+    endNetworkStall('dash-playing');
   });
+  const markWaiting = (): void => {
+    lastWaitingAt = Date.now();
+  };
+  audioElement.addEventListener('waiting', markWaiting);
+  audioElement.addEventListener('stalled', markWaiting);
   audioElement.addEventListener('pause', () => {
     if (isResetting || needsReinit || isElementAtTrackEnd()) return;
     if (intentionalPauseAt > 0) {
@@ -111,6 +132,25 @@ export const init = ({
       if (elapsed < 1000) return;
     }
     if (isManualPause()) return;
+    const el = audioElement;
+    if (
+      el &&
+      isNetworkInducedPause({
+        offline: isBrowserOffline(),
+        stallActive: isNetworkStallActive(),
+        mediaErrorCode: el.error?.code ?? null,
+        networkState: 0,
+        readyState: el.readyState,
+        msSinceWaiting: lastWaitingAt ? Date.now() - lastWaitingAt : Infinity,
+      })
+    ) {
+      snapshotElementPosition();
+      dlog(
+        `NET dash pause treated as network stall readyState=${el.readyState} pos=${lastGoodPositionSec.toFixed(1)}s`
+      );
+      beginNetworkStall('pause-while-buffering', lastGoodPositionSec);
+      return;
+    }
     if (mediaSessionPausePolicy.pauseLockEnabled && !isInMinimizePauseGrace()) {
       snapshotElementPosition();
       triggerExternalPause('dash audio element paused outside app');
@@ -170,6 +210,10 @@ export const init = ({
     // and playback auto-advances to the next track, consistent with native player errors.
     onError({ event: e as unknown as Event, playerElement: audioElement! });
   });
+  // A seek requested before the stream was ready (resume mid-song, scrub right after
+  // reload) is applied as soon as dash.js can seek.
+  mediaPlayer.on(dashjs.MediaPlayer.events.STREAM_INITIALIZED, () => applyPendingSeek());
+  mediaPlayer.on(dashjs.MediaPlayer.events.PLAYBACK_METADATA_LOADED, () => applyPendingSeek());
   // Do not call initialize() here — deferred to the first loadTrack() so the
   // audio element and source are attached in a single operation.
 };
@@ -210,6 +254,7 @@ export const loadTrack = (
   expectedDurationSec = durationMs > 0 ? durationMs / 1000 : 0;
   lastGoodPositionSec = progress > 0 ? progress / 1000 : 0;
   pendingSeekSec = progress > 0 ? progress / 1000 : null;
+  pendingSeekIssued = true;
   progressHasMoved = false;
 
   const startTime = progress > 0 ? progress / 1000 : undefined;
@@ -281,13 +326,33 @@ export const setVolume = (volumeLevel: number): void => {
 // PROGRESS
 // ======================================================================
 
+/** Seek through dash.js; `false` when the stream is not ready yet (target stays pending). */
+const trySeek = (target: number): boolean => {
+  if (!mediaPlayer || !supported || needsReinit) return false;
+  try {
+    if (typeof mediaPlayer.isReady === 'function' && !mediaPlayer.isReady()) return false;
+    mediaPlayer.seek(target);
+    return true;
+  } catch {
+    // PLAYBACK_NOT_INITIALIZED before the manifest is parsed — retried on stream init / canplay.
+    return false;
+  }
+};
+
 export const setProgress = (progress: number): void => {
   if (!mediaPlayer || !supported) return;
   const target = Math.max(0, progress / 1000);
   lastGoodPositionSec = target;
   pendingSeekSec = target;
-  mediaPlayer.seek(target);
+  const applied = trySeek(target);
+  pendingSeekIssued = applied;
+  dlog(
+    `SEEK dash target=${target.toFixed(1)}s paused=${audioElement?.paused ? 1 : 0} readyState=${audioElement?.readyState ?? 0}${applied ? '' : ' pending'}`
+  );
 };
+
+/** Seek target that has not landed yet, in seconds (`null` when none). */
+export const getPendingSeekSec = (): number | null => pendingSeekSec;
 
 export const getCurrentProgress = (): number => {
   // Use audioElement.currentTime directly — mediaPlayer.time() throws
@@ -349,20 +414,19 @@ const applyPendingSeek = (): void => {
   if (!audioElement || pendingSeekSec == null) return;
   const target = pendingSeekSec;
   const current = audioElement.currentTime || 0;
-  if (current > target + 0.4) {
+  if (Math.abs(current - target) <= 0.4) {
+    pendingSeekSec = null;
+    lastGoodPositionSec = target;
+    return;
+  }
+  if (pendingSeekIssued && current > target + 0.4 && !audioElement.seeking) {
+    // Accepted earlier and playback has moved on — do not jump back.
     pendingSeekSec = null;
     return;
   }
-  if (Math.abs(current - target) > 0.4 && mediaPlayer && supported) {
-    try {
-      mediaPlayer.seek(target);
-    } catch {
-      return;
-    }
-  }
-  if (Math.abs((audioElement.currentTime || 0) - target) <= 0.4) {
-    pendingSeekSec = null;
-    lastGoodPositionSec = target;
+  if (trySeek(target)) {
+    pendingSeekIssued = true;
+    dlog(`SEEK dash pending applied target=${target.toFixed(1)}s (was ${current.toFixed(1)}s)`);
   }
 };
 
@@ -383,17 +447,19 @@ export const recoverToSavedPosition = (play: boolean = true): void => {
   if (isElementAtTrackEnd()) return;
 
   const current = audioElement.currentTime || 0;
-  if (pendingSeekSec != null && current > pendingSeekSec + 0.4) {
+  if (pendingSeekSec != null && pendingSeekIssued && current > pendingSeekSec + 0.4) {
     pendingSeekSec = null;
   }
   const target = pendingSeekSec != null ? pendingSeekSec : lastGoodPositionSec;
   if (target > 0 && Math.abs(current - target) > 0.4) {
-    try {
-      mediaPlayer.seek(target);
-      audioElement.currentTime = target;
-    } catch {
+    // Seek through dash.js only (a second direct currentTime write raced it). If the
+    // stream is not ready yet, keep the target pending and still start playback —
+    // returning here used to swallow the resume entirely.
+    if (trySeek(target)) {
+      pendingSeekIssued = true;
+    } else {
       pendingSeekSec = target;
-      return;
+      pendingSeekIssued = false;
     }
   }
   if (pendingSeekSec != null && Math.abs((audioElement.currentTime || 0) - target) <= 0.4) {

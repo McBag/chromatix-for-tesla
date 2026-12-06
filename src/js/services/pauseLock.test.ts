@@ -198,3 +198,23 @@ describe('Testing "pauseLock" module', () => {
     expect(() => logSuppressedPhantomPlay('audio-play', 'pos=12.0s')).not.toThrow();
   });
 });
+
+describe('isSeekBlockedByPauseLock', () => {
+  const base = { pauseLockEnabled: true, isUserPaused: true, pauseSource: 'user' as const, isHardStopped: false };
+
+  test('seeking is allowed while playing and during normal pauses (UI, Tesla bar, paused reload)', async () => {
+    const { isSeekBlockedByPauseLock } = await import('./pauseLock');
+    expect(isSeekBlockedByPauseLock({ ...base, isUserPaused: false, pauseSource: null })).toBe(false);
+    expect(isSeekBlockedByPauseLock(base)).toBe(false);
+    expect(isSeekBlockedByPauseLock({ ...base, pauseSource: 'media-session' })).toBe(false);
+    expect(isSeekBlockedByPauseLock({ ...base, pauseSource: 'init' })).toBe(false);
+  });
+
+  test('seeking stays blocked after Stop and external (Grok/OS) pauses', async () => {
+    const { isSeekBlockedByPauseLock } = await import('./pauseLock');
+    expect(isSeekBlockedByPauseLock({ ...base, pauseSource: 'exit' })).toBe(true);
+    expect(isSeekBlockedByPauseLock({ ...base, pauseSource: 'external' })).toBe(true);
+    expect(isSeekBlockedByPauseLock({ ...base, isHardStopped: true })).toBe(true);
+    expect(isSeekBlockedByPauseLock({ ...base, pauseSource: 'exit', pauseLockEnabled: false })).toBe(false);
+  });
+});

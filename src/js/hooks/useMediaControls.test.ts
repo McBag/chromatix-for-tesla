@@ -295,4 +295,25 @@ describe('Testing "useMediaControls" Tesla-bar square taps and pause lock', () =
     tap();
     expect(handlers.pause).toHaveBeenCalledWith('media-session');
   });
+
+  test('Tesla-bar seek works while playing and during a normal pause, never after Stop or Grok', async () => {
+    const playerX = await import('js/services/player');
+    const seek = (action: string, details: Record<string, number>): void =>
+      (actionHandlers[action] as unknown as ((d: Record<string, number>) => void) | null)?.(details);
+
+    seek('seekto', { seekTime: 42 });
+    expect(playerX.setProgress).toHaveBeenLastCalledWith(42000);
+
+    handlers.pause('user');
+    seek('seekforward', { seekOffset: 10 });
+    expect(playerX.setProgress).toHaveBeenCalledTimes(2);
+
+    handlers.pause('external');
+    seek('seekto', { seekTime: 90 });
+    seek('seekbackward', { seekOffset: 10 });
+    stopButton.press();
+    seek('seekto', { seekTime: 90 });
+    expect(playerX.setProgress).toHaveBeenCalledTimes(2);
+    expect(fake.suppressed).toEqual(['ms-seekto', 'ms-seekbackward', 'ms-seekto']);
+  });
 });

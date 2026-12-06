@@ -27,6 +27,7 @@ const mockMediaPlayer = vi.hoisted(() => ({
   pause: vi.fn(),
   play: vi.fn(),
   seek: vi.fn(),
+  isReady: vi.fn(() => true),
   updateSettings: vi.fn(),
   on: vi.fn(),
 }));
@@ -381,6 +382,49 @@ describe('Testing "player.dash" module', () => {
       expect(() => player.setProgress(30000)).not.toThrow();
       expect(player.getCurrentProgress()).toBe(0);
       expect(player.isSupported()).toBe(false);
+    });
+  });
+
+  describe('Seek after a mid-song resume', () => {
+    beforeEach(() => {
+      defaultInit();
+      mockMediaPlayer.isReady.mockReturnValue(true);
+    });
+
+    afterEach(() => {
+      mockMediaPlayer.isReady.mockReturnValue(true);
+    });
+
+    test('a scrub before the stream is ready is kept and applied, even backwards', () => {
+      player.loadTrack('http://example.com/manifest.mpd', 120000, false, 300000);
+      mockMediaPlayer.isReady.mockReturnValue(false);
+      elementA().currentTime = 120;
+
+      expect(() => player.setProgress(30000)).not.toThrow();
+      expect(mockMediaPlayer.seek).not.toHaveBeenCalled();
+      expect(player.getPendingSeekSec()).toBe(30);
+
+      mockMediaPlayer.isReady.mockReturnValue(true);
+      (elementA() as any).mockTriggerEvent('canplay');
+      expect(mockMediaPlayer.seek).toHaveBeenCalledWith(30);
+    });
+
+    test('resume still starts playback when dash.js cannot seek yet', () => {
+      player.loadTrack('http://example.com/manifest.mpd', 120000, false, 300000);
+      mockMediaPlayer.isReady.mockReturnValue(false);
+      elementA().currentTime = 0;
+      player.resume();
+      expect(mockMediaPlayer.play).toHaveBeenCalled();
+      expect(player.getPendingSeekSec()).toBe(120);
+    });
+
+    test('a seek that throws (not initialised) does not escape to the UI', () => {
+      player.loadTrack('http://example.com/manifest.mpd', 0, true, 300000);
+      mockMediaPlayer.seek.mockImplementationOnce(() => {
+        throw new Error('PLAYBACK_NOT_INITIALIZED');
+      });
+      expect(() => player.setProgress(45000)).not.toThrow();
+      expect(player.getPendingSeekSec()).toBe(45);
     });
   });
 });

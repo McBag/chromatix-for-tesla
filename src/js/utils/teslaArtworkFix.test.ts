@@ -1,5 +1,11 @@
 import { clearPauseLock, engagePauseLock } from 'js/services/pauseLock';
-import { formatMediaSessionArtist, formatMediaSessionTitle, teslaSetMetadataFromTrack } from './teslaArtworkFix';
+import {
+  formatMediaSessionAlbum,
+  formatMediaSessionArtist,
+  formatMediaSessionTitle,
+  resolveMediaSessionYear,
+  teslaSetMetadataFromTrack,
+} from './teslaArtworkFix';
 
 describe('Testing "formatMediaSessionTitle" function', () => {
   test('Returns the plain track title', () => {
@@ -36,6 +42,39 @@ describe('Testing "formatMediaSessionArtist" function', () => {
     expect(formatMediaSessionArtist('', 'Fairground')).toBe('');
     expect(formatMediaSessionArtist(undefined, 'Fairground')).toBe('');
     expect(formatMediaSessionArtist('', '')).toBe('');
+  });
+});
+
+describe('Album year in the Tesla media bar', () => {
+  test('Appends the year in brackets after the album', () => {
+    expect(formatMediaSessionArtist('Kreator', 'Pleasure to Kill', 1986)).toBe('Kreator - Pleasure to Kill (1986)');
+    expect(formatMediaSessionAlbum('Pleasure to Kill', 1986)).toBe('Pleasure to Kill (1986)');
+  });
+
+  test('Shows no brackets when the year is unknown', () => {
+    expect(formatMediaSessionArtist('Kreator', 'Pleasure to Kill', null)).toBe('Kreator - Pleasure to Kill');
+    expect(formatMediaSessionAlbum('Pleasure to Kill', null)).toBe('Pleasure to Kill');
+  });
+
+  test('Never shows a year without an album', () => {
+    expect(formatMediaSessionArtist('Kreator', '', 1986)).toBe('Kreator');
+    expect(formatMediaSessionAlbum('', 1986)).toBe('');
+  });
+
+  test('Reads the year from Plex / Jellyfin release dates and year fields', () => {
+    expect(resolveMediaSessionYear({ releaseDate: '1986-01-01' })).toBe(1986);
+    expect(resolveMediaSessionYear({ releaseDate: '2019-11-21T00:00:00.0000000Z' })).toBe(2019);
+    expect(resolveMediaSessionYear({ year: 2004 })).toBe(2004);
+    expect(resolveMediaSessionYear({ parentYear: '2011', releaseDate: '2020-01-01' })).toBe(2011);
+  });
+
+  test('Ignores missing and placeholder dates', () => {
+    expect(resolveMediaSessionYear({})).toBeNull();
+    expect(resolveMediaSessionYear({ releaseDate: null })).toBeNull();
+    expect(resolveMediaSessionYear({ releaseDate: '0001-01-01T00:00:00Z' })).toBeNull();
+    expect(resolveMediaSessionYear({ year: 0 })).toBeNull();
+    expect(resolveMediaSessionYear({ releaseDate: 'unknown' })).toBeNull();
+    expect(resolveMediaSessionYear(null)).toBeNull();
   });
 });
 
@@ -141,6 +180,40 @@ describe('Testing "teslaSetMetadataFromTrack" function', () => {
     expect(navigator.mediaSession.metadata?.title).toBe('Into the Painted Grey');
     expect(navigator.mediaSession.metadata?.artwork).toHaveLength(1);
     expect(navigator.mediaSession.metadata?.artwork[0].src).toBe('https://example/thumb-680.jpg');
+  });
+
+  test('Shows the album year on the second line', () => {
+    teslaSetMetadataFromTrack({
+      title: 'Riot of Violence',
+      artist: 'Kreator',
+      album: 'Pleasure to Kill',
+      releaseDate: '1986-01-01',
+    });
+
+    expect(navigator.mediaSession.metadata?.artist).toBe('Kreator - Pleasure to Kill (1986)');
+    expect(navigator.mediaSession.metadata?.album).toBe('Pleasure to Kill (1986)');
+  });
+
+  test('Does not re-send identical metadata with a year (artwork double-send guard)', () => {
+    const track = {
+      title: 'Riot of Violence',
+      artist: 'Kreator',
+      album: 'Pleasure to Kill',
+      releaseDate: '1986-01-01',
+      thumbMd: 'https://example/kreator-680.jpg',
+    };
+    teslaSetMetadataFromTrack(track);
+    const first = navigator.mediaSession.metadata;
+    // ControlBar sends the same track with prebuilt artwork.
+    teslaSetMetadataFromTrack({
+      title: track.title,
+      artist: track.artist,
+      album: track.album,
+      releaseDate: track.releaseDate,
+      thumbMd: track.thumbMd,
+      artwork: [{ src: track.thumbMd, sizes: '512x512', type: 'image/jpeg' }],
+    });
+    expect(navigator.mediaSession.metadata).toBe(first);
   });
 
   test('Keeps playbackState paused when the pause lock is active', () => {

@@ -78,6 +78,7 @@ const usePlaybackKeepAlive = (): null => {
   const lastPrefetchKickRef = useRef(0);
   const chainTimeoutRef = useRef<number | null>(null);
   const lastTickAtRef = useRef(0);
+  const seekGenerationRef = useRef(playerX.getSeekGeneration());
   const playerPlayingRef = useRef(playerPlaying);
   const manualPauseRef = useRef(manualPause);
 
@@ -168,6 +169,13 @@ const usePlaybackKeepAlive = (): null => {
       // progress near-end check used to skip mid-track after long stalls.
       const playedMs = playerX.getPlaybackProgressMs();
       const sinceTrackChange = Date.now() - trackChangedAtRef.current;
+      // A seek moves the song position without wall-clock time passing: re-seed, or a
+      // backward seek after a mid-song resume ends the song early via wall-clock.
+      const seekGeneration = playerX.getSeekGeneration();
+      if (seekGeneration !== seekGenerationRef.current) {
+        seekGenerationRef.current = seekGeneration;
+        trackStartRef.current = playedMs > 0 ? Date.now() - playedMs : null;
+      }
       if (!trackStartRef.current) {
         // Ignore stale progress from the previous track during the cold-load gap.
         if (!(sinceTrackChange < 2500 && playedMs > 1000)) {
