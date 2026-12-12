@@ -105,3 +105,7 @@ This is a personal fork of Chromatix for Tesla use. Upstream is open source for 
 If the [upstream repo](https://github.com/chromatix-app/chromatix-app) goes more than 12 months without commits, upstream grants permission to use and distribute the code without limitation from 12 months after that last commit.
 
 Not affiliated with the Chromatix author. For official Chromatix issues and the roadmap, use [Featurebase](https://chromatix.featurebase.app/roadmap) or the [upstream repo](https://github.com/chromatix-app/chromatix-app).
+
+## Support
+
+If you like Chromatix for Tesla, you can leave a few euros here: [Donate via PayPal](https://www.paypal.com/ncp/payment/PLB-DRUQZYE9S9QC)
