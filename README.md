@@ -109,3 +109,5 @@ Not affiliated with the Chromatix author. For official Chromatix issues and the 
 ## Support
 
 If you like Chromatix for Tesla, you can leave a few euros here: [Donate via PayPal](https://www.paypal.com/ncp/payment/PLB-DRUQZYE9S9QC)
+
+Chromatix for Tesla is based on [Chromatix](https://github.com/chromatix-app/chromatix-app) by Alex ([@alexb148](https://github.com/alexb148)). If you'd like to support the original project, you can do so [on GitHub Sponsors](https://github.com/sponsors/alexb148) or [on Ko-fi](https://ko-fi.com/chromaticnova).
