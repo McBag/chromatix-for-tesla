@@ -134,6 +134,13 @@ npx serve -s build -l 4173
 
 ---
 
+## Plex login and staying logged in
+
+- `src/js/components/PageLogin/PageLogin.jsx` renders only `PlexLogin` (`src/js/components/PlexLogin/`): link code (`POST plex.tv/api/v2/pins` with `strong: false`, poll `GET /pins/{id}` every 2.5 s, timeout = `expiresIn`, new-code button) and e-mail/password (`POST plex.tv/api/v2/users/signin`, error 1029 → 2FA field), plus a link to `/login-jellyfin`. No marketing text, downloads or social links. Upstream/Electron still use the app.plex.tv redirect (`plexTools.login`).
+- `src/js/services/authStorage.ts`: durable copies of token, service, cached account and client identifier in localStorage, cookie (10 years) and IndexedDB; `restoreAuthStorage()` runs before `bridge.init` checks the login. `getPlexClientId()` keeps `chromatix.app` for installs that already have a token, new installs get a per-install id. Logout clears all copies.
+- `plexTools.getUserInfo` no longer deletes the token on errors. `bridge.getUserInfo` (Plex only): network/timeout/5xx → keep token, retry 3/6/12/30/60 s, start with cached account if present; 401/403 → `verifyToken()` against plex.tv, logout only on `invalid`. Jellyfin behaviour unchanged.
+- After an upstream merge, re-apply these files and keep the login page minimal.
+
 ## Adjacent album autoplay (Tesla-hardened)
 
 ### Session defaults (`models.session.js`)
@@ -323,20 +330,22 @@ On merge conflicts in `bridge.js`: **take upstream**, keep Tesla player/store co
 
 ## New / heavily forked source files (checklist)
 
-| Path                                        | Purpose                                    |
-| ------------------------------------------- | ------------------------------------------ |
-| `src/js/utils/teslaArtworkFix.ts`           | MediaSession title/artist + artwork helper |
-| `src/js/utils/trustedDuration.ts`           | Live vs metadata duration for track-end    |
-| `src/js/services/networkStall.ts`           | Dead-zone stall detection + resume backoff |
-| `src/js/hooks/usePlaybackKeepAlive.ts`      | Background multi-song keep-alive           |
-| `src/js/hooks/useTeslaOptimization.ts`      | MediaSession position poll                 |
-| `src/js/hooks/useMediaControls.ts`          | MediaSession actions (ignore hidden pause) |
-| `src/js/debug/audioDebug.ts`, `debugLog.ts` | Opt-in overlay + debug-only remote log     |
-| `src/js/components/AlphabetNav/*`           | Letter jump bar                            |
-| `src/js/pages/RecentlyAdded.jsx`            | Sidebar page                               |
-| `src/js/pages/RandomAlbums.jsx`             | Sidebar page                               |
-| `lib/build-win.mjs`                         | Windows Vite build                         |
-| `lib/finalize-cra-layout.mjs`               | CRA deploy layout for Tesla static hosting |
+| Path                                        | Purpose                                              |
+| ------------------------------------------- | ---------------------------------------------------- |
+| `src/js/utils/teslaArtworkFix.ts`           | MediaSession title/artist + artwork helper           |
+| `src/js/utils/trustedDuration.ts`           | Live vs metadata duration for track-end              |
+| `src/js/services/networkStall.ts`           | Dead-zone stall detection + resume backoff           |
+| `src/js/services/authStorage.ts`            | Durable login copies (localStorage/cookie/IndexedDB) |
+| `src/js/components/PlexLogin/*`             | Plex link-code + e-mail/password login               |
+| `src/js/hooks/usePlaybackKeepAlive.ts`      | Background multi-song keep-alive                     |
+| `src/js/hooks/useTeslaOptimization.ts`      | MediaSession position poll                           |
+| `src/js/hooks/useMediaControls.ts`          | MediaSession actions (ignore hidden pause)           |
+| `src/js/debug/audioDebug.ts`, `debugLog.ts` | Opt-in overlay + debug-only remote log               |
+| `src/js/components/AlphabetNav/*`           | Letter jump bar                                      |
+| `src/js/pages/RecentlyAdded.jsx`            | Sidebar page                                         |
+| `src/js/pages/RandomAlbums.jsx`             | Sidebar page                                         |
+| `lib/build-win.mjs`                         | Windows Vite build                                   |
+| `lib/finalize-cra-layout.mjs`               | CRA deploy layout for Tesla static hosting           |
 
 ### Patched stock files (high level)
 

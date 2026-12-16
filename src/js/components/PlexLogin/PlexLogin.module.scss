@@ -1,0 +1,74 @@
+.wrap {
+  max-width: 520px;
+  margin: 0 auto;
+  text-align: center;
+}
+
+.card {
+  padding: 28px 22px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 16px;
+}
+
+.title {
+  margin: 0 0 12px;
+  font-size: 24px;
+}
+
+.text {
+  margin: 0 0 18px;
+  font-size: 19px;
+  line-height: 1.4;
+}
+
+.code {
+  margin: 0 0 14px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 64px;
+  font-weight: 700;
+  letter-spacing: 0.18em;
+  line-height: 1.1;
+}
+
+.codeMuted {
+  opacity: 0.5;
+}
+
+.hint {
+  margin: 0 0 14px;
+  font-size: 17px;
+  opacity: 0.8;
+}
+
+.error {
+  margin: 12px 0 0;
+  font-size: 17px;
+  color: #ff7a7a;
+}
+
+.divider {
+  margin: 22px 0 14px;
+  font-size: 16px;
+  opacity: 0.6;
+}
+
+.linkButton {
+  padding: 10px 14px;
+  font-size: 18px;
+  color: inherit;
+  text-decoration: underline;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+
+.gap {
+  height: 14px;
+}
+
+.jelly {
+  margin-top: 34px;
+  font-size: 16px;
+  opacity: 0.75;
+}

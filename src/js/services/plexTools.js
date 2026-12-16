@@ -5,7 +5,9 @@
 import axios from 'axios';
 
 import config from 'js/_config/config';
+import { dlog } from 'js/debug/audioDebug';
 import { getEnvironment, getLocalStorage, raceStaggered, setLocalStorage } from 'js/utils';
+import { clearAuthStorage, getPlexClientId, readAuthValue, saveAuthToken } from 'js/services/authStorage';
 import * as plexTranspose from 'js/services/plexTranspose';
 
 // ======================================================================
@@ -14,7 +16,8 @@ import * as plexTranspose from 'js/services/plexTranspose';
 
 const envData = getEnvironment();
 
-const clientId = 'chromatix.app';
+// Stable per install, stored durably (existing installs keep 'chromatix.app').
+const getClientId = () => getPlexClientId();
 const clientIcon = 'https://chromatix.app/icon/icon-512.png';
 
 const storagePinKey = config.storagePinKey;
@@ -22,6 +25,9 @@ const storageServiceKey = config.storageServiceKey;
 const storageTokenKey = config.storageTokenKey;
 
 // Come back to /debug/ after Plex login when served from there.
+const requestTimeout = 20000;
+const pinPollIntervalMs = 2500;
+
 const redirectPath = window.location.pathname.startsWith('/debug')
   ? `${window.location.origin}/debug/`
   : window.location.origin;
@@ -143,7 +149,7 @@ const getRequestHeaders = (accessToken) => {
     Accept: 'application/json',
     'Content-Type': 'application/json',
     'X-Plex-Token': accessToken,
-    'X-Plex-Client-Identifier': clientId,
+    'X-Plex-Client-Identifier': getClientId(),
   };
 
   // // [TODO]
@@ -158,7 +164,7 @@ const getPlaybackHeaders = (accessToken, sessionId) => {
   const headers = {
     'Content-Type': 'application/json',
     'X-Plex-Token': accessToken,
-    'X-Plex-Client-Identifier': clientId,
+    'X-Plex-Client-Identifier': getClientId(),
     'X-Plex-Session-Identifier': sessionId,
     'X-Plex-Product': envData.appName,
     'X-Plex-Device-Name': envData.deviceName,
@@ -207,7 +213,7 @@ export const login = () => {
               Accept: 'application/json',
               'Content-Type': 'application/json',
               'X-Plex-Product': envData.appName,
-              'X-Plex-Client-Identifier': clientId,
+              'X-Plex-Client-Identifier': getClientId(),
               'X-Plex-Device-Icon': clientIcon, // [NOTE] this doesn't seem to work
             },
           }
@@ -221,7 +227,7 @@ export const login = () => {
           setLocalStorage(storagePinKey, pinId);
 
           // redirect to the Plex login page
-          const authAppUrl = `https://app.plex.tv/auth#?clientID=${clientId}&code=${pinCode}&context%5Bdevice%5D%5Bproduct%5D=${encodeURIComponent(
+          const authAppUrl = `https://app.plex.tv/auth#?clientID=${getClientId()}&code=${pinCode}&context%5Bdevice%5D%5Bproduct%5D=${encodeURIComponent(
             envData.appName
           )}&forwardUrl=${encodeURIComponent(redirectUrl)}`;
           window.location.href = authAppUrl;
@@ -251,8 +257,128 @@ export const login = () => {
 // ======================================================================
 
 export const logout = () => {
-  window.localStorage.removeItem(storageServiceKey);
-  window.localStorage.removeItem(storageTokenKey);
+  // Remove every copy (localStorage, cookie, IndexedDB) so a backup cannot log back in.
+  clearAuthStorage('logout');
+};
+
+// ======================================================================
+// LOGIN WITH CODE (plex.tv/link)
+// ======================================================================
+
+const plexAuthHeaders = () => ({
+  Accept: 'application/json',
+  'Content-Type': 'application/json',
+  'X-Plex-Product': envData.appName || 'Chromatix',
+  'X-Plex-Client-Identifier': getClientId(),
+  'X-Plex-Device-Name': envData.deviceName,
+  'X-Plex-Platform': envData.appPlatformName,
+});
+
+/** Create a short 4-character PIN that the user enters at plex.tv/link (valid ~15 min). */
+export const createLinkPin = () => {
+  return axios
+    .post(endpointConfig.auth.login(), { strong: false }, { headers: plexAuthHeaders(), timeout: requestTimeout })
+    .then((response) => {
+      const { id, code, expiresIn } = response.data || {};
+      if (!id || !code) throw new Error('Plex did not return a PIN');
+      setLocalStorage(storagePinKey, id);
+      dlog(`AUTH link pin created expiresIn=${expiresIn ?? '?'}s`);
+      return { id, code: String(code).toUpperCase(), expiresIn: Number(expiresIn) || 900 };
+    });
+};
+
+/** One poll of a link PIN. Resolves with the token once the user authorised it, else null. */
+export const pollLinkPin = (pinId) => {
+  return axios
+    .get(endpointConfig.auth.pinStatus(pinId), { headers: plexAuthHeaders(), timeout: requestTimeout })
+    .then((response) => {
+      const data = response.data || {};
+      if (data.authToken) {
+        saveAuthToken(data.authToken, 'plex');
+        window.localStorage.removeItem(storagePinKey);
+        dlog('AUTH link pin authorised -> token saved');
+        return data.authToken;
+      }
+      if (typeof data.expiresIn === 'number' && data.expiresIn <= 0) {
+        const expired = new Error('PIN expired');
+        expired.pinExpired = true;
+        throw expired;
+      }
+      return null;
+    })
+    .catch((error) => {
+      const status = error?.response?.status;
+      // Unknown / expired PIN ids answer 404.
+      if (status === 404) {
+        const expired = new Error('PIN expired');
+        expired.pinExpired = true;
+        throw expired;
+      }
+      throw error;
+    });
+};
+
+export const linkPinPollIntervalMs = pinPollIntervalMs;
+
+// ======================================================================
+// LOGIN WITH EMAIL / PASSWORD
+// ======================================================================
+
+/**
+ * Sign in with a Plex account. Rejects with `twoFactorRequired: true` when Plex asks
+ * for the 2FA verification code (error 1029), and `invalidCredentials: true` for a
+ * wrong e-mail/password (1001). The password is never stored.
+ */
+export const signInWithPassword = ({
+  login,
+  password,
+  verificationCode = /** @type {string | undefined} */ (undefined),
+}) => {
+  const body = { login, password, rememberMe: true };
+  if (verificationCode) body.verificationCode = verificationCode;
+  return axios
+    .post('https://plex.tv/api/v2/users/signin', body, { headers: plexAuthHeaders(), timeout: requestTimeout })
+    .then((response) => {
+      const token = response.data?.authToken || response.data?.authenticationToken;
+      if (!token) throw new Error('Plex did not return a token');
+      saveAuthToken(token, 'plex');
+      dlog('AUTH password sign-in ok -> token saved');
+      return token;
+    })
+    .catch((error) => {
+      const errors = error?.response?.data?.errors;
+      const code = Array.isArray(errors) ? errors[0]?.code : undefined;
+      const message = Array.isArray(errors) ? errors[0]?.message || '' : '';
+      if (code === 1029 || /verification code/i.test(message)) {
+        error.twoFactorRequired = true;
+        dlog('AUTH password sign-in needs 2FA code');
+      } else if (error?.response?.status === 401 || code === 1001) {
+        error.invalidCredentials = true;
+        dlog(`AUTH password sign-in rejected status=${error?.response?.status} code=${code ?? '-'}`);
+      } else {
+        dlog(`AUTH password sign-in failed status=${error?.response?.status ?? error?.code ?? '-'}`);
+      }
+      throw error;
+    });
+};
+
+/**
+ * Check the stored token against plex.tv. Resolves 'valid' | 'invalid' | 'unknown'.
+ * Only a 401/403 from plex.tv counts as invalid; network errors, timeouts and 5xx are unknown.
+ */
+export const verifyToken = () => {
+  const accessToken = readAuthValue(storageTokenKey);
+  if (!accessToken) return Promise.resolve('invalid');
+  return axios
+    .get(endpointConfig.user.getUserInfo(), {
+      headers: { ...plexAuthHeaders(), 'X-Plex-Token': accessToken },
+      timeout: requestTimeout,
+    })
+    .then(() => 'valid')
+    .catch((error) => {
+      const status = error?.response?.status;
+      return status === 401 || status === 403 ? 'invalid' : 'unknown';
+    });
 };
 
 // ======================================================================
@@ -292,7 +418,7 @@ const checkPinStatus2 = (pinId, retryCount = 0) => {
           headers: {
             Accept: 'application/json',
             'Content-Type': 'application/json',
-            'X-Plex-Client-Identifier': clientId,
+            'X-Plex-Client-Identifier': getClientId(),
           },
         })
         .then((response) => {
@@ -300,8 +426,7 @@ const checkPinStatus2 = (pinId, retryCount = 0) => {
 
           // if valid, store the authToken in the local storage
           if (pinStatusData.authToken) {
-            setLocalStorage(storageServiceKey, 'plex');
-            setLocalStorage(storageTokenKey, pinStatusData.authToken);
+            saveAuthToken(pinStatusData.authToken, 'plex');
             window.localStorage.removeItem(storagePinKey);
             resolve();
           }
@@ -343,25 +468,25 @@ const checkPinStatus2 = (pinId, retryCount = 0) => {
 export const getUserInfo = () => {
   return new Promise((resolve, reject) => {
     try {
-      const accessToken = getLocalStorage(storageTokenKey);
+      const accessToken = readAuthValue(storageTokenKey);
       const endpoint = endpointConfig.user.getUserInfo();
       axios
         .get(endpoint, {
           headers: {
             Accept: 'application/json',
             'X-Plex-Token': accessToken,
-            'X-Plex-Client-Identifier': clientId,
+            'X-Plex-Client-Identifier': getClientId(),
           },
         })
         .then((response) => {
           resolve(plexTranspose.transposeUserData(response));
         })
         .catch((error) => {
-          if (error?.code !== 'ERR_NETWORK') {
-            logout();
-          }
+          // Never delete the token here: the bridge decides after a counter-check.
           reject({
             code: 'plex.getUserInfo.1',
+            status: error?.response?.status,
+            networkCode: error?.code,
             message: 'Failed to get user info: ' + error?.message,
             error: error,
           });
@@ -383,7 +508,7 @@ export const getUserInfo = () => {
 export const getAllUsers = () => {
   return new Promise((resolve, reject) => {
     try {
-      const accessToken = getLocalStorage(storageTokenKey);
+      const accessToken = readAuthValue(storageTokenKey);
       const endpoint = endpointConfig.user.getAllUsers();
       axios
         .get(endpoint, {
@@ -416,7 +541,7 @@ export const getAllUsers = () => {
 export const switchUser = ({ uuid, pin }) => {
   return new Promise((resolve, reject) => {
     try {
-      const accessToken = getLocalStorage(storageTokenKey);
+      const accessToken = readAuthValue(storageTokenKey);
       const endpoint = endpointConfig.user.switchUser(uuid);
 
       axios
@@ -460,7 +585,7 @@ export const switchUser = ({ uuid, pin }) => {
 export const getAllServers = ({ userToken }) => {
   return new Promise((resolve, reject) => {
     try {
-      const accessToken = userToken || getLocalStorage(storageTokenKey);
+      const accessToken = userToken || readAuthValue(storageTokenKey);
       const endpoint = endpointConfig.server.getAllServers();
       axios
         .get(endpoint, {

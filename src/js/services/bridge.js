@@ -5,6 +5,14 @@
 import * as jellyTools from 'js/services/jellyTools';
 import * as plexTools from 'js/services/plexTools';
 import { analyticsEvent, getLocalStorage } from 'js/utils';
+import { dlog } from 'js/debug/audioDebug';
+import {
+  readAuthValue,
+  readCachedAccount,
+  restoreAuthStorage,
+  writeAuthValue,
+  writeCachedAccount,
+} from 'js/services/authStorage';
 import config from 'js/_config/config';
 import store from 'js/store/store';
 
@@ -47,42 +55,48 @@ export const abortAllRequests = () => {
 
 export const init = () => {
   console.log('%c--- bridge - init ---', 'color:#f9743b;');
-  plexTools
-    // Check for a Plex login PIN
-    .checkPinStatus()
-    // Check if the user is (theoretically) logged in
-    .then((_response) => {
-      return checkIfLoggedIn();
-    })
-    // Attempt to fetch the logged in user's info
-    .then((response) => {
-      getUserInfo(response.service);
-    })
-    .catch((error) => {
-      store.dispatch.appModel.setLoggedOut();
-      if (error?.code) {
-        if (
-          ![
-            'bridge.checkIfLoggedIn.1',
-            // 'plex.checkPinStatus.1'
-          ].includes(error.code)
-        ) {
-          console.error(error);
-          analyticsEvent('Error / Init / ' + error.code);
-        }
-      } else {
-        console.error(error);
-        analyticsEvent('Error / Init / Unknown Error');
-      }
+  // Repair missing login data from the cookie / IndexedDB copies before checking it.
+  restoreAuthStorage()
+    .catch(() => undefined)
+    .then(() => {
+      plexTools
+        // Check for a Plex login PIN
+        .checkPinStatus()
+        // Check if the user is (theoretically) logged in
+        .then((_response) => {
+          return checkIfLoggedIn();
+        })
+        // Attempt to fetch the logged in user's info
+        .then((response) => {
+          getUserInfo(response.service);
+        })
+        .catch((error) => {
+          dlog(`AUTH init: not logged in (${error?.code || 'unknown'})`);
+          store.dispatch.appModel.setLoggedOut();
+          if (error?.code) {
+            if (
+              ![
+                'bridge.checkIfLoggedIn.1',
+                // 'plex.checkPinStatus.1'
+              ].includes(error.code)
+            ) {
+              console.error(error);
+              analyticsEvent('Error / Init / ' + error.code);
+            }
+          } else {
+            console.error(error);
+            analyticsEvent('Error / Init / Unknown Error');
+          }
+        });
     });
 };
 
 const checkIfLoggedIn = () => {
   console.log('%c--- bridge - checkIfLoggedIn ---', 'color:#f9743b;');
   return new Promise((resolve, reject) => {
-    const accessToken = getLocalStorage(storageTokenKey);
+    const accessToken = readAuthValue(storageTokenKey);
     if (accessToken) {
-      let service = getLocalStorage(storageServiceKey);
+      let service = readAuthValue(storageServiceKey);
       // [NOTE] this is here for backwards compatibility
       if (!service) {
         service = 'plex';
@@ -115,6 +129,7 @@ export const jellyLogin = (values) => {
       .login(values)
       .then((_response) => {
         analyticsEvent('Jellyfin / Logged In');
+        mirrorJellyfinToken();
         getUserInfo('jellyfin');
       })
       .catch((error) => {
@@ -150,9 +165,29 @@ export const plexLogin = () => {
     });
 };
 
+/**
+ * Finish an in-page Plex login (link code or e-mail/password). The token is already
+ * stored durably by plexTools; load the account like a normal start.
+ */
+export const completePlexLogin = () => {
+  console.log('%c--- bridge - completePlexLogin ---', 'color:#f9743b;');
+  dlog('AUTH login complete -> loading account');
+  analyticsEvent('Plex / Logged In');
+  getUserInfo('plex');
+};
+
 // ======================================================================
 // LOGOUT
 // ======================================================================
+
+/** Copy the Jellyfin token/service into the durable backups after a Jellyfin login. */
+const mirrorJellyfinToken = () => {
+  const token = getLocalStorage(storageTokenKey);
+  if (token) {
+    writeAuthValue(storageTokenKey, token);
+    writeAuthValue(storageServiceKey, 'jellyfin');
+  }
+};
 
 export const logout = () => {
   console.log('%c--- bridge - logout ---', 'color:#f9743b;');
@@ -171,21 +206,88 @@ export const logout = () => {
 // GET USER INFO
 // ======================================================================
 
+const userInfoRetryDelaysMs = [3000, 6000, 12000, 30000, 60000];
+let userInfoRetryTimer = null;
+let userInfoRetryCount = 0;
+let userInfoUsingCache = false;
+
+const scheduleUserInfoRetry = (service) => {
+  if (userInfoRetryTimer) return;
+  const delay = userInfoRetryDelaysMs[Math.min(userInfoRetryCount, userInfoRetryDelaysMs.length - 1)];
+  userInfoRetryCount += 1;
+  userInfoRetryTimer = setTimeout(() => {
+    userInfoRetryTimer = null;
+    dlog(`AUTH retry user info #${userInfoRetryCount}`);
+    getUserInfo(service);
+  }, delay);
+};
+
+const enterWithCachedAccount = (service) => {
+  const cached = readCachedAccount(service);
+  if (!cached || store.getState().appModel.loggedIn) return false;
+  userInfoUsingCache = true;
+  dlog('AUTH offline start with cached account (token kept)');
+  store.dispatch.appModel.setLoggedIn({ currentService: service, currentAccount: cached });
+  return true;
+};
+
+/**
+ * Load the account for a stored token.
+ * - Success: cache the account and log in.
+ * - Network error / timeout / 5xx: never log out. Retry with backoff; if a cached
+ *   account exists, start with it right away.
+ * - 401/403: counter-check the token against plex.tv/api/v2/user. Only log out when
+ *   that check also says the token is invalid; otherwise keep it and retry.
+ */
 export const getUserInfo = (service) => {
   console.log('%c--- bridge - getUserInfo ---', 'color:#f9743b;');
   serviceTools[service]
     .getUserInfo()
     .then((response) => {
+      userInfoRetryCount = 0;
+      if (userInfoRetryTimer) {
+        clearTimeout(userInfoRetryTimer);
+        userInfoRetryTimer = null;
+      }
+      writeCachedAccount(service, response);
+      if (userInfoUsingCache && store.getState().appModel.loggedIn) {
+        userInfoUsingCache = false;
+        dlog('AUTH user info refreshed after offline start');
+        store.dispatch.appModel.setAppState({ currentAccount: response });
+        return;
+      }
+      dlog(`AUTH user info ok (${service}) -> logged in`);
       store.dispatch.appModel.setLoggedIn({
         currentService: service,
         currentAccount: response,
       });
     })
-    .catch((error) => {
+    .catch(async (error) => {
       console.error(error);
-      logout();
-      // store.dispatch.appModel.setAppState({ errorUser: true });
       analyticsEvent(toUpperFirst(service) + ' / Error / Get User Info');
+      if (service !== 'plex') {
+        logout();
+        return;
+      }
+      const status = error?.status ?? error?.error?.response?.status;
+      dlog(`AUTH user info failed status=${status ?? '-'} net=${error?.networkCode ?? error?.error?.code ?? '-'}`);
+      if (status === 401 || status === 403) {
+        const verdict = await plexTools.verifyToken();
+        dlog(`AUTH counter-check plex.tv/api/v2/user -> ${verdict}`);
+        if (verdict === 'invalid') {
+          logout();
+          return;
+        }
+        if (verdict === 'valid') {
+          // Token is fine; the failing call was something else. Retry shortly.
+          scheduleUserInfoRetry(service);
+          return;
+        }
+      }
+      if (!enterWithCachedAccount(service)) {
+        dlog('AUTH keeping token, waiting for network');
+      }
+      scheduleUserInfoRetry(service);
     });
 };
 

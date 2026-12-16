@@ -13,6 +13,8 @@ This fork is maintained for the Tesla in-car browser (split pane, background tab
 ### Start page and in-car UI
 
 - The web app opens on the **login form** (`PageLogin`) instead of the upstream marketing page, so the first screen in the car is a login. The Electron desktop app still uses the shorter landing page with login buttons.
+- **Plex login without redirects or popups:** the login page shows only a short 4-character code (enter it on the phone at `plex.tv/link`; the app polls until it is authorised, ~15 min validity, "Neuen Code holen" button) and, below it, Plex e-mail/password with a 2FA code field when Plex asks for it. The old redirect to app.plex.tv is gone from this page; the Jellyfin login stays available via a small link.
+- **Staying logged in:** token, service, cached account and Plex client identifier are stored in localStorage plus cookie and IndexedDB copies and repaired on startup. Network errors, timeouts and 5xx while loading the account never log out (retry with backoff, cached account for offline starts); a 401/403 logs out only if a counter-check against plex.tv also fails. Debug lines start with `AUTH `.
 - Larger back/forward **nav arrows**: a 24×24 icon inside a 52×48 touch target.
 - Compact ControlBar for the Tesla split-browser pane: **52px** play and stop buttons (44px for the other transport buttons), 108px bar height, and a full-width scrubber under the controls. From 1100px wide the bar steps up (60px play and stop buttons).
 - Larger sidebar **search field** (16px text, 46px minimum height).
