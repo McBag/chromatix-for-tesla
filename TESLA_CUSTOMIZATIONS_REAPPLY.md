@@ -54,13 +54,13 @@ build/
 
 ### Files
 
-| File                          | Role                                                                                                |
-| ----------------------------- | --------------------------------------------------------------------------------------------------- |
-| `package.json`                | `"homepage": "."`, script `"build:win": "node lib/build-win.mjs"`                                   |
-| `vite.config.ts`              | `base: './'`; emit into `static/js`, `static/css`, `static/media`                                   |
-| `lib/build-win.mjs`           | Sets `VITE_VERSION` / `VITE_DATE`, runs `vite build`, then finalize                                 |
-| `lib/finalize-cra-layout.mjs` | Ensures CRA folder layout, relative paths, writes `asset-manifest.json`                             |
-| `index.html`                  | Boot spinner (`#app-boot-loader`), relative `./icon/…`, **no** manifest link (Tesla static hosting) |
+| File                          | Role                                                                                                         |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `package.json`                | `"homepage": "/"`, script `"build:win": "node lib/build-win.mjs"`                                            |
+| `vite.config.ts`              | `base: '/'` (web) or `'./'` with `VITE_ELECTRON=1`; emit into `static/js`, `static/css`, `static/media`      |
+| `lib/build-win.mjs`           | Sets `VITE_VERSION` / `VITE_DATE`, runs `vite build`, then finalize                                          |
+| `lib/finalize-cra-layout.mjs` | Ensures CRA folder layout, absolute asset paths via `lib/index-html-paths.mjs`, writes `asset-manifest.json` |
+| `index.html`                  | Boot spinner (`#app-boot-loader`), absolute `/icon/…`, **no** manifest link (Tesla static hosting)           |
 
 ### Build
 
@@ -82,6 +82,22 @@ Upload the **entire** `build/` folder contents into the Tesla host `www` directo
 ```powershell
 npx serve -s build -l 4173
 ```
+
+---
+
+## Deep routes on reload
+
+- Problem: with relative asset URLs (`./static/js/...`, `./icon/...`) a reload of `/artists/123` or
+  `/albums/123/456` resolved them to `/artists/static/js/...` → white page.
+- Fix: web builds use absolute root paths. `vite.config.ts` sets `base: '/'`, `index.html` links
+  `/icon/...`, `package.json` has `"homepage": "/"`, and `lib/finalize-cra-layout.mjs` normalizes the
+  built `index.html` to `/static/...`, `/icon/...` via `lib/index-html-paths.mjs` (it used to rewrite
+  absolute paths back to relative ones).
+- Electron (`file://`) keeps relative paths: build with `VITE_ELECTRON=1` (or `ELECTRON=1`).
+- `routerBasename` in `src/index.tsx` is unchanged (`/debug` → `/debug`); `/debug/static/...` is served
+  by the SPA fallback as HTML, so `/debug/` also needs the absolute `/static/...`.
+- Test: `src/js/utils/indexHtmlPaths.test.ts`. Check after a build: `build/index.html` must contain
+  `src="/static/js/index.*.js"` and `href="/icon/..."` and no `./static/`.
 
 ---
 
@@ -371,7 +387,8 @@ On merge conflicts in `bridge.js`: **take upstream**, keep Tesla player/store co
 1. Download the new tag from GitHub into a clean folder.
 2. Keep a copy of this `TESLA_CUSTOMIZATIONS_REAPPLY.md`.
 3. Re-apply sections above file-by-file (diff against this tree or Chromatix Cursor for intent).
-4. Ensure Vite `base: './'` + CRA layout finalize still produce `static/{css,js,media}` + `asset-manifest.json`.
+4. Ensure Vite `base: '/'` + CRA layout finalize still produce `static/{css,js,media}` + `asset-manifest.json`,
+   and that `build/index.html` references `/static/...` and `/icon/...` (absolute, see "Deep routes on reload").
 5. Build: `npm.cmd run build:win`
 6. Deploy full `build/` contents to the Tesla host `www`.
 
@@ -398,6 +415,7 @@ On merge conflicts in `bridge.js`: **take upstream**, keep Tesla player/store co
 - [ ] `npm.cmd run build:win` succeeds
 - [ ] `build/` has `static/css`, `static/js`, `static/media`, `asset-manifest.json`, `icon/`, `images/` (no flat `assets/` only)
 - [ ] App loads from deployed `index.html` (boot spinner removed after init)
+- [ ] Reload on a deep route (`/artists/123`, `/albums/123/456`) loads the app; `index.html` uses `/static/...`, `/icon/...`
 - [ ] Play → Pause stays paused (no auto-resume from KeepAlive)
 - [ ] Pause mid-track → wait → resume: **same song, same position** (does not skip)
 - [ ] Pause near the end after a long wait → resume: remaining seconds play (no immediate next)

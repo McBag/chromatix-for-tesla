@@ -2,6 +2,11 @@ import { defineConfig } from 'vitest/config';
 import react from '@vitejs/plugin-react';
 import svgr from 'vite-plugin-svgr';
 import { visualizer } from 'rollup-plugin-visualizer';
+// Absolute base for web builds so deep SPA routes (/artists/123, /debug/) load /static/...
+// on reload. Relative './' only for Electron (file://) builds: VITE_ELECTRON=1 / ELECTRON=1.
+// (Kept inline instead of importing lib/index-html-paths.mjs, which eslint cannot parse
+// once a TS-included file imports it.)
+const isElectronBuild = process.env.VITE_ELECTRON === '1' || process.env.ELECTRON === '1';
 
 /**
  * Forces a full page reload when a hook file is saved, instead of hot-swapping it.
@@ -21,9 +26,8 @@ const fullReloadOnHooksChange = {
 };
 
 export default defineConfig({
-  // Relative asset URLs so the build works under Tesla / subdirectory hosts
-  // and matches the CRA layout the server already expects (static/js|css|media).
-  base: './',
+  // or `/debug/` load the bundle from the site root on reload. Relative `./` is only
+  base: isElectronBuild ? './' : '/',
   appType: 'spa',
   plugins: [
     react(),
