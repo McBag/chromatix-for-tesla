@@ -11,14 +11,16 @@ import BrowserRouteValidate from 'js/app/BrowserRouteValidate';
 import { lazyWithPreload } from 'js/utils/lazyWithPreload';
 import { Loading } from 'js/components';
 import ArtistArray from 'js/pages/ArtistArray';
+import Home from 'js/pages/Home';
 
 const isProduction = import.meta.env.VITE_ENV === 'production';
 
-// Keep the default logged-in landing page (ArtistArray) eager for immediate first paint;
-// lazy-load all other route pages so rarely-visited views (settings, changelog, login,
-// tag/collection pages, detail views) don't bloat the initial entry bundle.
+// Keep the default logged-out (Home) and logged-in (ArtistArray) landing pages eager for
+// immediate first paint (avoids React 19's 300ms Suspense throttle); lazy-load all other
+// route pages so rarely-visited views (settings, changelog, login, tag/collection pages,
+// detail views) don't bloat the initial entry bundle.
 const pages = {
-  Home: lazyWithPreload(() => import('js/pages/Home')),
+  Home,
   LoginJelly: lazyWithPreload(() => import('js/pages/LoginJelly')),
 
   UserArray: lazyWithPreload(() => import('js/pages/UserArray')),

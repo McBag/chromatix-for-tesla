@@ -107,19 +107,19 @@ Measured 2026-12-17 with `npm run build:win` (bytes raw / gzip -9):
 
 | Loaded up front            | Before                                      | After                         |
 | -------------------------- | ------------------------------------------- | ----------------------------- |
-| JS (entry + modulepreload) | 2,113,265 / 591,913 (4 files, incl. dashjs) | 1,078,595 / 309,947 (4 files) |
-| CSS                        | 205,733 / 28,692                            | 155,710 / 21,405              |
+| JS (entry + modulepreload) | 2,113,265 / 591,913 (4 files, incl. dashjs) | 1,096,191 / 316,356 (4 files) |
+| CSS                        | 205,733 / 28,692                            | 168,798 / 23,623              |
 
 Local Playwright run (login page, 4× CPU throttle, 20 Mbit/s, 60 ms, no cache, no gzip, median of 7): app ready 1,726 → 1,049 ms, script time 458 → 254 ms, bytes until ready 2.52 → 1.37 MB.
 
 - `player.dash.ts`: dash.js is loaded with `import('dashjs')`, prefetched ~4 s after init (idle) or at the first `loadTrack()`; loads/seeks/pause/resume issued before it is ready are queued. Public API and `player.ts` unchanged.
-- `BrowserRouteSwitch.jsx`, `Modals.jsx`, `App.jsx` (FullPagePlayer): pages and modals are split via `js/utils/lazyWithPreload.ts` (`ArtistArray` stays eager). All split chunks are fetched in the background ~2.5 s after start (`schedulePreloadLazyComponents`), imports are retried, and an already-loaded chunk renders without a Suspense flash, so navigation keeps working in dead zones. Page-only/modal-only components were removed from the `js/components` barrel and imported directly.
+- `BrowserRouteSwitch.jsx`, `Modals.jsx`, `App.jsx` (FullPagePlayer): pages and modals are split via `js/utils/lazyWithPreload.ts` (`Home` and `ArtistArray` stay eager so neither the logged-out `/` route nor the default logged-in route hits React 19's 300 ms Suspense throttle). All split chunks are fetched in the background ~2.5 s after start (`schedulePreloadLazyComponents`), imports are retried, and an already-loaded chunk renders without a Suspense flash, so navigation keeps working in dead zones. Page-only/modal-only components were removed from the `js/components` barrel and imported directly.
 - `App.jsx`: `usePlaybackKeepAlive` / `useTeslaOptimization` run in a memoised sibling (`PlaybackMonitors`), so track / play-state changes no longer re-render the whole app; `AppMain` is memoised.
 - Narrow selectors + `memo` in ControlBar, `usePlayerProgress`, Queue, SideBar, ViewGrid; memoised queue / playlist derivations (`useGetQueuedTracks`, `useGetGlobalData`).
 - `decoding="async"` on list/grid/queue covers (already `loading="lazy"`); ControlBar / FullPagePlayer covers and MediaSession artwork untouched.
 - `useNearTop`: rAF-throttled scroll handler; `useWindowSize`: passive listeners, no state update when the size is unchanged.
-- Not changed: server compression. Static files are served without gzip; enabling gzip/brotli for `/static` on the own server would cut the initial JS transfer from ~1.08 MB to ~0.31 MB.
-- Tests: `src/js/utils/lazyWithPreload.test.ts`, lazy-loading cases in `src/js/services/player.dash.test.ts`.
+- Not changed: server compression. Static files are served without gzip; enabling gzip/brotli for `/static` on the own server would cut the initial JS transfer from ~1.10 MB to ~0.32 MB.
+- Tests: `src/js/app/BrowserRouteSwitch.test.ts`, `src/js/utils/lazyWithPreload.test.ts`, lazy-loading cases in `src/js/services/player.dash.test.ts`.
 
 ---
 
