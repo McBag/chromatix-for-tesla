@@ -63,7 +63,13 @@ export default defineConfig({
           return 'static/media/[name].[hash][extname]';
         },
         manualChunks: (id) => {
-          if (id.includes('node_modules/@radix-ui/')) {
+          if (
+            id.includes('node_modules/@radix-ui/') &&
+            !id.includes('node_modules/@radix-ui/react-select/') &&
+            !id.includes('node_modules/@radix-ui/react-toggle-group/') &&
+            !id.includes('node_modules/@radix-ui/react-dialog/') &&
+            !id.includes('node_modules/@radix-ui/react-visually-hidden/')
+          ) {
             return 'radix';
           }
           if (id.includes('node_modules/dashjs/')) {

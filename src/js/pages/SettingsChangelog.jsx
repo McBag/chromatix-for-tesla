@@ -2,7 +2,8 @@
 // IMPORTS
 // ======================================================================
 
-import { SettingsChangelog, TitleHeading } from 'js/components';
+import { TitleHeading } from 'js/components';
+import SettingsChangelog from 'js/components/SettingsChangelog/SettingsChangelog';
 
 // ======================================================================
 // COMPONENT

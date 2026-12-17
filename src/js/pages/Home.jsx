@@ -2,7 +2,8 @@
 // IMPORTS
 // ======================================================================
 
-import { PageLanding, PageLogin } from 'js/components';
+import PageLanding from 'js/components/PageLanding/PageLanding';
+import PageLogin from 'js/components/PageLogin/PageLogin';
 import { getEnvironment } from 'js/utils';
 
 const envData = getEnvironment();

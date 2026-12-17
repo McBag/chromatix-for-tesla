@@ -12,22 +12,22 @@ import {
   Button,
   ActionButton,
   ActionMenu,
-  ActionSelect,
   ActionSort,
   ActionToggle,
   ActionWrap,
   FormInput,
-  FormOTP,
-  FormSelect,
-  FormTabButtons,
-  FormTabGroup,
-  FormTheme,
   Icon,
-  PageText,
   PlaybackButton,
-  SettingsList,
   TitleHeading,
 } from 'js/components';
+import ActionSelect from 'js/components/ActionSelect/ActionSelect';
+import FormOTP from 'js/components/FormOTP/FormOTP';
+import FormSelect from 'js/components/FormSelect/FormSelect';
+import FormTabButtons from 'js/components/FormTabButtons/FormTabButtons';
+import FormTabGroup from 'js/components/FormTabGroup/FormTabGroup';
+import FormTheme from 'js/components/FormTheme/FormTheme';
+import PageText from 'js/components/PageText/PageText';
+import SettingsList from 'js/components/SettingsList/SettingsList';
 import { getEnvironment, getLocalStorage, setLocalStorage } from 'js/utils';
 
 // ======================================================================

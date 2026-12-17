@@ -2,7 +2,7 @@
 // IMPORTS
 // ======================================================================
 
-import { PageLoginJelly } from 'js/components';
+import PageLoginJelly from 'js/components/PageLoginJelly/PageLoginJelly';
 
 // ======================================================================
 // COMPONENT

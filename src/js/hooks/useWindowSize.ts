@@ -59,16 +59,29 @@ const useWindowSize = (debounce: number = 100): WindowSize => {
         clearTimeout(timerIdRef.current);
       }
       timerIdRef.current = setTimeout(() => {
-        setWindowSize({
-          windowWidth: window.innerWidth,
-          windowHeight: window.innerHeight,
-          ...getScreenSize(),
+        const nextWidth = window.innerWidth;
+        const nextHeight = window.innerHeight;
+        const nextScreen = getScreenSize();
+        setWindowSize((prev) => {
+          if (
+            prev.windowWidth === nextWidth &&
+            prev.windowHeight === nextHeight &&
+            prev.screenWidth === nextScreen.screenWidth &&
+            prev.screenHeight === nextScreen.screenHeight
+          ) {
+            return prev;
+          }
+          return {
+            windowWidth: nextWidth,
+            windowHeight: nextHeight,
+            ...nextScreen,
+          };
         });
       }, debounce);
     }
 
-    window.addEventListener('resize', handleResize);
-    window.addEventListener('orientationchange', handleResize);
+    window.addEventListener('resize', handleResize, { passive: true });
+    window.addEventListener('orientationchange', handleResize, { passive: true });
 
     handleResize();
 

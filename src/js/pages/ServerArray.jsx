@@ -4,7 +4,8 @@
 
 import { useSelector } from 'react-redux';
 
-import { ViewServers, Loading, TitleBasic } from 'js/components';
+import { Loading, TitleBasic } from 'js/components';
+import ViewServers from 'js/components/ViewServers/ViewServers';
 
 // ======================================================================
 // COMPONENT

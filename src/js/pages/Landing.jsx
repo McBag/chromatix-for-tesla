@@ -2,7 +2,7 @@
 // IMPORTS
 // ======================================================================
 
-import { PageLanding } from 'js/components';
+import PageLanding from 'js/components/PageLanding/PageLanding';
 
 // ======================================================================
 // COMPONENT

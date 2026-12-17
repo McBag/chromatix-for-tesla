@@ -5,7 +5,8 @@
 import { Link } from 'react-router-dom';
 
 import { authRoutes } from 'js/_config/routes';
-import { PageText, TitleHeading } from 'js/components';
+import { TitleHeading } from 'js/components';
+import PageText from 'js/components/PageText/PageText';
 
 // ======================================================================
 // COMPONENT

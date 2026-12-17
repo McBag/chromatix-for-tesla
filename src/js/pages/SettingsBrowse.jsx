@@ -2,7 +2,8 @@
 // IMPORTS
 // ======================================================================
 
-import { Icon, SettingsBrowse, TitleHeading } from 'js/components';
+import { Icon, TitleHeading } from 'js/components';
+import SettingsBrowse from 'js/components/SettingsBrowse/SettingsBrowse';
 
 // ======================================================================
 // COMPONENT

@@ -2,10 +2,23 @@
 // IMPORTS
 // ======================================================================
 
+import { Suspense } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
-import { ModalWrap } from 'js/components';
-import * as modals from 'js/modals';
+import { lazyWithPreload } from 'js/utils/lazyWithPreload';
+
+const ModalWrap = lazyWithPreload(() => import('js/components/ModalWrap/ModalWrap'));
+
+const modals = {
+  Alert: lazyWithPreload(() => import('js/modals/Alert')),
+  CollectionAdd: lazyWithPreload(() => import('js/modals/CollectionAdd')),
+  CollectionEdit: lazyWithPreload(() => import('js/modals/CollectionEdit')),
+  Confirmation: lazyWithPreload(() => import('js/modals/Confirmation')),
+  ImagePreview: lazyWithPreload(() => import('js/modals/ImagePreview')),
+  PlaylistAdd: lazyWithPreload(() => import('js/modals/PlaylistAdd')),
+  PlaylistEdit: lazyWithPreload(() => import('js/modals/PlaylistEdit')),
+  ReleaseNotes: lazyWithPreload(() => import('js/modals/ReleaseNotes')),
+};
 
 // ======================================================================
 // COMPONENT
@@ -53,9 +66,11 @@ const Modals = () => {
 
   if (ActualComponent) {
     return (
-      <ModalWrap close={closeCurrentModal}>
-        <ActualComponent />
-      </ModalWrap>
+      <Suspense fallback={null}>
+        <ModalWrap close={closeCurrentModal}>
+          <ActualComponent />
+        </ModalWrap>
+      </Suspense>
     );
   } else {
     return null;

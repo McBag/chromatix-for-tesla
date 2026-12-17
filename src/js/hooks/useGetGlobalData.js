@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useMemo } from 'react';
 import { useSelector } from 'react-redux';
 
 import { sortList } from 'js/utils';
@@ -12,25 +12,25 @@ import useSortOptions from './useSortOptions';
  */
 
 const useGetGlobalData = () => {
-  const currentLibrary = useSelector(({ sessionModel }) => sessionModel.currentLibrary);
-  const currentLibraryId = currentLibrary?.libraryId;
+  const currentLibraryId = useSelector(({ sessionModel }) => sessionModel.currentLibrary?.libraryId);
+  const rawPlaylists = useSelector(({ appModel }) => appModel.allPlaylists);
 
   const sortOptions = useSortOptions();
 
-  const allPlaylists = useSelector(({ appModel }) => appModel.allPlaylists)?.filter(
-    (playlist) => playlist.libraryId === currentLibraryId && !playlist.error404 && !playlist.isExtra
-  );
+  const sortedPlaylists = useMemo(() => {
+    const filtered = rawPlaylists?.filter(
+      (playlist) => playlist.libraryId === currentLibraryId && !playlist.error404 && !playlist.isExtra
+    );
+    if (!filtered || filtered.length === 0) return [];
+    return sortList({
+      entries: filtered,
+      options: 'title',
+      direction: 'asc',
+      ...sortOptions,
+    });
+  }, [rawPlaylists, currentLibraryId, sortOptions]);
 
-  const hasPlaylists = allPlaylists && allPlaylists.length > 0;
-
-  const sortedPlaylists = hasPlaylists
-    ? sortList({
-        entries: allPlaylists,
-        options: 'title',
-        direction: 'asc',
-        ...sortOptions,
-      })
-    : [];
+  const hasPlaylists = sortedPlaylists.length > 0;
 
   useEffect(() => {
     bridge.getAllPlaylists();

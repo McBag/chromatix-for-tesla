@@ -20,6 +20,10 @@ import { MockHTMLAudioElement } from '../../../__mocks__/HTMLAudioElement';
 
 // vi.hoisted ensures mockMediaPlayer is defined before vi.mock() runs (vi.mock
 // is hoisted to the top of the file by Vitest's transform).
+const dashMockState = vi.hoisted(() => ({
+  factoryCalls: 0,
+}));
+
 const mockMediaPlayer = vi.hoisted(() => ({
   initialize: vi.fn(),
   attachSource: vi.fn(),
@@ -32,14 +36,38 @@ const mockMediaPlayer = vi.hoisted(() => ({
   on: vi.fn(),
 }));
 
-vi.mock('dashjs', () => {
+const createMockDashModule = () => {
   const MediaPlayerFactory = () => ({ create: () => mockMediaPlayer });
-  (MediaPlayerFactory as any).events = { ERROR: 'error' };
+  (MediaPlayerFactory as any).events = {
+    ERROR: 'error',
+    STREAM_INITIALIZED: 'streamInitialized',
+    PLAYBACK_METADATA_LOADED: 'playbackMetaDataLoaded',
+  };
+  return {
+    MediaPlayer: MediaPlayerFactory,
+    Debug: { LOG_LEVEL_NONE: 0 },
+  };
+};
+
+vi.mock('dashjs', () => {
+  dashMockState.factoryCalls += 1;
+  const MediaPlayerFactory = () => ({ create: () => mockMediaPlayer });
+  (MediaPlayerFactory as any).events = {
+    ERROR: 'error',
+    STREAM_INITIALIZED: 'streamInitialized',
+    PLAYBACK_METADATA_LOADED: 'playbackMetaDataLoaded',
+  };
   return {
     MediaPlayer: MediaPlayerFactory,
     Debug: { LOG_LEVEL_NONE: 0 },
   };
 });
+
+/** Flush microtasks + one macrotask so Vitest's dynamic import('dashjs') settles. */
+async function flushDashImport() {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await Promise.resolve();
+}
 
 // ======================================================================
 // HELPERS
@@ -98,6 +126,7 @@ describe('Testing "player.dash" module', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
     vi.resetModules();
+    dashMockState.factoryCalls = 0;
     createdElements = [];
     // Make MediaSource available so init() proceeds (supported=true).
     (global as any).window.MediaSource = class {};
@@ -181,16 +210,18 @@ describe('Testing "player.dash" module', () => {
   describe('Track Loading', () => {
     beforeEach(() => defaultInit());
 
-    test('first loadTrack() calls initialize() with the audio element and manifest URL', () => {
+    test('first loadTrack() calls initialize() with the audio element and manifest URL', async () => {
       player.loadTrack('http://example.com/manifest.mpd');
+      await flushDashImport();
       expect(mockMediaPlayer.initialize).toHaveBeenCalledTimes(1);
       const [el, url] = mockMediaPlayer.initialize.mock.calls[0];
       expect(el).toBe(elementA());
       expect(url).toContain('http://example.com/manifest.mpd');
     });
 
-    test('subsequent loadTrack() calls attachSource() instead of initialize()', () => {
+    test('subsequent loadTrack() calls attachSource() instead of initialize()', async () => {
       player.loadTrack('http://example.com/manifest.mpd');
+      await flushDashImport();
       (elementA() as any).mockTriggerEvent('loadstart'); // clear isResetting
       player.loadTrack('http://example.com/manifest2.mpd');
       expect(mockMediaPlayer.initialize).toHaveBeenCalledTimes(1);
@@ -200,24 +231,26 @@ describe('Testing "player.dash" module', () => {
 
     test('calls play() on the audio element when play=true', async () => {
       player.loadTrack('http://example.com/manifest.mpd');
-      await Promise.resolve();
+      await flushDashImport();
       expect(elementA().paused).toBe(false);
     });
 
     test('does not call play() when play=false', async () => {
       player.loadTrack('http://example.com/manifest.mpd', 0, false);
-      await Promise.resolve();
+      await flushDashImport();
       expect(elementA().paused).toBe(true);
     });
 
-    test('passes startTime to initialize() when progress > 0', () => {
+    test('passes startTime to initialize() when progress > 0', async () => {
       player.loadTrack('http://example.com/manifest.mpd', 30000);
+      await flushDashImport();
       const [, , , startTime] = mockMediaPlayer.initialize.mock.calls[0];
       expect(startTime).toBe(30); // 30 000 ms → 30 s
     });
 
-    test('passes undefined startTime when progress is 0', () => {
+    test('passes undefined startTime when progress is 0', async () => {
       player.loadTrack('http://example.com/manifest.mpd', 0);
+      await flushDashImport();
       const [, , , startTime] = mockMediaPlayer.initialize.mock.calls[0];
       expect(startTime).toBeUndefined();
     });
@@ -239,25 +272,28 @@ describe('Testing "player.dash" module', () => {
       expect(mockMediaPlayer.reset).not.toHaveBeenCalled();
     });
 
-    test('calls reset() after a track has been loaded', () => {
+    test('calls reset() after a track has been loaded', async () => {
       defaultInit();
       player.loadTrack('http://example.com/manifest.mpd');
+      await flushDashImport();
       player.unload();
       expect(mockMediaPlayer.reset).toHaveBeenCalledTimes(1);
     });
 
-    test('loadTrack() after unload() calls initialize() again (not attachSource)', () => {
+    test('loadTrack() after unload() calls initialize() again (not attachSource)', async () => {
       defaultInit();
       player.loadTrack('http://example.com/manifest.mpd');
+      await flushDashImport();
       player.unload();
       player.loadTrack('http://example.com/manifest2.mpd');
       expect(mockMediaPlayer.initialize).toHaveBeenCalledTimes(2);
       expect(mockMediaPlayer.attachSource).not.toHaveBeenCalled();
     });
 
-    test('can be called multiple times without throwing', () => {
+    test('can be called multiple times without throwing', async () => {
       defaultInit();
       player.loadTrack('http://example.com/manifest.mpd');
+      await flushDashImport();
       player.unload();
       expect(() => player.unload()).not.toThrow();
     });
@@ -268,9 +304,10 @@ describe('Testing "player.dash" module', () => {
   // ======================================================================
 
   describe('Playback Controls', () => {
-    beforeEach(() => {
+    beforeEach(async () => {
       defaultInit();
       player.loadTrack('http://example.com/manifest.mpd');
+      await flushDashImport();
       (elementA() as any).mockTriggerEvent('loadstart'); // clear isResetting
     });
 
@@ -395,8 +432,9 @@ describe('Testing "player.dash" module', () => {
       mockMediaPlayer.isReady.mockReturnValue(true);
     });
 
-    test('a scrub before the stream is ready is kept and applied, even backwards', () => {
+    test('a scrub before the stream is ready is kept and applied, even backwards', async () => {
       player.loadTrack('http://example.com/manifest.mpd', 120000, false, 300000);
+      await flushDashImport();
       mockMediaPlayer.isReady.mockReturnValue(false);
       elementA().currentTime = 120;
 
@@ -409,8 +447,9 @@ describe('Testing "player.dash" module', () => {
       expect(mockMediaPlayer.seek).toHaveBeenCalledWith(30);
     });
 
-    test('resume still starts playback when dash.js cannot seek yet', () => {
+    test('resume still starts playback when dash.js cannot seek yet', async () => {
       player.loadTrack('http://example.com/manifest.mpd', 120000, false, 300000);
+      await flushDashImport();
       mockMediaPlayer.isReady.mockReturnValue(false);
       elementA().currentTime = 0;
       player.resume();
@@ -418,13 +457,165 @@ describe('Testing "player.dash" module', () => {
       expect(player.getPendingSeekSec()).toBe(120);
     });
 
-    test('a seek that throws (not initialised) does not escape to the UI', () => {
+    test('a seek that throws (not initialised) does not escape to the UI', async () => {
       player.loadTrack('http://example.com/manifest.mpd', 0, true, 300000);
+      await flushDashImport();
       mockMediaPlayer.seek.mockImplementationOnce(() => {
         throw new Error('PLAYBACK_NOT_INITIALIZED');
       });
       expect(() => player.setProgress(45000)).not.toThrow();
       expect(player.getPendingSeekSec()).toBe(45);
+    });
+  });
+
+  // ======================================================================
+  // LAZY DASHJS LOADING
+  // ======================================================================
+
+  describe('Lazy dashjs loading', () => {
+    test('prefetches dash.js after init when idle, before any track is loaded', async () => {
+      vi.useFakeTimers();
+      try {
+        (window as any).requestIdleCallback = undefined;
+        defaultInit();
+        expect(mockMediaPlayer.on).not.toHaveBeenCalled();
+        vi.advanceTimersByTime(4000);
+        vi.useRealTimers();
+        await flushDashImport();
+        expect(mockMediaPlayer.on).toHaveBeenCalled();
+        player.loadTrack('http://example.com/manifest.mpd', 0, true);
+        // Module already loaded: source is attached synchronously.
+        expect(mockMediaPlayer.initialize).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    const setupDeferredDashImport = async () => {
+      let releaseImport!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        releaseImport = resolve;
+      });
+      vi.resetModules();
+      vi.doMock('dashjs', async () => {
+        await gate;
+        return createMockDashModule();
+      });
+      player = await freshPlayer();
+      return releaseImport;
+    };
+
+    afterEach(() => {
+      vi.doMock('dashjs', () => {
+        dashMockState.factoryCalls += 1;
+        return createMockDashModule();
+      });
+    });
+
+    test('init() does not import dashjs eagerly', () => {
+      defaultInit();
+      expect(dashMockState.factoryCalls).toBe(0);
+      expect(mockMediaPlayer.updateSettings).not.toHaveBeenCalled();
+    });
+
+    test('queues loadTrack() and setProgress() until dashjs resolves, then plays at sought position', async () => {
+      const releaseImport = await setupDeferredDashImport();
+
+      defaultInit();
+      player.loadTrack('http://example.com/manifest.mpd', 10000, true, 240000);
+      await flushDashImport();
+      expect(mockMediaPlayer.initialize).not.toHaveBeenCalled();
+
+      // Scrub while dashjs chunk is still downloading.
+      player.setProgress(42000);
+      expect(player.getPendingSeekSec()).toBe(42);
+      expect(mockMediaPlayer.initialize).not.toHaveBeenCalled();
+
+      releaseImport();
+      await flushDashImport();
+
+      expect(mockMediaPlayer.initialize).toHaveBeenCalledTimes(1);
+      const [el, url, autoPlay, startTime] = mockMediaPlayer.initialize.mock.calls[0];
+      expect(el).toBe(elementA());
+      expect(url).toBe('http://example.com/manifest.mpd');
+      expect(autoPlay).toBe(false);
+      expect(startTime).toBe(42);
+      expect(elementA().paused).toBe(false);
+    });
+
+    test('pause() while dashjs is loading prevents playback once ready', async () => {
+      const releaseImport = await setupDeferredDashImport();
+
+      defaultInit();
+      player.loadTrack('http://example.com/manifest.mpd', 0, true, 180000);
+      await flushDashImport();
+      elementA().pause();
+      player.pause();
+
+      releaseImport();
+      await flushDashImport();
+
+      expect(mockMediaPlayer.initialize).toHaveBeenCalledTimes(1);
+      expect(elementA().paused).toBe(true);
+    });
+
+    test('unload() while dashjs is loading cancels the queued track load', async () => {
+      const releaseImport = await setupDeferredDashImport();
+
+      defaultInit();
+      player.loadTrack('http://example.com/manifest.mpd', 15000, true, 180000);
+      await flushDashImport();
+      player.unload();
+
+      releaseImport();
+      await flushDashImport();
+
+      expect(mockMediaPlayer.initialize).not.toHaveBeenCalled();
+      expect(player.getPendingSeekSec()).toBeNull();
+    });
+
+    test('a second loadTrack() while dashjs is loading replaces the earlier queued track', async () => {
+      const releaseImport = await setupDeferredDashImport();
+
+      defaultInit();
+      player.loadTrack('http://example.com/first.mpd', 0, true, 180000);
+      player.loadTrack('http://example.com/second.mpd', 25000, true, 200000);
+      await flushDashImport();
+      expect(mockMediaPlayer.initialize).not.toHaveBeenCalled();
+
+      releaseImport();
+      await flushDashImport();
+
+      expect(mockMediaPlayer.initialize).toHaveBeenCalledTimes(1);
+      expect(mockMediaPlayer.initialize.mock.calls[0][1]).toBe('http://example.com/second.mpd');
+      expect(mockMediaPlayer.initialize.mock.calls[0][3]).toBe(25);
+    });
+
+    test('import failure reports to onError and allows a subsequent loadTrack() to retry', async () => {
+      let shouldFail = true;
+      vi.resetModules();
+      vi.doMock('dashjs', async () => {
+        if (shouldFail) {
+          throw new Error('ChunkLoadError');
+        }
+        return createMockDashModule();
+      });
+      player = await freshPlayer();
+
+      defaultInit();
+      player.loadTrack('http://example.com/manifest.mpd', 0, true, 180000);
+      await flushDashImport();
+
+      expect(mockCallbacks.onError).toHaveBeenCalledTimes(1);
+      expect(mockCallbacks.onError.mock.calls[0][0].playerElement).toBe(elementA());
+
+      // Next loadTrack() retries importing dashjs.
+      shouldFail = false;
+      player.loadTrack('http://example.com/manifest2.mpd', 0, true, 180000);
+      await flushDashImport();
+
+      expect(mockMediaPlayer.initialize).toHaveBeenCalledTimes(1);
+      expect(mockMediaPlayer.initialize.mock.calls[0][1]).toBe('http://example.com/manifest2.mpd');
     });
   });
 });

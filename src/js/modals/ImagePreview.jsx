@@ -7,7 +7,7 @@ import { VisuallyHidden } from '@radix-ui/react-visually-hidden';
 import * as Dialog from '@radix-ui/react-dialog';
 import clsx from 'clsx';
 
-import { ModalWindow } from 'js/components';
+import ModalWindow from 'js/components/ModalWindow/ModalWindow';
 
 import style from './modals.module.scss';
 

@@ -5,7 +5,8 @@
 import { useState, useEffect } from 'react';
 import { useDispatch } from 'react-redux';
 
-import { Button, FormOTP, Icon } from 'js/components';
+import { Button, Icon } from 'js/components';
+import FormOTP from 'js/components/FormOTP/FormOTP';
 
 import style from './ViewUsers.module.scss';
 
@@ -54,7 +55,9 @@ const UserList = ({ entries, setPinUser, setRenderPinEntry }) => {
                       <Icon icon="ArtistCollectionsIcon" cover stroke strokeWidth={3} />
                     </span>
                   )}
-                  {entry?.thumbSm && <img src={entry?.thumbSm} alt="Profile" draggable="false" />}
+                  {entry?.thumbSm && (
+                    <img src={entry?.thumbSm} alt="Profile" draggable="false" loading="lazy" decoding="async" />
+                  )}
                 </div>
 
                 <div className={style.title}>{entry.displayName}</div>

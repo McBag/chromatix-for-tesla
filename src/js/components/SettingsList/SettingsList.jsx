@@ -5,7 +5,9 @@
 import { useDispatch } from 'react-redux';
 import clsx from 'clsx';
 
-import { FormInput, FormSelect, FormTabGroup, Icon, RangeSlider } from 'js/components';
+import { FormInput, Icon, RangeSlider } from 'js/components';
+import FormSelect from 'js/components/FormSelect/FormSelect';
+import FormTabGroup from 'js/components/FormTabGroup/FormTabGroup';
 
 import style from './SettingsList.module.scss';
 

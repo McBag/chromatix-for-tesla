@@ -2,7 +2,7 @@
 // IMPORTS
 // ======================================================================
 
-import { ArtistDetail } from 'js/pages';
+import ArtistDetail from './ArtistDetail';
 
 // ======================================================================
 // COMPONENT

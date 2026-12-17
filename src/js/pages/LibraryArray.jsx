@@ -4,7 +4,8 @@
 
 import { useDispatch, useSelector } from 'react-redux';
 
-import { Button, ViewServers, Loading, TitleBasic } from 'js/components';
+import { Button, Loading, TitleBasic } from 'js/components';
+import ViewServers from 'js/components/ViewServers/ViewServers';
 
 // ======================================================================
 // COMPONENT

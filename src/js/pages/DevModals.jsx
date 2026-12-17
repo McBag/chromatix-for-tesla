@@ -2,7 +2,8 @@
 // IMPORTS
 // ======================================================================
 
-import { Button, PageText, TitleHeading } from 'js/components';
+import { Button, TitleHeading } from 'js/components';
+import PageText from 'js/components/PageText/PageText';
 import { useDispatch } from 'react-redux';
 
 // ======================================================================

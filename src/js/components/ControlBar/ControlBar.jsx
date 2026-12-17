@@ -2,7 +2,7 @@
 // IMPORTS
 // ======================================================================
 
-import { useMemo } from 'react';
+import { memo, useMemo } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { NavLink } from 'react-router-dom';
 import clsx from 'clsx';
@@ -18,7 +18,7 @@ import style from './ControlBar.module.scss';
 // COMPONENT
 // ======================================================================
 
-const ControlBar = () => {
+const ControlBar = memo(() => {
   return (
     <div className={style.wrap} data-allow-key-controls data-debug-controlbar>
       <div className={style.leftSection}>
@@ -36,9 +36,9 @@ const ControlBar = () => {
       <ControlProgress />
     </div>
   );
-};
+});
 
-const NowPlaying = () => {
+const NowPlaying = memo(() => {
   const dispatch = useDispatch();
 
   const controlBarTitle = useSelector(({ sessionModel }) => sessionModel.controlBarTitle);
@@ -48,14 +48,13 @@ const NowPlaying = () => {
   const controlBarUserRating = useSelector(({ sessionModel }) => sessionModel.controlBarUserRating);
 
   const playingLink = useSelector(({ sessionModel }) => sessionModel.playingLink);
-  const playingTrackList = useSelector(({ sessionModel }) => sessionModel.playingTrackList);
-  const playingTrackIndex = useSelector(({ sessionModel }) => sessionModel.playingTrackIndex);
-  const playingTrackKeys = useSelector(({ sessionModel }) => sessionModel.playingTrackKeys);
+  const trackCurrent = useSelector(
+    ({ sessionModel }) =>
+      sessionModel.playingTrackList?.[sessionModel.playingTrackKeys?.[sessionModel.playingTrackIndex]]
+  );
 
   const currentService = useSelector(({ appModel }) => appModel.currentService);
   const platformOpts = platformFeatures[currentService] || {};
-
-  const trackCurrent = playingTrackList?.[playingTrackKeys[playingTrackIndex]];
 
   return (
     <div className={style.nowPlayingOuter}>
@@ -156,22 +155,22 @@ const NowPlaying = () => {
       </ContextMenuTracks>
     </div>
   );
-};
+});
 
-export const PrimaryControls = ({ fullPageMode }) => {
+export const PrimaryControls = memo(({ fullPageMode }) => {
   const dispatch = useDispatch();
 
   const playerLoading = useSelector(({ playerModel }) => playerModel.playerLoading);
   const playerPlaying = useSelector(({ playerModel }) => playerModel.playerPlaying);
 
-  const playingTrackList = useSelector(({ sessionModel }) => sessionModel.playingTrackList);
-  const playingTrackIndex = useSelector(({ sessionModel }) => sessionModel.playingTrackIndex);
-  const playingTrackKeys = useSelector(({ sessionModel }) => sessionModel.playingTrackKeys);
+  const trackCurrent = useSelector(
+    ({ sessionModel }) =>
+      sessionModel.playingTrackList?.[sessionModel.playingTrackKeys?.[sessionModel.playingTrackIndex]]
+  );
   const playingRepeatAll = useSelector(({ sessionModel }) => sessionModel.playingRepeatAll);
   const playingRepeatOnce = useSelector(({ sessionModel }) => sessionModel.playingRepeatOnce);
   const playingShuffle = useSelector(({ sessionModel }) => sessionModel.playingShuffle);
 
-  const trackCurrent = playingTrackList?.[playingTrackKeys[playingTrackIndex]];
   const isDisabled = !trackCurrent ? true : false;
 
   // handle keyboard controls
@@ -245,7 +244,7 @@ export const PrimaryControls = ({ fullPageMode }) => {
         aria-label="Stop"
         title="Stop"
       >
-        <Icon icon="StopFilledIcon" cover />
+        <Icon icon="StopIcon" cover stroke />
       </button>
       <button type="button" className={style.forward} onClick={dispatch.playerModel.playerNext} disabled={isDisabled}>
         <Icon icon="FastForwardIcon" cover stroke />
@@ -260,9 +259,9 @@ export const PrimaryControls = ({ fullPageMode }) => {
       </button>
     </div>
   );
-};
+});
 
-export const SecondaryControls = ({ fullPageMode }) => {
+export const SecondaryControls = memo(({ fullPageMode }) => {
   const dispatch = useDispatch();
 
   const isOnline = useSelector(({ appModel }) => appModel.isOnline);
@@ -271,18 +270,17 @@ export const SecondaryControls = ({ fullPageMode }) => {
   const volumeMuted = useSelector(({ sessionModel }) => sessionModel.volumeMuted);
   const queueIsVisible = useSelector(({ sessionModel }) => sessionModel.queueIsVisible);
 
-  const playingTrackList = useSelector(({ sessionModel }) => sessionModel.playingTrackList);
-  const playingTrackIndex = useSelector(({ sessionModel }) => sessionModel.playingTrackIndex);
-  const playingTrackKeys = useSelector(({ sessionModel }) => sessionModel.playingTrackKeys);
+  const hasTrack = useSelector(({ sessionModel }) =>
+    Boolean(sessionModel.playingTrackList?.[sessionModel.playingTrackKeys?.[sessionModel.playingTrackIndex]])
+  );
 
   const controlBarFullPageToggle = useSelector(({ sessionModel }) => sessionModel.controlBarFullPageToggle);
   const controlBarQueueToggle = useSelector(({ sessionModel }) => sessionModel.controlBarQueueToggle);
   const controlBarVolumeToggle = useSelector(({ sessionModel }) => sessionModel.controlBarVolumeToggle);
   const controlBarVolumeSlider = useSelector(({ sessionModel }) => sessionModel.controlBarVolumeSlider);
 
-  const trackCurrent = playingTrackList?.[playingTrackKeys[playingTrackIndex]];
-  const expandDisabled = !trackCurrent ? true : false;
-  const queueDisabled = !trackCurrent && !queueIsVisible ? true : false;
+  const expandDisabled = !hasTrack;
+  const queueDisabled = !hasTrack && !queueIsVisible;
 
   const volIcon = volumeMuted || volumeLevel <= 0 ? 'VolXIcon' : volumeLevel < 50 ? 'VolLowIcon' : 'VolHighIcon';
 
@@ -346,7 +344,7 @@ export const SecondaryControls = ({ fullPageMode }) => {
       )}
     </div>
   );
-};
+});
 
 const FullPageMenu = () => {
   const dispatch = useDispatch();
@@ -434,7 +432,7 @@ const FullPageMenu = () => {
   );
 };
 
-export const ControlProgress = ({ fullPageMode }) => {
+export const ControlProgress = memo(({ fullPageMode }) => {
   const {
     trackProgress,
     trackProgressCurrent,
@@ -445,12 +443,10 @@ export const ControlProgress = ({ fullPageMode }) => {
     isDisabled,
   } = usePlayerProgress();
 
-  const playingTrackList = useSelector(({ sessionModel }) => sessionModel.playingTrackList);
-  const playingTrackIndex = useSelector(({ sessionModel }) => sessionModel.playingTrackIndex);
-  const playingTrackKeys = useSelector(({ sessionModel }) => sessionModel.playingTrackKeys);
-
-  const realIndex = playingTrackKeys?.[playingTrackIndex];
-  const trackCurrent = playingTrackList?.[realIndex];
+  const trackDuration = useSelector(
+    ({ sessionModel }) =>
+      sessionModel.playingTrackList?.[sessionModel.playingTrackKeys?.[sessionModel.playingTrackIndex]]?.duration
+  );
 
   return (
     <div className={style.scrubber}>
@@ -468,10 +464,10 @@ export const ControlProgress = ({ fullPageMode }) => {
           color={fullPageMode ? 'primary' : 'secondary'}
         />
       </div>
-      <div className={style.scrubRight}>{!isDisabled && durationToStringShort(trackCurrent?.duration)}</div>
+      <div className={style.scrubRight}>{!isDisabled && durationToStringShort(trackDuration)}</div>
     </div>
   );
-};
+});
 
 // ======================================================================
 // EXPORT

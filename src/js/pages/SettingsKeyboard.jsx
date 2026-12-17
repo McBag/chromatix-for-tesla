@@ -2,7 +2,8 @@
 // IMPORTS
 // ======================================================================
 
-import { Icon, SettingsKeyboard, TitleHeading } from 'js/components';
+import { Icon, TitleHeading } from 'js/components';
+import SettingsKeyboard from 'js/components/SettingsKeyboard/SettingsKeyboard';
 
 // ======================================================================
 // COMPONENT

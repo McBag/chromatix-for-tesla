@@ -5,7 +5,8 @@
 import { useSelector } from 'react-redux';
 import clsx from 'clsx';
 
-import { SettingsList, ViewGrid } from 'js/components';
+import { ViewGrid } from 'js/components';
+import SettingsList from 'js/components/SettingsList/SettingsList';
 import { getEnvironment, validateHttpsUrl, validateLocalPath } from 'js/utils';
 
 import style from './SettingsTagImages.module.scss';

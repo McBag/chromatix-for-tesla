@@ -1006,6 +1006,7 @@ const StandardRow = ({
                           alt={entry.title}
                           draggable="false"
                           loading="lazy"
+                          decoding="async"
                           onError={handleTagImageError}
                         />
                       )}
@@ -1019,7 +1020,7 @@ const StandardRow = ({
                 } else {
                   return (
                     <div key={rowKey + '-' + index} className={clsx(style.thumb, { [style.thumbCircle]: isCircle })}>
-                      <ArtworkImage src={entry.thumbSm} alt={entry.title} loading="lazy" />
+                      <ArtworkImage src={entry.thumbSm} alt={entry.title} loading="lazy" decoding="async" />
                     </div>
                   );
                 }
@@ -1330,7 +1331,7 @@ const TrackRow = ({
               case 'thumb':
                 return (
                   <div key={rowKey + '-' + index} className={style.thumb}>
-                    <ArtworkImage src={entry.thumbSm} alt={entry.title} loading="lazy" />
+                    <ArtworkImage src={entry.thumbSm} alt={entry.title} loading="lazy" decoding="async" />
                   </div>
                 );
 

@@ -2,22 +2,13 @@
 // IMPORTS
 // ======================================================================
 
-import { useEffect, useRef, useState } from 'react';
+import { memo, Suspense, useEffect, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { useHistory, useLocation } from 'react-router-dom';
 import clsx from 'clsx';
 
 import Modals from 'js/app/Modals';
-import {
-  Blocker,
-  ControlBar,
-  ElectronUI,
-  FullPagePlayer,
-  Queue,
-  SideBar,
-  ToastNotification,
-  UserMenu,
-} from 'js/components';
+import { Blocker, ControlBar, ElectronUI, Loading, Queue, SideBar, ToastNotification, UserMenu } from 'js/components';
 import {
   useColorTheme,
   useElectronStatus,
@@ -29,8 +20,9 @@ import {
   useTeslaOptimization,
   useWindowSize,
 } from 'js/hooks';
-import { ErrorPage } from 'js/pages';
+import ErrorPage from 'js/pages/ErrorPage';
 import { getEnvironment, sendToElectron } from 'js/utils';
+import { lazyWithPreload, schedulePreloadLazyComponents } from 'js/utils/lazyWithPreload';
 import BrowserRouteSwitch from 'js/app/BrowserRouteSwitch';
 import { DebugEventWatch } from 'js/debug/DebugEventWatch';
 
@@ -38,13 +30,38 @@ import { DebugEventWatch } from 'js/debug/DebugEventWatch';
 // COMPONENT
 // ======================================================================
 
+const FullPagePlayer = lazyWithPreload(() => import('js/components/FullPagePlayer/FullPagePlayer'));
+
 const isLocal = import.meta.env.VITE_ENV === 'local';
 const isPreview = import.meta.env.VITE_ENV === 'preview';
 const isProduction = import.meta.env.VITE_ENV === 'production';
 
 const envData = getEnvironment();
 
+// Isolated sibling component so playback state subscriptions in these hooks
+// do not re-render the entire App tree on every track change or play/pause toggle.
+const PlaybackMonitors = memo(() => {
+  usePlaybackKeepAlive();
+  useTeslaOptimization();
+  return null;
+});
+
 const App = () => {
+  // Split chunks (pages, modals, full-page player) are fetched in the background after
+  // start-up so later navigation does not depend on the network (Tesla dead zones).
+  useEffect(() => {
+    schedulePreloadLazyComponents();
+  }, []);
+
+  return (
+    <>
+      <PlaybackMonitors />
+      <AppInner />
+    </>
+  );
+};
+
+const AppInner = () => {
   const inited = useSelector(({ appModel }) => appModel.inited);
   const loggedIn = useSelector(({ appModel }) => appModel.loggedIn);
 
@@ -72,10 +89,8 @@ const App = () => {
   useColorTheme();
   useElectronStatus();
   useNetworkStatus();
-  usePlaybackKeepAlive();
   useScrollRestoration();
   useStyleOptions();
-  useTeslaOptimization();
 
   useEffect(() => {
     if (inited) {
@@ -335,7 +350,7 @@ const App = () => {
 
 const breakPoints = [540, 620, 680, 800, 860, 920, 980, 1100, 1220];
 
-const AppMain = () => {
+const AppMain = memo(() => {
   const dispatch = useDispatch();
   const location = useLocation();
 
@@ -406,7 +421,11 @@ const AppMain = () => {
 
       <DebugEventWatch />
 
-      {fullPageMode && <FullPagePlayer />}
+      {fullPageMode && (
+        <Suspense fallback={<Loading forceVisible inline />}>
+          <FullPagePlayer />
+        </Suspense>
+      )}
 
       {!fullPageMode && (
         <div className="layout">
@@ -433,7 +452,7 @@ const AppMain = () => {
       <Blocker />
     </div>
   );
-};
+});
 
 // ======================================================================
 // EXPORT

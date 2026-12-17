@@ -4,7 +4,9 @@
 
 import { useDispatch, useSelector } from 'react-redux';
 
-import { FormTabButtons, Icon, SettingsList } from 'js/components';
+import { Icon } from 'js/components';
+import FormTabButtons from 'js/components/FormTabButtons/FormTabButtons';
+import SettingsList from 'js/components/SettingsList/SettingsList';
 import platformFeatures from 'js/_config/platformFeatures';
 
 import style from './SettingsBrowse.module.scss';

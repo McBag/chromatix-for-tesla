@@ -5,7 +5,9 @@
 import { useDispatch, useSelector } from 'react-redux';
 
 import { themes } from 'js/_config/themes';
-import { Button, FormTheme, SettingsList } from 'js/components';
+import { Button } from 'js/components';
+import FormTheme from 'js/components/FormTheme/FormTheme';
+import SettingsList from 'js/components/SettingsList/SettingsList';
 import { getEnvironment } from 'js/utils';
 
 import style from './SettingsAppearance.module.scss';

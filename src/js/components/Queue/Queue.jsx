@@ -2,7 +2,7 @@
 // IMPORTS
 // ======================================================================
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { NavLink } from 'react-router-dom';
 import { useVirtualizer } from '@tanstack/react-virtual';
@@ -27,7 +27,7 @@ const virtualThreshold = !isLocal ? 150 : 50;
 // COMPONENT
 // ======================================================================
 
-const Queue = () => {
+const Queue = memo(() => {
   const outerRef = useRef(null);
   const scrollPositionRef = useRef(0);
   const [isRefReady, setIsRefReady] = useState(false);
@@ -53,31 +53,28 @@ const Queue = () => {
   } = useGetQueuedTracks();
 
   // Build an array of queue entries to display
+  const { allEntries, upcomingTracksLength } = useMemo(() => {
+    const currentTrack = { rowType: 'playing', playIndex: playingTrackIndex, ...queueCurrent };
+    const upcomingTracks = queueUpcoming.map((entry, index) => {
+      return { rowType: 'upcoming', playIndex: index + playingTrackIndex + 1, ...entry };
+    });
+    const repeatTracks = queueRepeat.map((entry, index) => {
+      return { rowType: 'repeat', playIndex: index, ...entry };
+    });
 
-  const currentTrack = { rowType: 'playing', playIndex: playingTrackIndex, ...queueCurrent };
-  const upcomingTracks = queueUpcoming.map((entry, index) => {
-    return { rowType: 'upcoming', playIndex: index + playingTrackIndex + 1, ...entry };
-  });
-  const repeatTracks = queueRepeat.map((entry, index) => {
-    return { rowType: 'repeat', playIndex: index, ...entry };
-  });
+    const showUpcomingLabel = queueUpcoming.length > 0;
+    const showRepeatLabel = playingRepeatAny;
+    const showEmptyLabel = queueUpcoming.length < 1 && !playingRepeatAny;
 
-  const showUpcomingLabel = queueUpcoming.length > 0;
-  const showRepeatLabel = playingRepeatAny;
-  const showEmptyLabel = queueUpcoming.length < 1 && !playingRepeatAny;
+    const upcomingLabel = showUpcomingLabel ? [{ rowType: 'upcomingLabel' }] : [];
+    const repeatLabel = showRepeatLabel ? [{ rowType: 'repeatLabel' }] : [];
+    const emptyLabel = showEmptyLabel ? [{ rowType: 'emptyLabel' }] : [];
 
-  const upcomingLabel = showUpcomingLabel ? [{ rowType: 'upcomingLabel' }] : [];
-  const repeatLabel = showRepeatLabel ? [{ rowType: 'repeatLabel' }] : [];
-  const emptyLabel = showEmptyLabel ? [{ rowType: 'emptyLabel' }] : [];
-
-  const allEntries = [
-    currentTrack,
-    ...upcomingLabel,
-    ...upcomingTracks,
-    ...repeatLabel,
-    ...repeatTracks,
-    ...emptyLabel,
-  ];
+    return {
+      upcomingTracksLength: upcomingTracks.length,
+      allEntries: [currentTrack, ...upcomingLabel, ...upcomingTracks, ...repeatLabel, ...repeatTracks, ...emptyLabel],
+    };
+  }, [playingTrackIndex, queueCurrent, queueUpcoming, queueRepeat, playingRepeatAny]);
 
   // Determine if we should use a virtual list or a static list
   const isVirtual = allEntries.length > virtualThreshold;
@@ -117,7 +114,7 @@ const Queue = () => {
           <QueueComponent
             entries={allEntries}
             playingShuffle={playingShuffle}
-            upcomingTracks={upcomingTracks.length}
+            upcomingTracks={upcomingTracksLength}
             currentService={currentService}
             queueExpandArtwork={queueExpandArtwork}
             queueArtist={queueArtist}
@@ -135,7 +132,7 @@ const Queue = () => {
       </div>
     </div>
   );
-};
+});
 
 // ======================================================================
 // QUEUE - EMPTY
@@ -356,7 +353,7 @@ const QueueVirtual = ({
 // NOW PLAYING - LARGE
 // ======================================================================
 
-const NowPlayingLarge = ({ entry, virtualEntry }) => {
+const NowPlayingLarge = memo(({ entry, virtualEntry }) => {
   const dispatch = useDispatch();
 
   const queueArtist = useSelector(({ sessionModel }) => sessionModel.queueArtist);
@@ -390,7 +387,7 @@ const NowPlayingLarge = ({ entry, virtualEntry }) => {
         }}
       >
         <div className={style.expandedThumb}>
-          <ArtworkImage src={entry.thumbMd || entry.thumbSm} alt={entry.title} loading="lazy" />
+          <ArtworkImage src={entry.thumbMd || entry.thumbSm} alt={entry.title} loading="lazy" decoding="async" />
           {playingLink && (
             <NavLink
               to={playingLink}
@@ -480,7 +477,7 @@ const NowPlayingLarge = ({ entry, virtualEntry }) => {
       </div>
     </ContextMenuTracks>
   );
-};
+});
 
 const NowPlayingMenu = () => {
   const dispatch = useDispatch();
@@ -565,7 +562,7 @@ const NowPlayingMenu = () => {
 // NOW PLAYING - SMALL
 // ======================================================================
 
-const NowPlayingSmall = ({ entry, virtualEntry }) => {
+const NowPlayingSmall = memo(({ entry, virtualEntry }) => {
   const dispatch = useDispatch();
 
   const expandArtwork = () => {
@@ -593,13 +590,13 @@ const NowPlayingSmall = ({ entry, virtualEntry }) => {
       <TrackEntry entry={entry} isCurrentlyPlaying={true} />
     </div>
   );
-};
+});
 
 // ======================================================================
 // TRACK ENTRY
 // ======================================================================
 
-const TrackEntry = ({ entry, isCurrentlyPlaying = false, virtualEntry }) => {
+const TrackEntry = memo(({ entry, isCurrentlyPlaying = false, virtualEntry }) => {
   const dispatch = useDispatch();
 
   const doPlay = () => {
@@ -632,7 +629,7 @@ const TrackEntry = ({ entry, isCurrentlyPlaying = false, virtualEntry }) => {
         tabIndex={0}
       >
         <div className={style.trackThumb}>
-          <ArtworkImage src={entry.thumbSm} alt={entry.title} loading="lazy" />
+          <ArtworkImage src={entry.thumbSm} alt={entry.title} loading="lazy" decoding="async" />
         </div>
 
         <div className={clsx(style.trackContent, 'text-trim')}>
@@ -649,13 +646,13 @@ const TrackEntry = ({ entry, isCurrentlyPlaying = false, virtualEntry }) => {
       </div>
     </ContextMenuTracks>
   );
-};
+});
 
 // ======================================================================
 // LABEL ENTRY
 // ======================================================================
 
-const LabelEntry = ({ text, playingShuffle, virtualEntry }) => {
+const LabelEntry = memo(({ text, playingShuffle, virtualEntry }) => {
   return (
     <div
       className={style.label}
@@ -680,7 +677,7 @@ const LabelEntry = ({ text, playingShuffle, virtualEntry }) => {
       )}
     </div>
   );
-};
+});
 
 // ======================================================================
 // LABEL - REPEAT

@@ -2,12 +2,94 @@
 // IMPORTS
 // ======================================================================
 
+import { Suspense } from 'react';
 import { useSelector } from 'react-redux';
 import { Redirect, Route, Switch } from 'react-router-dom';
 
 import { defaultRoutes, authRoutes } from 'js/_config/routes';
 import BrowserRouteValidate from 'js/app/BrowserRouteValidate';
-import * as pages from 'js/pages';
+import { lazyWithPreload } from 'js/utils/lazyWithPreload';
+import { Loading } from 'js/components';
+import ArtistArray from 'js/pages/ArtistArray';
+
+const isProduction = import.meta.env.VITE_ENV === 'production';
+
+// Keep the default logged-in landing page (ArtistArray) eager for immediate first paint;
+// lazy-load all other route pages so rarely-visited views (settings, changelog, login,
+// tag/collection pages, detail views) don't bloat the initial entry bundle.
+const pages = {
+  Home: lazyWithPreload(() => import('js/pages/Home')),
+  LoginJelly: lazyWithPreload(() => import('js/pages/LoginJelly')),
+
+  UserArray: lazyWithPreload(() => import('js/pages/UserArray')),
+  ServerArray: lazyWithPreload(() => import('js/pages/ServerArray')),
+  LibraryArray: lazyWithPreload(() => import('js/pages/LibraryArray')),
+
+  ArtistArray,
+  ArtistDetail: lazyWithPreload(() => import('js/pages/ArtistDetail')),
+  ArtistCollectionArray: lazyWithPreload(() => import('js/pages/ArtistCollectionArray')),
+  ArtistCollectionItems: lazyWithPreload(() => import('js/pages/ArtistCollectionItems')),
+  ArtistGenreArray: lazyWithPreload(() => import('js/pages/ArtistGenreArray')),
+  ArtistGenreItems: lazyWithPreload(() => import('js/pages/ArtistGenreItems')),
+  ArtistMoodArray: lazyWithPreload(() => import('js/pages/ArtistMoodArray')),
+  ArtistMoodItems: lazyWithPreload(() => import('js/pages/ArtistMoodItems')),
+  ArtistStyleArray: lazyWithPreload(() => import('js/pages/ArtistStyleArray')),
+  ArtistStyleItems: lazyWithPreload(() => import('js/pages/ArtistStyleItems')),
+  ArtistTagArray: lazyWithPreload(() => import('js/pages/ArtistTagArray')),
+  ArtistTagItems: lazyWithPreload(() => import('js/pages/ArtistTagItems')),
+
+  AlbumArtistArray: lazyWithPreload(() => import('js/pages/AlbumArtistArray')),
+  AlbumArtistDetail: lazyWithPreload(() => import('js/pages/AlbumArtistDetail')),
+
+  AlbumArray: lazyWithPreload(() => import('js/pages/AlbumArray')),
+  AlbumDetail: lazyWithPreload(() => import('js/pages/AlbumDetail')),
+  RecentlyAdded: lazyWithPreload(() => import('js/pages/RecentlyAdded')),
+  RandomAlbums: lazyWithPreload(() => import('js/pages/RandomAlbums')),
+  AlbumCollectionArray: lazyWithPreload(() => import('js/pages/AlbumCollectionArray')),
+  AlbumCollectionItems: lazyWithPreload(() => import('js/pages/AlbumCollectionItems')),
+  AlbumGenreArray: lazyWithPreload(() => import('js/pages/AlbumGenreArray')),
+  AlbumGenreItems: lazyWithPreload(() => import('js/pages/AlbumGenreItems')),
+  AlbumMoodArray: lazyWithPreload(() => import('js/pages/AlbumMoodArray')),
+  AlbumMoodItems: lazyWithPreload(() => import('js/pages/AlbumMoodItems')),
+  AlbumStyleArray: lazyWithPreload(() => import('js/pages/AlbumStyleArray')),
+  AlbumStyleItems: lazyWithPreload(() => import('js/pages/AlbumStyleItems')),
+  AlbumTagArray: lazyWithPreload(() => import('js/pages/AlbumTagArray')),
+  AlbumTagItems: lazyWithPreload(() => import('js/pages/AlbumTagItems')),
+
+  FolderItems: lazyWithPreload(() => import('js/pages/FolderItems')),
+
+  PlaylistArray: lazyWithPreload(() => import('js/pages/PlaylistArray')),
+  PlaylistDetail: lazyWithPreload(() => import('js/pages/PlaylistDetail')),
+
+  Settings: lazyWithPreload(() => import('js/pages/Settings')),
+  SettingsAbout: lazyWithPreload(() => import('js/pages/SettingsAbout')),
+  SettingsAccounts: lazyWithPreload(() => import('js/pages/SettingsAccounts')),
+  SettingsAppearance: lazyWithPreload(() => import('js/pages/SettingsAppearance')),
+  SettingsBrowse: lazyWithPreload(() => import('js/pages/SettingsBrowse')),
+  SettingsChangelog: lazyWithPreload(() => import('js/pages/SettingsChangelog')),
+  SettingsControls: lazyWithPreload(() => import('js/pages/SettingsControls')),
+  SettingsDownloads: lazyWithPreload(() => import('js/pages/SettingsDownloads')),
+  SettingsKeyboard: lazyWithPreload(() => import('js/pages/SettingsKeyboard')),
+  SettingsLastFM: lazyWithPreload(() => import('js/pages/SettingsLastFM')),
+  SettingsPlayback: lazyWithPreload(() => import('js/pages/SettingsPlayback')),
+  SettingsSidebar: lazyWithPreload(() => import('js/pages/SettingsSidebar')),
+  SettingsTagImages: lazyWithPreload(() => import('js/pages/SettingsTagImages')),
+
+  ...(!isProduction
+    ? {
+        Landing: lazyWithPreload(() => import('js/pages/Landing')),
+        DevComponents: lazyWithPreload(() => import('js/pages/DevComponents')),
+        DevIcons: lazyWithPreload(() => import('js/pages/DevIcons')),
+        DevIndex: lazyWithPreload(() => import('js/pages/DevIndex')),
+        DevModals: lazyWithPreload(() => import('js/pages/DevModals')),
+        DevSettings: lazyWithPreload(() => import('js/pages/DevSettings')),
+        DevTags: lazyWithPreload(() => import('js/pages/DevTags')),
+      }
+    : {}),
+
+  Error404Auth: lazyWithPreload(() => import('js/pages/Error404Auth')),
+  Error404Default: lazyWithPreload(() => import('js/pages/Error404Default')),
+};
 
 // ======================================================================
 // COMPONENT
@@ -72,7 +154,9 @@ const renderRoutes = (routes, storeParams = {}) => {
                   <>
                     {ActualComponent && (
                       <BrowserRouteValidate {...route} {...props}>
-                        <ActualComponent {...props} />
+                        <Suspense fallback={<Loading forceVisible inline />}>
+                          <ActualComponent {...props} />
+                        </Suspense>
                       </BrowserRouteValidate>
                     )}
                   </>

@@ -6,7 +6,8 @@ import { useEffect, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import * as Dialog from '@radix-ui/react-dialog';
 
-import { Button, FormInput, ModalWindow } from 'js/components';
+import { Button, FormInput } from 'js/components';
+import ModalWindow from 'js/components/ModalWindow/ModalWindow';
 import * as bridge from 'js/services/bridge';
 import { validateEntityName } from 'js/utils';
 import style from './modals.module.scss';

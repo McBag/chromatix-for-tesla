@@ -2,7 +2,8 @@
 // IMPORTS
 // ======================================================================
 
-import { Icon, PageText, TitleHeading } from 'js/components';
+import { Icon, TitleHeading } from 'js/components';
+import PageText from 'js/components/PageText/PageText';
 
 // ======================================================================
 // COMPONENT

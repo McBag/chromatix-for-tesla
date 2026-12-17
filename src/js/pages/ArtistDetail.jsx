@@ -8,7 +8,6 @@ import { useParams } from 'react-router-dom';
 import {
   Favourite,
   ActionMenu,
-  ActionSelect,
   ActionSort,
   ViewGrid,
   ViewList,
@@ -16,6 +15,7 @@ import {
   StarRating,
   TitleHeading,
 } from 'js/components';
+import ActionSelect from 'js/components/ActionSelect/ActionSelect';
 import { useContextMenuArtists, useGetArtistDetail } from 'js/hooks';
 import platformFeatures from 'js/_config/platformFeatures';
 

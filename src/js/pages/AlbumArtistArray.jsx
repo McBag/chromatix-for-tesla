@@ -2,7 +2,7 @@
 // IMPORTS
 // ======================================================================
 
-import { ArtistArray } from 'js/pages';
+import ArtistArray from './ArtistArray';
 
 // ======================================================================
 // COMPONENT

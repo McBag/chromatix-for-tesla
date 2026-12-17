@@ -12,9 +12,17 @@ const useNearTop = (ref: RefObject<HTMLElement>, offset: number): boolean => {
   const [isNearTop, setIsNearTop] = useState(false);
 
   useEffect(() => {
+    let rafId: number | null = null;
+
     const checkIfNearTop = (): void => {
+      rafId = null;
       const rect = ref.current?.getBoundingClientRect();
       setIsNearTop(!rect || rect.top <= offset);
+    };
+
+    const handleScroll = (): void => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(checkIfNearTop);
     };
 
     const contentElement = document.getElementById('content');
@@ -22,11 +30,14 @@ const useNearTop = (ref: RefObject<HTMLElement>, offset: number): boolean => {
     const actualElement = scrollableElement || contentElement;
 
     if (actualElement) {
-      actualElement.addEventListener('scroll', checkIfNearTop, { passive: true });
+      actualElement.addEventListener('scroll', handleScroll, { passive: true });
       checkIfNearTop();
 
       return () => {
-        actualElement.removeEventListener('scroll', checkIfNearTop);
+        actualElement.removeEventListener('scroll', handleScroll);
+        if (rafId !== null) {
+          window.cancelAnimationFrame(rafId);
+        }
       };
     }
   }, [ref, offset]);

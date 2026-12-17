@@ -41,20 +41,26 @@ const usePlayerProgress = (options: UsePlayerProgressOptions = {}): UsePlayerPro
   const playerInited = useSelector(({ playerModel }: any) => playerModel.playerInited);
   const playerInteractionCount = useSelector(({ playerModel }: any) => playerModel.playerInteractionCount);
 
-  const playingTrackList = useSelector(({ sessionModel }: any) => sessionModel.playingTrackList);
   const playingTrackIndex = useSelector(({ sessionModel }: any) => sessionModel.playingTrackIndex);
-  const playingTrackKeys = useSelector(({ sessionModel }: any) => sessionModel.playingTrackKeys);
+  const realIndex = useSelector(
+    ({ sessionModel }: any) => sessionModel.playingTrackKeys?.[sessionModel.playingTrackIndex]
+  );
+  const hasTrack = useSelector(({ sessionModel }: any) =>
+    Boolean(sessionModel.playingTrackList?.[sessionModel.playingTrackKeys?.[sessionModel.playingTrackIndex]])
+  );
+  const trackDuration = useSelector(
+    ({ sessionModel }: any) =>
+      sessionModel.playingTrackList?.[sessionModel.playingTrackKeys?.[sessionModel.playingTrackIndex]]?.duration || 0
+  );
 
   const [trackProgress, setTrackProgress] = useState(playerX.getCurrentProgress() * 1000 || 0);
   const latestProgressRef = useRef(trackProgress);
   latestProgressRef.current = trackProgress;
 
-  const realIndex = playingTrackKeys?.[playingTrackIndex];
-  const trackCurrent = playingTrackList?.[realIndex];
-  const isDisabled = !trackCurrent;
+  const isDisabled = !hasTrack;
 
   const trackProgressCurrent = trackProgress / 1000;
-  const trackProgressMax = trackCurrent?.duration ? trackCurrent?.duration / 1000 : 0;
+  const trackProgressMax = trackDuration ? trackDuration / 1000 : 0;
 
   // Handle progress change
   const handleProgressChange = useCallback(

@@ -5,7 +5,7 @@
 import { useEffect, useRef } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
-import { SettingsList } from 'js/components';
+import SettingsList from 'js/components/SettingsList/SettingsList';
 import platformFeatures from 'js/_config/platformFeatures';
 
 // ======================================================================

@@ -2,7 +2,8 @@
 // IMPORTS
 // ======================================================================
 
-import { Icon, SettingsAccounts, TitleHeading } from 'js/components';
+import { Icon, TitleHeading } from 'js/components';
+import SettingsAccounts from 'js/components/SettingsAccounts/SettingsAccounts';
 
 // ======================================================================
 // COMPONENT

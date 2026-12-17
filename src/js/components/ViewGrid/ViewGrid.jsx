@@ -72,11 +72,12 @@ const ViewGrid = ({
   const playingPlaylistId = useSelector(({ sessionModel }) => sessionModel.playingPlaylistId);
   const playingFolderId = useSelector(({ sessionModel }) => sessionModel.playingFolderId);
 
-  const playingTrackList = useSelector(({ sessionModel }) => sessionModel.playingTrackList);
-  const playingTrackIndex = useSelector(({ sessionModel }) => sessionModel.playingTrackIndex);
-  const playingTrackKeys = useSelector(({ sessionModel }) => sessionModel.playingTrackKeys);
-
-  const trackDetail = playingTrackList?.[playingTrackKeys[playingTrackIndex]];
+  // Only folder grids highlight individual tracks; avoid re-rendering artist/album/playlist grids on every track change.
+  const playingFolderTrackId = useSelector(({ sessionModel }) =>
+    variant === 'folders'
+      ? sessionModel.playingTrackList?.[sessionModel.playingTrackKeys?.[sessionModel.playingTrackIndex]]?.trackId
+      : null
+  );
 
   const iconImage = lookupIcons[variant];
 
@@ -88,17 +89,24 @@ const ViewGrid = ({
         ((entryVariant === 'artists' && playingArtistId === entryId) ||
           (entryVariant === 'albums' && playingAlbumId === entryId) ||
           (entryVariant === 'playlists' && playingPlaylistId === entryId) ||
-          (entryVariant === 'folders' && playingFolderId === folderId && trackDetail.trackId === entryId))
+          (entryVariant === 'folders' && playingFolderId === folderId && playingFolderTrackId === entryId))
       );
     },
-    [folderId, playingArtistId, playingAlbumId, playingFolderId, playingPlaylistId, playingVariant, trackDetail]
+    [
+      folderId,
+      playingArtistId,
+      playingAlbumId,
+      playingFolderId,
+      playingPlaylistId,
+      playingVariant,
+      playingFolderTrackId,
+    ]
   );
 
-  if (entries) {
-    const ListBodyComponent = entries.length <= virtualThreshold || groupBy ? ListBodyStatic : ListBodyVirtual;
-
+  const entriesWithTrackNumbers = useMemo(() => {
+    if (!entries) return null;
     let trackNumber = 0;
-    const entriesWithTrackNumbers = entries.map((entry, index) => {
+    return entries.map((entry) => {
       if (entry.kind === 'track') {
         trackNumber++;
       }
@@ -107,6 +115,10 @@ const ViewGrid = ({
         trackNumber: trackNumber - 1, // Adjust to zero-based index
       };
     });
+  }, [entries]);
+
+  if (entriesWithTrackNumbers) {
+    const ListBodyComponent = entries.length <= virtualThreshold || groupBy ? ListBodyStatic : ListBodyVirtual;
 
     return (
       <div className={clsx(style.wrap, alphabetNav && style.wrapAlphabetNav)}>
@@ -820,11 +832,18 @@ const ListEntry = React.memo(
             })}
           >
             {/* Artwork */}
-            <ArtworkImage src={thumbSm} alt={title} loading="lazy" />
+            <ArtworkImage src={thumbSm} alt={title} loading="lazy" decoding="async" />
 
             {/* Tag image */}
             {tagImageSrc && (
-              <img src={tagImageSrc} alt={title} draggable="false" loading="lazy" onError={handleTagImageError} />
+              <img
+                src={tagImageSrc}
+                alt={title}
+                draggable="false"
+                loading="lazy"
+                decoding="async"
+                onError={handleTagImageError}
+              />
             )}
 
             {/* Icon */}

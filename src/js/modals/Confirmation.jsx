@@ -7,7 +7,8 @@ import { useDispatch, useSelector } from 'react-redux';
 import * as Dialog from '@radix-ui/react-dialog';
 // import clsx from 'clsx';
 
-import { Button, ModalWindow } from 'js/components';
+import { Button } from 'js/components';
+import ModalWindow from 'js/components/ModalWindow/ModalWindow';
 import style from './modals.module.scss';
 
 // ======================================================================

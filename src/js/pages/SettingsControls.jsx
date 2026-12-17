@@ -2,7 +2,8 @@
 // IMPORTS
 // ======================================================================
 
-import { Icon, SettingsControls, TitleHeading } from 'js/components';
+import { Icon, TitleHeading } from 'js/components';
+import SettingsControls from 'js/components/SettingsControls/SettingsControls';
 
 // ======================================================================
 // COMPONENT

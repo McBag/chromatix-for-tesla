@@ -2,7 +2,7 @@
 // IMPORTS
 // ======================================================================
 
-import * as dashjs from 'dashjs';
+import type * as dashjs from 'dashjs';
 import type { PlayerInitParams } from 'types/player';
 import { endedAtDecodedDuration, resolveTrustedDurationSec } from 'js/utils/trustedDuration';
 import { dlog } from 'js/debug/audioDebug';
@@ -21,8 +21,20 @@ import { isInMinimizePauseGrace, isManualPause, triggerExternalPause } from './p
 // STATE
 // ======================================================================
 
+type DashModule = typeof import('dashjs');
+
+interface PendingDashLoad {
+  dashSrc: string;
+  progress: number;
+  play: boolean;
+  durationMs: number;
+}
+
 let audioElement: HTMLAudioElement | null = null;
 let mediaPlayer: dashjs.MediaPlayerClass | null = null;
+let onErrorCallback: PlayerInitParams['onError'] | null = null;
+let dashLoadPromise: Promise<DashModule | null> | null = null;
+let pendingLoad: PendingDashLoad | null = null;
 // False until init() completes — guards all methods that require MediaSource.
 let supported = false;
 // True from unload() or loadTrack() until loadstart fires for the new source.
@@ -62,6 +74,7 @@ export const init = ({
   if (audioElement) return; // Already initialised
 
   supported = true;
+  onErrorCallback = onError;
   console.log('%c--- .dash - init ---', 'color:#2f67d0');
 
   audioElement = document.createElement('audio');
@@ -194,13 +207,35 @@ export const init = ({
     onError({ event, playerElement: el });
   });
 
-  mediaPlayer = dashjs.MediaPlayer().create();
-  mediaPlayer.updateSettings({
+  // dash.js is not part of the initial bundle. It is fetched once the app is idle
+  // (so it is ready before the first transcoded track, also before a dead zone),
+  // or immediately by the first loadTrack() if that comes earlier.
+  scheduleDashPrefetch();
+};
+
+const DASH_PREFETCH_DELAY_MS = 4000;
+
+const scheduleDashPrefetch = (): void => {
+  if (typeof window === 'undefined') return;
+  const run = (): void => ensureDashLoaded();
+  window.setTimeout(() => {
+    if (typeof window.requestIdleCallback === 'function') {
+      window.requestIdleCallback(run, { timeout: 4000 });
+    } else {
+      run();
+    }
+  }, DASH_PREFETCH_DELAY_MS);
+};
+
+const setupMediaPlayer = (dashjs: DashModule): void => {
+  if (mediaPlayer) return;
+  const player = dashjs.MediaPlayer().create();
+  player.updateSettings({
     debug: {
       logLevel: dashjs.Debug.LOG_LEVEL_NONE as dashjs.LogLevel,
     },
   });
-  mediaPlayer.on(dashjs.MediaPlayer.events.ERROR, (e: dashjs.ErrorEvent) => {
+  player.on(dashjs.MediaPlayer.events.ERROR, (e: dashjs.ErrorEvent) => {
     console.error('%c--- .dash - dash.js error ---', 'color:#f00', e);
     // Caption errors are non-fatal for audio playback — ignore them.
     if (e.error === 'cc') return;
@@ -208,14 +243,46 @@ export const init = ({
     if (isResetting) return;
     // Forward to the shared error handler so the user gets a toast notification
     // and playback auto-advances to the next track, consistent with native player errors.
-    onError({ event: e as unknown as Event, playerElement: audioElement! });
+    if (onErrorCallback && audioElement) {
+      onErrorCallback({ event: e as unknown as Event, playerElement: audioElement });
+    }
   });
   // A seek requested before the stream was ready (resume mid-song, scrub right after
   // reload) is applied as soon as dash.js can seek.
-  mediaPlayer.on(dashjs.MediaPlayer.events.STREAM_INITIALIZED, () => applyPendingSeek());
-  mediaPlayer.on(dashjs.MediaPlayer.events.PLAYBACK_METADATA_LOADED, () => applyPendingSeek());
-  // Do not call initialize() here — deferred to the first loadTrack() so the
-  // audio element and source are attached in a single operation.
+  player.on(dashjs.MediaPlayer.events.STREAM_INITIALIZED, () => applyPendingSeek());
+  player.on(dashjs.MediaPlayer.events.PLAYBACK_METADATA_LOADED, () => applyPendingSeek());
+  mediaPlayer = player;
+};
+
+const ensureDashLoaded = (): void => {
+  if (mediaPlayer || dashLoadPromise || !supported || !audioElement) return;
+
+  dashLoadPromise = import('dashjs')
+    .then((dashjs) => {
+      if (!supported || !audioElement) return dashjs;
+      setupMediaPlayer(dashjs);
+      if (pendingLoad) {
+        const nextLoad = pendingLoad;
+        pendingLoad = null;
+        if (pendingSeekSec != null) {
+          nextLoad.progress = pendingSeekSec * 1000;
+          pendingSeekIssued = true;
+        }
+        applyLoadTrack(nextLoad);
+      }
+      return dashjs;
+    })
+    .catch((error) => {
+      dashLoadPromise = null;
+      const hadPendingLoad = pendingLoad !== null;
+      pendingLoad = null;
+      isResetting = false;
+      console.error('%c--- .dash - failed to load dash.js ---', 'color:#f00', error);
+      if (hadPendingLoad && onErrorCallback && audioElement) {
+        onErrorCallback({ event: error as unknown as Event, playerElement: audioElement });
+      }
+      return null;
+    });
 };
 
 // ======================================================================
@@ -223,7 +290,17 @@ export const init = ({
 // ======================================================================
 
 export const unload = (): void => {
-  if (!mediaPlayer || !audioElement || !supported) return;
+  if (!audioElement || !supported) return;
+  if (pendingLoad) {
+    pendingLoad = null;
+    isResetting = true;
+    lastGoodPositionSec = 0;
+    expectedDurationSec = 0;
+    pendingSeekSec = null;
+    pendingSeekIssued = false;
+    progressHasMoved = false;
+  }
+  if (!mediaPlayer) return;
   // Calling reset() before initialize() throws "MediaPlayer not initialized!" — skip if idle.
   if (needsReinit) return;
   // reset() stops all network activity and detaches the audio element.
@@ -236,6 +313,7 @@ export const unload = (): void => {
   lastGoodPositionSec = 0;
   expectedDurationSec = 0;
   pendingSeekSec = null;
+  pendingSeekIssued = false;
   progressHasMoved = false;
 };
 
@@ -243,19 +321,8 @@ export const unload = (): void => {
 // LOAD TRACK
 // ======================================================================
 
-export const loadTrack = (
-  dashSrc: string,
-  progress: number = 0,
-  play: boolean = true,
-  durationMs: number = 0
-): void => {
+const applyLoadTrack = ({ dashSrc, progress, play }: PendingDashLoad): void => {
   if (!mediaPlayer || !audioElement || !supported) return;
-
-  expectedDurationSec = durationMs > 0 ? durationMs / 1000 : 0;
-  lastGoodPositionSec = progress > 0 ? progress / 1000 : 0;
-  pendingSeekSec = progress > 0 ? progress / 1000 : null;
-  pendingSeekIssued = true;
-  progressHasMoved = false;
 
   const startTime = progress > 0 ? progress / 1000 : undefined;
 
@@ -282,6 +349,34 @@ export const loadTrack = (
   // isResetting cleared when loadstart fires
 };
 
+export const loadTrack = (
+  dashSrc: string,
+  progress: number = 0,
+  play: boolean = true,
+  durationMs: number = 0
+): void => {
+  if (!audioElement || !supported) return;
+
+  expectedDurationSec = durationMs > 0 ? durationMs / 1000 : 0;
+  lastGoodPositionSec = progress > 0 ? progress / 1000 : 0;
+  pendingSeekSec = progress > 0 ? progress / 1000 : null;
+  pendingSeekIssued = true;
+  progressHasMoved = false;
+
+  if (mediaPlayer) {
+    pendingLoad = null;
+    applyLoadTrack({ dashSrc, progress, play, durationMs });
+    return;
+  }
+
+  // dash.js chunk is not ready yet — queue the load and fetch the module.
+  // play() is issued by applyLoadTrack() once the source is attached.
+  isResetting = true;
+  pendingLoad = { dashSrc, progress, play, durationMs };
+  if (play) intentionalPauseAt = 0;
+  ensureDashLoaded();
+};
+
 // ======================================================================
 // PLAYBACK CONTROLS
 // ======================================================================
@@ -289,6 +384,9 @@ export const loadTrack = (
 export const pause = (): void => {
   snapshotElementPosition();
   intentionalPauseAt = Date.now();
+  if (pendingLoad) {
+    pendingLoad.play = false;
+  }
   if (mediaPlayer && supported) {
     mediaPlayer.pause();
   }
@@ -299,6 +397,10 @@ export const pause = (): void => {
 
 export const resume = (): void => {
   intentionalPauseAt = 0;
+  if (!mediaPlayer && pendingLoad && supported) {
+    pendingLoad.play = true;
+    return;
+  }
   recoverToSavedPosition(true);
 };
 
@@ -306,6 +408,11 @@ export const restart = (): void => {
   intentionalPauseAt = 0;
   lastGoodPositionSec = 0;
   pendingSeekSec = null;
+  if (!mediaPlayer && pendingLoad && supported) {
+    pendingLoad.progress = 0;
+    pendingLoad.play = true;
+    return;
+  }
   if (mediaPlayer && supported) {
     mediaPlayer.seek(0);
     mediaPlayer.play();
@@ -340,10 +447,13 @@ const trySeek = (target: number): boolean => {
 };
 
 export const setProgress = (progress: number): void => {
-  if (!mediaPlayer || !supported) return;
+  if (!supported || (!mediaPlayer && !pendingLoad)) return;
   const target = Math.max(0, progress / 1000);
   lastGoodPositionSec = target;
   pendingSeekSec = target;
+  if (pendingLoad) {
+    pendingLoad.progress = target * 1000;
+  }
   const applied = trySeek(target);
   pendingSeekIssued = applied;
   dlog(

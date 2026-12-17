@@ -2,7 +2,7 @@
 // IMPORTS
 // ======================================================================
 
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { NavLink } from 'react-router-dom';
 import * as RadixPopover from '@radix-ui/react-popover';
@@ -22,7 +22,7 @@ const envData = getEnvironment();
 // COMPONENT
 // ======================================================================
 
-const SideBar = () => {
+const SideBar = memo(() => {
   const dispatch = useDispatch();
 
   const { canGoBack, canGoForward, goBack, goForward } = useNavigationHistory();
@@ -447,7 +447,7 @@ const SideBar = () => {
       </div>
     </>
   );
-};
+});
 
 const SidebarPlaylistLink = ({ playlist, menuShowIcons }) => {
   return (
@@ -680,7 +680,7 @@ const SearchResults = ({ setSearchResultsVisible }) => {
                 [style.searchThumbCircle]: result.type === 'artist' && optionCircularArtistImages,
               })}
             >
-              <ArtworkImage src={result.thumbSm} alt={result.title} loading="lazy" />
+              <ArtworkImage src={result.thumbSm} alt={result.title} loading="lazy" decoding="async" />
             </div>
             <div>
               <div className={style.searchTitle}>{result.title}</div>

@@ -2,7 +2,8 @@
 // IMPORTS
 // ======================================================================
 
-import { Settings, TitleHeading } from 'js/components';
+import { TitleHeading } from 'js/components';
+import Settings from 'js/components/Settings/Settings';
 
 // ======================================================================
 // COMPONENT

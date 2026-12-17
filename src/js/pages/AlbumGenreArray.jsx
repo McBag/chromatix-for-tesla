@@ -2,7 +2,7 @@
 // IMPORTS
 // ======================================================================
 
-import { GenericTagArray } from 'js/pages';
+import GenericTagArray from './GenericTagArray';
 
 // ======================================================================
 // COMPONENT

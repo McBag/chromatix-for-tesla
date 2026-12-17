@@ -4,7 +4,7 @@
 
 import { useSelector } from 'react-redux';
 
-import { SettingsList } from 'js/components';
+import SettingsList from 'js/components/SettingsList/SettingsList';
 
 // ======================================================================
 // COMPONENT

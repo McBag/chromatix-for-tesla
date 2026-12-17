@@ -2,7 +2,8 @@
 // IMPORTS
 // ======================================================================
 
-import { Icon, SettingsSidebar, TitleHeading } from 'js/components';
+import { Icon, TitleHeading } from 'js/components';
+import SettingsSidebar from 'js/components/SettingsSidebar/SettingsSidebar';
 
 // ======================================================================
 // COMPONENT
