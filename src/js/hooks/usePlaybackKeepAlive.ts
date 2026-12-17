@@ -226,7 +226,7 @@ const usePlaybackKeepAlive = (): null => {
         }
       }
 
-      if (!playerX.isActivePlaybackAudible()) {
+      if (!playerX.isActivePlaybackAudible() && !playerX.isNetworkStallActive() && !playerX.isStallRecoveryActive()) {
         if (document.hidden) {
           playerX.ensureHiddenLoadRecovery();
         }

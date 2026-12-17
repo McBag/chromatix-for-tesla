@@ -29,6 +29,14 @@ import {
   msSinceUserPause,
   type PauseSource,
 } from './pauseLock';
+import {
+  isWatchdogRecovering,
+  noteWatchdogBufferingEvent,
+  noteWatchdogPlaybackStart,
+  noteWatchdogProgressSample,
+  noteWatchdogSeek,
+  resetWatchdog,
+} from './playbackWatchdog';
 
 export {
   describeMediaSessionPausePolicy,
@@ -52,9 +60,6 @@ const HAVE_FUTURE_DATA = 3;
 // Visible tabs sample frequently; hidden Tesla timers are coarser so use a wider stall window.
 const progressStallMsVisible = 1500;
 const progressStallMsHidden = 5000;
-// Zombie stall: element claims "playing" but currentTime freezes (Tesla network freeze).
-const zombieStallMsVisible = 4000;
-const zombieStallMsHidden = 8000;
 // Never hard-reload once we are more than a few seconds into a track.
 const midTrackReloadGuardMs = 4000;
 // Keep-alive health: re-assert Web Audio + silent loop so Tesla cannot age them out.
@@ -291,6 +296,14 @@ const isActivePlayer = (element: HTMLAudioElement): boolean => element === playe
 // a dead zone even if the element never pauses or errors.
 const waitingStallMs = 20000;
 let waitingWatchdogId: number | null = null;
+let waitingWatchdogStartPos = 0;
+
+const clearWaitingWatchdog = (): void => {
+  if (waitingWatchdogId != null) {
+    window.clearTimeout(waitingWatchdogId);
+    waitingWatchdogId = null;
+  }
+};
 
 const armWaitingWatchdog = (element: HTMLAudioElement): void => {
   if (typeof window === 'undefined') return;
@@ -299,11 +312,16 @@ const armWaitingWatchdog = (element: HTMLAudioElement): void => {
     beginNetworkStall('offline', lastGoodPositionSec);
     return;
   }
-  if (waitingWatchdogId != null) window.clearTimeout(waitingWatchdogId);
+  // Never reset an already-running timer on repeated waiting/stalled events —
+  // repeated nudges used to clear and starve this timer forever.
+  if (waitingWatchdogId != null) return;
   const startPos = Number.isFinite(element.currentTime) ? element.currentTime : 0;
+  waitingWatchdogStartPos = startPos;
   waitingWatchdogId = window.setTimeout(() => {
     waitingWatchdogId = null;
-    if (!isActivePlayer(element) || pausedByUser || !element.src || isNetworkStallActive()) return;
+    if (!isActivePlayer(element) || pausedByUser || !element.src || isNetworkStallActive() || isWatchdogRecovering()) {
+      return;
+    }
     const pos = Number.isFinite(element.currentTime) ? element.currentTime : 0;
     if (element.readyState <= HAVE_CURRENT_DATA && Math.abs(pos - startPos) < 0.5) {
       dlog(`NET buffer empty for ${waitingStallMs / 1000}s (readyState=${element.readyState}) pos=${pos.toFixed(1)}s`);
@@ -316,7 +334,7 @@ const isNetworkPauseFor = (element: HTMLAudioElement, now: number = Date.now()):
   const waitingAt = lastWaitingAt.get(element);
   return isNetworkInducedPause({
     offline: isBrowserOffline(),
-    stallActive: isNetworkStallActive(),
+    stallActive: isNetworkStallActive() || isWatchdogRecovering(),
     mediaErrorCode: element.error?.code ?? null,
     networkState: typeof element.networkState === 'number' ? element.networkState : 0,
     readyState: element.readyState,
@@ -407,6 +425,7 @@ const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volu
       return;
     }
     stopHiddenLoadRecovery();
+    clearWaitingWatchdog();
     endNetworkStall('playing');
     ensureAudioKeepAlive();
     if (!trackEndPollId) {
@@ -419,18 +438,26 @@ const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volu
     snapshotElementPosition(element);
     if (!element.seeking) retireStalePendingSeek(element.currentTime || 0);
     if (pausedByUser) return;
+    const ct = Number.isFinite(element.currentTime) ? element.currentTime : 0;
+    noteWatchdogProgressSample(ct, 'native');
+    if (waitingWatchdogId != null && ct > waitingWatchdogStartPos + 0.5) {
+      clearWaitingWatchdog();
+    }
     maybeWarmStartNext();
   });
   element.addEventListener('stalled', () => {
     lastWaitingAt.set(element, Date.now());
     if (isActivePlayer(element) && !pausedByUser) {
+      noteWatchdogBufferingEvent('stalled', lastGoodPositionSec);
+      armWaitingWatchdog(element);
       ensureHiddenLoadRecovery();
     }
   });
   element.addEventListener('waiting', () => {
     lastWaitingAt.set(element, Date.now());
-    if (isActivePlayer(element) && !pausedByUser) armWaitingWatchdog(element);
     if (isActivePlayer(element) && !pausedByUser) {
+      noteWatchdogBufferingEvent('waiting', lastGoodPositionSec);
+      armWaitingWatchdog(element);
       ensureHiddenLoadRecovery();
     }
   });
@@ -539,6 +566,8 @@ const swapToStandby = (): boolean => {
   lastProgressSampleMs = 0;
   lastProgressSampleTime = 0;
   progressHasMoved = false;
+  clearWaitingWatchdog();
+  noteWatchdogPlaybackStart(0);
   if (prev) {
     try {
       prev.loop = false;
@@ -1170,13 +1199,14 @@ export const recoverToSavedPosition = (play: boolean = true, opts?: { force?: bo
 
   retireStalePendingSeek(element.currentTime || 0);
   const target = pendingSeekSec != null ? pendingSeekSec : lastGoodPositionSec;
-  const needsReload = Boolean(element.ended || element.error || element.readyState < 1);
+  const needsReload = Boolean(opts?.force || element.ended || element.error || element.readyState < 1);
 
   // During a dead zone the stall controller owns reloads (with backoff). Reloading from
   // every 250 ms poll would hammer a dead connection and reset the buffer each time.
   if (needsReload && isNetworkStallActive() && !opts?.force) return;
 
   if (needsReload) {
+    const playToken = ++activePlayToken;
     const src = element.src;
     element.src = src;
     element.load();
@@ -1189,8 +1219,8 @@ export const recoverToSavedPosition = (play: boolean = true, opts?: { force?: bo
       }
     }
     if (play && !pausedByUser) {
-      playWhenReady(element, activePlayToken);
-      startHiddenLoadRecovery(activePlayToken);
+      playWhenReady(element, playToken);
+      startHiddenLoadRecovery(playToken);
     }
     return;
   }
@@ -1324,6 +1354,10 @@ export const ensureHiddenLoadRecovery = (): void => {
 export const unload = (opts?: { preserveKeepAlive?: boolean; keepMediaSessionPaused?: boolean }): void => {
   console.log('%c--- player - unload ---', 'color:#a18507');
   stopHiddenLoadRecovery();
+  clearWaitingWatchdog();
+  if (!opts?.preserveKeepAlive) {
+    resetWatchdog('unload');
+  }
   // When handing off to DASH, keep the silent Web Audio oscillator running so
   // Tesla does not drop Bluetooth/media focus during the cold-load gap.
   if (!opts?.preserveKeepAlive) {
@@ -1564,7 +1598,11 @@ const playWhenReady = (element: HTMLAudioElement, playToken: number): void => {
 };
 
 export const setManualPause = (paused: boolean, source: PauseSource = 'user'): void => {
-  if (paused) cancelNetworkStall(`pause-${source}`);
+  if (paused) {
+    cancelNetworkStall(`pause-${source}`);
+    clearWaitingWatchdog();
+    resetWatchdog(`pause-${source}`);
+  }
   if (paused && hardStopped) {
     pausedByUser = true;
     engagePauseLock(source);
@@ -1640,6 +1678,7 @@ export const loadTrack = (
   const forceReload = Boolean(opts?.forceReload);
   gaplessGeneration += 1;
   stopHiddenLoadRecovery();
+  clearWaitingWatchdog();
   resetTrackAdvanceLatch();
   hiddenPlayFailCount = 0;
   lastProgressSampleMs = 0;
@@ -1656,8 +1695,11 @@ export const loadTrack = (
     hardStopped = false;
     lastTrackStartAt = Date.now();
     clearIntentionalPauseMark(playerElement);
+    noteWatchdogPlaybackStart(lastGoodPositionSec, { isRecoveryReload: forceReload });
     setMediaSessionPlaying();
     ensureAudioKeepAlive();
+  } else {
+    resetWatchdog('load-paused');
   }
 
   if (playerElement) {
@@ -1747,6 +1789,8 @@ export const hardStop = (): void => {
   pausedByUser = true;
   hardStopped = true;
   cancelNetworkStall('stop');
+  clearWaitingWatchdog();
+  resetWatchdog('stop');
   clearMediaSessionPauseOrigin();
   activePlayToken += 1;
   engagePauseLock('exit');
@@ -1777,6 +1821,7 @@ export const resume = (reason: string = 'user-play'): void => {
   clearMediaSessionPauseOrigin();
   clearPauseLock(reason);
   clearIntentionalPauseMark(playerElement);
+  noteWatchdogPlaybackStart(getPlaybackProgressMs() / 1000);
   dlog(
     `MS/player resume reason=${reason} ${describeMediaSessionPausePolicy()} ${keepAliveDebugState()} active=${playerElement?.paused ? 'paused' : 'playing'}`
   );
@@ -1809,16 +1854,27 @@ export const isManualPause = (): boolean => pausedByUser;
 
 export const isPlaybackExpected = (): boolean => !pausedByUser;
 
-const isZombiePlayback = (element: HTMLAudioElement): boolean => {
-  // Element thinks it is playing, but currentTime has not advanced for too long.
-  // Tesla does this when the media pipeline freezes under background throttling.
-  if (element.paused || element.ended || !progressHasMoved) return false;
-  if (lastProgressSampleTime === 0) return false;
-  samplePlaybackProgress(element);
-  if (isElementAtTrackEnd(element)) return false;
-  const isHidden = typeof document !== 'undefined' && document.hidden;
-  const stallMs = isHidden ? zombieStallMsHidden : zombieStallMsVisible;
-  return Date.now() - lastProgressSampleTime >= stallMs;
+export const isAtTrackEnd = (): boolean => Boolean(playerElement && shouldTreatAsTrackEnd(playerElement));
+
+/**
+ * Single conservative soft recovery for a hung native stream: pause()+play() at the saved
+ * position without calling load(), preserving the buffer and Tesla Bluetooth focus.
+ */
+export const softRecoverFromStall = (): void => {
+  if (pausedByUser || hardStopped) return;
+  const element = getCurrentPlayerElement();
+  if (!element?.src || shouldTreatAsTrackEnd(element)) return;
+
+  snapshotElementPosition(element);
+  setMediaSessionPlaying();
+  ensureAudioKeepAlive();
+  if (!element.paused) {
+    pauseElementIntentionally(element);
+  }
+  recoverToSavedPosition(true);
+  if (typeof document !== 'undefined' && document.hidden) {
+    ensureHiddenLoadRecovery();
+  }
 };
 
 export const ensureActivePlayback = (): void => {
@@ -1835,6 +1891,12 @@ export const ensureActivePlayback = (): void => {
     return;
   }
 
+  // While the network-stall or hang-watchdog controller owns backoff retries, do not
+  // hammer play()/pause() on every keep-alive tick.
+  if (isNetworkStallActive() || isWatchdogRecovering()) {
+    return;
+  }
+
   if (element.ended || element.error) {
     recoverToSavedPosition(true);
     return;
@@ -1845,20 +1907,6 @@ export const ensureActivePlayback = (): void => {
     beginPlaybackWhenReady(element, activePlayToken, () =>
       attemptElementPlay(element, activePlayToken, 0, onPlaySuccess)
     );
-    return;
-  }
-
-  // Soft recover frozen "playing" elements without a hard load() mid-track.
-  if (isZombiePlayback(element)) {
-    const onPlaySuccess = () => startTrackEndPolling();
-    // pause()+play() can unstick Tesla's decoder without discarding the buffer.
-    pauseElementIntentionally(element);
-    beginPlaybackWhenReady(element, activePlayToken, () =>
-      attemptElementPlay(element, activePlayToken, 0, onPlaySuccess)
-    );
-    if (typeof document !== 'undefined' && document.hidden) {
-      ensureHiddenLoadRecovery();
-    }
     return;
   }
 
@@ -1875,6 +1923,7 @@ export const restart = (): void => {
   clearIntentionalPauseMark(playerElement);
   lastGoodPositionSec = 0;
   pendingSeekSec = null;
+  noteWatchdogPlaybackStart(0);
   if (playerElement) {
     try {
       playerElement.currentTime = 0;
@@ -1900,6 +1949,7 @@ export const setProgress = (progress: number): void => {
   const target = Math.max(0, progress / 1000);
   lastGoodPositionSec = target;
   pendingSeekSec = target;
+  noteWatchdogSeek(target);
   const readyState = playerElement.readyState;
   try {
     playerElement.currentTime = target;
@@ -1996,7 +2046,7 @@ export const runBackgroundPlaybackTick = (): void => {
 
   samplePlaybackProgress(element);
 
-  if (element.paused || !isElementAudible(element) || isZombiePlayback(element)) {
+  if (!isNetworkStallActive() && !isWatchdogRecovering() && (element.paused || !isElementAudible(element))) {
     ensureActivePlayback();
     if (typeof document !== 'undefined' && document.hidden) {
       ensureHiddenLoadRecovery();
@@ -2058,7 +2108,7 @@ export const handleBecameHidden = (): void => {
     return;
   }
 
-  if (element.paused || !isElementAudible(element) || isZombiePlayback(element)) {
+  if (!isNetworkStallActive() && !isWatchdogRecovering() && (element.paused || !isElementAudible(element))) {
     ensureActivePlayback();
     ensureHiddenLoadRecovery();
   }
@@ -2078,7 +2128,7 @@ export const handleBecameHidden = (): void => {
         recoverToSavedPosition(true);
         return;
       }
-      if (el.paused || !isElementAudible(el) || isZombiePlayback(el)) {
+      if (!isNetworkStallActive() && !isWatchdogRecovering() && (el.paused || !isElementAudible(el))) {
         ensureActivePlayback();
         ensureHiddenLoadRecovery();
       }

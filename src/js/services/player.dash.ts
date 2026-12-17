@@ -15,6 +15,14 @@ import {
   isNetworkStallActive,
 } from './networkStall';
 import { logSuppressedPhantomPlay } from './pauseLock';
+import {
+  isWatchdogRecovering,
+  noteWatchdogBufferingEvent,
+  noteWatchdogPlaybackStart,
+  noteWatchdogProgressSample,
+  noteWatchdogSeek,
+  resetWatchdog,
+} from './playbackWatchdog';
 import { isInMinimizePauseGrace, isManualPause, triggerExternalPause } from './player.native';
 
 // ======================================================================
@@ -90,6 +98,10 @@ export const init = ({
   });
   audioElement.addEventListener('timeupdate', () => {
     snapshotElementPosition();
+    if (!isManualPause() && audioElement) {
+      const ct = Number.isFinite(audioElement.currentTime) ? audioElement.currentTime : 0;
+      noteWatchdogProgressSample(ct, 'dash');
+    }
   });
   const suppressDashPhantomPlay = (source: 'dash-play' | 'dash-playing'): void => {
     const element = audioElement;
@@ -132,11 +144,17 @@ export const init = ({
     }
     endNetworkStall('dash-playing');
   });
-  const markWaiting = (): void => {
+  const markWaiting = (eventType: 'waiting' | 'stalled'): void => {
     lastWaitingAt = Date.now();
+    if (isManualPause() || isResetting || needsReinit) return;
+    snapshotElementPosition();
+    noteWatchdogBufferingEvent(eventType, lastGoodPositionSec);
+    if (isBrowserOffline()) {
+      beginNetworkStall('offline', lastGoodPositionSec);
+    }
   };
-  audioElement.addEventListener('waiting', markWaiting);
-  audioElement.addEventListener('stalled', markWaiting);
+  audioElement.addEventListener('waiting', () => markWaiting('waiting'));
+  audioElement.addEventListener('stalled', () => markWaiting('stalled'));
   audioElement.addEventListener('pause', () => {
     if (isResetting || needsReinit || isElementAtTrackEnd()) return;
     if (intentionalPauseAt > 0) {
@@ -150,7 +168,7 @@ export const init = ({
       el &&
       isNetworkInducedPause({
         offline: isBrowserOffline(),
-        stallActive: isNetworkStallActive(),
+        stallActive: isNetworkStallActive() || isWatchdogRecovering(),
         mediaErrorCode: el.error?.code ?? null,
         networkState: 0,
         readyState: el.readyState,
@@ -353,15 +371,24 @@ export const loadTrack = (
   dashSrc: string,
   progress: number = 0,
   play: boolean = true,
-  durationMs: number = 0
+  durationMs: number = 0,
+  opts?: { forceReload?: boolean }
 ): void => {
   if (!audioElement || !supported) return;
 
+  const forceReload = Boolean(opts?.forceReload);
   expectedDurationSec = durationMs > 0 ? durationMs / 1000 : 0;
   lastGoodPositionSec = progress > 0 ? progress / 1000 : 0;
   pendingSeekSec = progress > 0 ? progress / 1000 : null;
   pendingSeekIssued = true;
   progressHasMoved = false;
+  lastWaitingAt = 0;
+
+  if (play) {
+    noteWatchdogPlaybackStart(lastGoodPositionSec, { isRecoveryReload: forceReload });
+  } else {
+    resetWatchdog('load-paused');
+  }
 
   if (mediaPlayer) {
     pendingLoad = null;
@@ -397,6 +424,7 @@ export const pause = (): void => {
 
 export const resume = (): void => {
   intentionalPauseAt = 0;
+  noteWatchdogPlaybackStart(getCurrentProgress());
   if (!mediaPlayer && pendingLoad && supported) {
     pendingLoad.play = true;
     return;
@@ -408,6 +436,7 @@ export const restart = (): void => {
   intentionalPauseAt = 0;
   lastGoodPositionSec = 0;
   pendingSeekSec = null;
+  noteWatchdogPlaybackStart(0);
   if (!mediaPlayer && pendingLoad && supported) {
     pendingLoad.progress = 0;
     pendingLoad.play = true;
@@ -451,6 +480,7 @@ export const setProgress = (progress: number): void => {
   const target = Math.max(0, progress / 1000);
   lastGoodPositionSec = target;
   pendingSeekSec = target;
+  noteWatchdogSeek(target);
   if (pendingLoad) {
     pendingLoad.progress = target * 1000;
   }
@@ -486,6 +516,34 @@ export const getCurrentPlayerElement = (): HTMLAudioElement | null => {
   return audioElement;
 };
 
+export const hasActiveSource = (): boolean => Boolean(audioElement && supported && !needsReinit);
+
+/**
+ * Single conservative soft recovery for a hung DASH stream: pause()+play() at the
+ * saved position without re-attaching the source, preserving Tesla Bluetooth focus.
+ */
+export const softRecoverFromStall = (): void => {
+  if (isManualPause()) return;
+  if (!mediaPlayer || !audioElement || !supported || needsReinit) return;
+  if (isElementAtTrackEnd()) return;
+
+  snapshotElementPosition();
+  if (!audioElement.paused) {
+    intentionalPauseAt = Date.now();
+    try {
+      mediaPlayer.pause();
+    } catch {
+      // ignore
+    }
+    try {
+      audioElement.pause();
+    } catch {
+      // ignore
+    }
+  }
+  recoverToSavedPosition(true);
+};
+
 /**
  * Tesla/background recovery for DASH. dash.js has no native keep-alive path;
  * when the OS auto-pauses the element we re-assert play.
@@ -494,6 +552,7 @@ export const ensureActivePlayback = (): void => {
   if (isManualPause()) return;
   if (!mediaPlayer || !audioElement || !supported || needsReinit) return;
   if (isElementAtTrackEnd()) return;
+  if (isNetworkStallActive() || isWatchdogRecovering()) return;
 
   if (audioElement.ended) {
     recoverToSavedPosition(true);
@@ -638,7 +697,7 @@ export const runBackgroundPlaybackTick = (): boolean => {
     recoverToSavedPosition(!isManualPause());
     return false;
   }
-  if (audioElement.paused) {
+  if (audioElement.paused && !isNetworkStallActive() && !isWatchdogRecovering()) {
     ensureActivePlayback();
   }
   return false;

@@ -24,6 +24,7 @@ import {
   msSinceUserPause,
   type PauseSource,
 } from './pauseLock';
+import { evaluateWatchdog, isWatchdogProgressFrozen, isWatchdogRecovering } from './playbackWatchdog';
 import type { PlayerInitParams } from 'types/player';
 import requiresTranscoding from 'js/utils/requiresTranscoding';
 
@@ -53,7 +54,7 @@ let lastPlayIntentAt = 0;
 // Bumped on every seek so wall-clock end detection can re-seed from the new position.
 let seekGeneration = 0;
 let onSeekCb: ((progressMs: number) => void) | null = null;
-let onNetworkRetryCb: (() => void) | null = null;
+let onNetworkRetryCb: ((positionMs?: number) => void) | null = null;
 let onNetworkPauseReclassifiedCb: (() => void) | null = null;
 
 const networkProbeTimeoutMs = 5000;
@@ -106,11 +107,18 @@ export const init = (params: PlayerInitParams): void => {
   }
   configureNetworkStall({
     isUserPaused: () => nativeX.isManualPause(),
-    // Buffer must hold future data too: a "playing" element that is waiting on a dead
-    // connection reports not-paused but readyState <= HAVE_CURRENT_DATA.
+    // Buffer must hold future data too AND currentTime must actually advance: a "playing"
+    // element frozen on a dead connection can still report !paused and readyState >= 3.
     isAudible: () => {
       const el = getCurrentPlayerElement();
-      return Boolean(el && !el.error && el.readyState >= 3 && isActivePlaybackAudible() && !isBrowserOffline());
+      return Boolean(
+        el &&
+        !el.error &&
+        el.readyState >= 3 &&
+        isActivePlaybackAudible() &&
+        !isBrowserOffline() &&
+        !isWatchdogProgressFrozen()
+      );
     },
     retry: (attempt) => {
       ensureAudioKeepAlive();
@@ -191,7 +199,7 @@ export const loadTrack = (
     nativeX.unload({ preserveKeepAlive: true });
     nativeX.setNextTrack(null);
     if (play) nativeX.ensureAudioKeepAlive();
-    dashX.loadTrack(track.dashSrc, progress, play, track.duration || 0);
+    dashX.loadTrack(track.dashSrc, progress, play, track.duration || 0, opts);
     activePlayer = 'dash';
   } else if (transcoding && !track.dashSrc && track.trackKey && dashX.isSupported()) {
     // Plex track that needs DASH but dashSrc is unavailable — credentials not
@@ -317,7 +325,9 @@ export const setSeekCallback = (handler: ((progressMs: number) => void) | null):
 // ======================================================================
 
 /** Store hooks: reload the current track at its position; sync UI after a reclassified pause. */
-export const setNetworkRecoveryHandlers = (handlers: { retry: () => void; reclassified: () => void } | null): void => {
+export const setNetworkRecoveryHandlers = (
+  handlers: { retry: (positionMs?: number) => void; reclassified: () => void } | null
+): void => {
   onNetworkRetryCb = handlers?.retry ?? null;
   onNetworkPauseReclassifiedCb = handlers?.reclassified ?? null;
 };
@@ -337,6 +347,9 @@ export const noteNetworkFailure = (reason: NetworkStallReason): boolean => {
 };
 
 export { cancelNetworkStall, isBrowserOffline, isNetworkStallActive };
+
+/** True while the mid-song hang watchdog is actively recovering a stalled stream. */
+export const isStallRecoveryActive = (): boolean => isWatchdogRecovering();
 
 /**
  * Is the media host reachable? An opaque `no-cors` HEAD resolves on any HTTP answer and
@@ -492,6 +505,61 @@ export const syncHiddenMediaSession = (positionSec?: number, durationSec?: numbe
   nativeX.syncHiddenMediaSession(positionSec, durationSec);
 };
 
+const runPlaybackWatchdog = (): void => {
+  const el = getCurrentPlayerElement();
+  const isDash = activePlayer === 'dash';
+  const hasSource = Boolean(el && (isDash ? dashX.hasActiveSource() : Boolean(el.src)));
+  const isAtTrackEnd = isDash ? dashX.isElementAtTrackEnd() : nativeX.isAtTrackEnd();
+  const savedPosSec = getPlaybackProgressMs() / 1000;
+
+  const action = evaluateWatchdog({
+    engine: activePlayer,
+    hasSource,
+    isUserPaused: nativeX.isManualPause(),
+    isHardStopped: nativeX.isHardStopped(),
+    isAtTrackEnd,
+    isNetworkStallActive: isNetworkStallActive(),
+    isOffline: isBrowserOffline(),
+    paused: Boolean(el?.paused),
+    ended: Boolean(el?.ended),
+    seeking: Boolean(el?.seeking),
+    readyState: el?.readyState ?? 0,
+    currentTimeSec: el && Number.isFinite(el.currentTime) ? el.currentTime : 0,
+    savedPositionSec: savedPosSec,
+    hidden: typeof document !== 'undefined' && document.hidden,
+  });
+
+  if (action.type === 'none') return;
+
+  if (action.type === 'handoff-offline') {
+    beginNetworkStall('offline', action.positionSec);
+    return;
+  }
+
+  if (action.type === 'soft') {
+    ensureAudioKeepAlive();
+    if (isDash) dashX.softRecoverFromStall();
+    else nativeX.softRecoverFromStall();
+    return;
+  }
+
+  if (action.type === 'reload') {
+    ensureAudioKeepAlive();
+    if (onNetworkRetryCb) {
+      onNetworkRetryCb(action.positionSec > 0 ? Math.round(action.positionSec * 1000) : undefined);
+      return;
+    }
+    if (isDash) dashX.recoverToSavedPosition(true);
+    else nativeX.recoverToSavedPosition(true, { force: true });
+    return;
+  }
+
+  if (action.type === 'give-up') {
+    nativeX.triggerExternalPause('stall-timeout');
+    pause('external');
+  }
+};
+
 export const runBackgroundPlaybackTick = (): void => {
   if (activePlayer === 'dash') {
     if (nativeX.isManualPause()) return;
@@ -501,9 +569,11 @@ export const runBackgroundPlaybackTick = (): void => {
       return;
     }
     nativeX.ensureAudioKeepAlive();
+    runPlaybackWatchdog();
     return;
   }
   nativeX.runBackgroundPlaybackTick();
+  runPlaybackWatchdog();
 };
 
 export const nudgeActivePlayback = (): void => {

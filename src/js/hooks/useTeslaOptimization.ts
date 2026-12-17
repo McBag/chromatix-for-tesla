@@ -43,8 +43,14 @@ const useTeslaOptimization = (): null => {
       playerX.syncHiddenMediaSession(positionSec, durationSec > 0 ? durationSec : undefined);
       playerX.ensureAudioKeepAlive();
 
-      // While minimized, re-nudge if the element was auto-paused by the OS.
-      if (document.hidden && !playerX.isActivePlaybackAudible()) {
+      // While minimized, re-nudge if the element was auto-paused by the OS (but never fight
+      // active stall/network backoff controllers).
+      if (
+        document.hidden &&
+        !playerX.isActivePlaybackAudible() &&
+        !playerX.isNetworkStallActive() &&
+        !playerX.isStallRecoveryActive()
+      ) {
         playerX.nudgeActivePlayback();
         playerX.ensureHiddenLoadRecovery();
       }

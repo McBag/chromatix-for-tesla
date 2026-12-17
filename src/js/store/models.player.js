@@ -239,7 +239,7 @@ const effects = (dispatch) => ({
     playerX.setTrackEndedCallback(() => dispatch.playerModel.playerAutoNext());
     playerX.setExternalPauseCallback(() => dispatch.playerModel.playerExternalPause());
     playerX.setNetworkRecoveryHandlers({
-      retry: () => dispatch.playerModel.playerNetworkRetry(),
+      retry: (positionMs) => dispatch.playerModel.playerNetworkRetry(positionMs),
       // A dead zone caused the "external" pause: keep the UI playing while the stall resumes.
       reclassified: () => {
         dispatch.sessionModel.setSessionState({ _manualPause: false });
@@ -464,9 +464,15 @@ const effects = (dispatch) => ({
       playerX.cancelNetworkStall('not-playing');
       return;
     }
+    const requestedProgress = typeof payload === 'number' && Number.isFinite(payload) && payload > 0 ? payload : 0;
     const liveProgress = playerX.getPlaybackProgressMs();
     const storedProgress = rootState.sessionModel.playingTrackProgress || 0;
-    const progress = liveProgress > 0 ? liveProgress : storedProgress;
+    const progress =
+      requestedProgress > 0 && liveProgress < requestedProgress
+        ? requestedProgress
+        : liveProgress > 0
+          ? liveProgress
+          : storedProgress;
     dispatch.sessionModel.setPlayingTrackProgress(progress);
     dispatch.playerModel.playerLoadIndex({
       index: playingTrackIndex,

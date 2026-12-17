@@ -549,9 +549,10 @@ const buildOverlay = (): void => {
   root.append(bar, ua, policyBar, list);
 
   const colorFor = (msg: string): string => {
-    if (msg.startsWith('CALL play') || msg.startsWith('RESUMED-BY-TAP')) return '#7f7';
+    if (msg.startsWith('CALL play') || msg.startsWith('RESUMED-BY-TAP') || msg.startsWith('STALL recovered'))
+      return '#7f7';
     if (msg.startsWith('CALL pause') || msg.startsWith('PAUSE external')) return '#f88';
-    if (msg.startsWith('PHANTOM PLAY')) return '#fa4';
+    if (msg.startsWith('PHANTOM PLAY') || msg.startsWith('STALL ')) return '#fa4';
     if (
       msg.startsWith('PLAY REJECTED') ||
       msg.startsWith('JS') ||
