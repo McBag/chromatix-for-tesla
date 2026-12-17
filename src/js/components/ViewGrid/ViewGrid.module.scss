@@ -173,22 +173,8 @@
 .moreButtonWrap {
   display: block;
   position: absolute;
-  pointer-events: none;
   top: 10px;
   right: 10px;
-  opacity: 0;
-  transform: translateY(-10px);
-  transition: all ease-in-out 0.25s;
-
-  .card:hover &,
-  .card.cardCurrent &,
-  .card.cardAlbums &,
-  .card.cardArtistAlbums &,
-  .card & {
-    pointer-events: all;
-    opacity: 1;
-    transform: translateY(0);
-  }
 }
 
 .moreButton {
@@ -209,23 +195,8 @@
 .controlButtonWrap {
   display: block;
   position: absolute;
-  pointer-events: none;
   bottom: 10px;
   right: 10px;
-  opacity: 0;
-  transform: translateY(10px);
-  transition: all ease-in-out 0.25s;
-
-  .card:hover &,
-  .card[data-state='open'] &,
-  .card.cardCurrent &,
-  .card.cardAlbums &,
-  .card.cardArtistAlbums &,
-  .card & {
-    pointer-events: all;
-    opacity: 1;
-    transform: translateY(0);
-  }
 }
 
 .playButton,
@@ -243,7 +214,7 @@
   border: 1px solid var(--color-core-border);
   border-radius: 50%;
   box-shadow: var(--shadow-md);
-  transition: all ease-in-out 0.25s;
+  transition: background-color 0.2s ease-in-out;
   cursor: pointer;
   color: var(--color-core-on-primary-text);
 

@@ -17,7 +17,6 @@ const modals = {
   ImagePreview: lazyWithPreload(() => import('js/modals/ImagePreview')),
   PlaylistAdd: lazyWithPreload(() => import('js/modals/PlaylistAdd')),
   PlaylistEdit: lazyWithPreload(() => import('js/modals/PlaylistEdit')),
-  ReleaseNotes: lazyWithPreload(() => import('js/modals/ReleaseNotes')),
 };
 
 // ======================================================================

@@ -10,7 +10,6 @@ import platformFeatures from 'js/_config/platformFeatures';
 import { ControlProgress, PrimaryControls, SecondaryControls } from 'js/components/ControlBar/ControlBar';
 import { ArtworkImage, Favourite, StarRating } from 'js/components';
 import { useKeyControl } from 'js/hooks';
-import { analyticsEvent } from 'js/utils';
 
 import style from './FullPagePlayer.module.scss';
 
@@ -92,7 +91,6 @@ const NowPlaying = () => {
                 className={style.coverLink}
                 onClick={() => {
                   dispatch.appModel.setAppState({ scrollToPlaying: true });
-                  analyticsEvent('Navigate to Playing');
                 }}
                 tabIndex={-1}
               ></NavLink>

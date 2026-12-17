@@ -5,7 +5,7 @@
 import React from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { NavLink } from 'react-router-dom';
-import * as RadixMenu from '@radix-ui/react-dropdown-menu';
+import { DropdownMenu as RadixMenu } from 'js/components/MenuPrimitives/MenuPrimitives';
 import clsx from 'clsx';
 
 import { Icon } from 'js/components';

@@ -2,7 +2,7 @@
 // IMPORTS
 // ======================================================================
 
-import React, { useCallback, useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef } from 'react';
 import { NavLink } from 'react-router-dom';
 import { useDispatch, useSelector } from 'react-redux';
 import { useVirtualizer } from '@tanstack/react-virtual';
@@ -19,7 +19,6 @@ import {
   useScrollToTrack,
   useScrollToVirtualTrack,
   useTableOptions,
-  useTagImage,
   useWindowSize,
 } from 'js/hooks';
 import { durationToStringMed, durationToStringShort, formatRecentDate, formatReleaseYear } from 'js/utils';
@@ -398,6 +397,9 @@ const TableBodyStatic = ({
     isDraggable,
   });
 
+  const currentLibraryId = useSelector(({ sessionModel }) => sessionModel.currentLibrary?.libraryId);
+  const optionCircularArtistImages = useSelector(({ sessionModel }) => sessionModel.optionCircularArtistImages);
+
   let standardEntryIndex = 0;
 
   return (
@@ -472,6 +474,8 @@ const TableBodyStatic = ({
                 tableVariant={tableVariant}
                 tableOptions={tableOptions}
                 gridTemplateColumns={gridTemplateColumns}
+                currentLibraryId={currentLibraryId}
+                optionCircularArtistImages={optionCircularArtistImages}
               />
             );
           }
@@ -546,6 +550,19 @@ const TableBodyVirtual = ({
 
   // Hacky workaround to force a re-render if content breakpoint changes
   const contentBreakpoint = useSelector(({ appModel }) => appModel.contentBreakpoint);
+  const currentLibraryId = useSelector(({ sessionModel }) => sessionModel.currentLibrary?.libraryId);
+  const optionCircularArtistImages = useSelector(({ sessionModel }) => sessionModel.optionCircularArtistImages);
+
+  // Precompute standard entry index map in O(N) once instead of O(N^2) slice+filter per visible row
+  const standardIndexByPos = useMemo(() => {
+    const map = new Int32Array(entries.length);
+    let count = 0;
+    for (let i = 0; i < entries.length; i++) {
+      if (!entries[i]?.kind) map[i] = count++;
+      else map[i] = -1;
+    }
+    return map;
+  }, [entries]);
 
   // Hacky workaround to force a re-render if certain props change
   const extraRows = [showDiscNumbers ? 1 : 0, noArtworkVisible ? 1 : 0, orderKey === 'desc' ? 1 : 0].reduce(
@@ -735,8 +752,7 @@ const TableBodyVirtual = ({
 
             // Standard rows
             else {
-              const entryIndex =
-                entries.slice(0, virtualEntry.index - fixedElementCount + 1).filter((e) => !e?.kind).length - 1;
+              const entryIndex = standardIndexByPos[virtualEntry.index - fixedElementCount];
 
               return (
                 <StandardRow
@@ -749,6 +765,8 @@ const TableBodyVirtual = ({
                   tableVariant={tableVariant}
                   tableOptions={tableOptions}
                   gridTemplateColumns={gridTemplateColumns}
+                  currentLibraryId={currentLibraryId}
+                  optionCircularArtistImages={optionCircularArtistImages}
                 />
               );
             }
@@ -848,8 +866,9 @@ const StandardRow = ({
   tableVariant,
   tableOptions,
   gridTemplateColumns,
+  currentLibraryId,
+  optionCircularArtistImages,
 }) => {
-  const currentLibraryId = useSelector(({ sessionModel }) => sessionModel.currentLibrary?.libraryId);
   const { ratingType, ratingKey } = lookupVariantFields[tableVariant] || {};
   const rowKey = entry.albumId || entry.artistId || entry.playlistId || entry.collectionId;
   const resolvedArtistLink =
@@ -861,14 +880,11 @@ const StandardRow = ({
       ? `/libraries/${currentLibraryId}/artists/${entry.artistId}`
       : entry.link);
 
-  const [tagImageSrc, handleTagImageError] = useTagImage(entry.title, tableVariant === 'tags');
-
   const isArtist = tableVariant === 'artists';
   const isAlbum = tableVariant === 'albums';
   const isPlaylist = tableVariant === 'playlists';
   const isCollection = tableVariant === 'collections';
 
-  const optionCircularArtistImages = useSelector(({ sessionModel }) => sessionModel.optionCircularArtistImages);
   const isCircle = isArtist && optionCircularArtistImages;
 
   const artistContextEntries = useContextMenuArtists(isArtist ? { ...entry, collectionId } : null);
@@ -1000,21 +1016,9 @@ const StandardRow = ({
                 if (columnOptions.icon) {
                   return (
                     <div key={rowKey + '-' + index} className={clsx(style.thumb, style.thumbFolder)}>
-                      {tagImageSrc && (
-                        <img
-                          src={tagImageSrc}
-                          alt={entry.title}
-                          draggable="false"
-                          loading="lazy"
-                          decoding="async"
-                          onError={handleTagImageError}
-                        />
-                      )}
-                      {!tagImageSrc && (
-                        <span className={style.thumbIcon}>
-                          <Icon icon={columnOptions.icon} cover stroke strokeWidth={1.2} />
-                        </span>
-                      )}
+                      <span className={style.thumbIcon}>
+                        <Icon icon={columnOptions.icon} cover stroke strokeWidth={1.2} />
+                      </span>
                     </div>
                   );
                 } else {

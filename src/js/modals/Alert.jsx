@@ -3,7 +3,6 @@
 // ======================================================================
 
 import { useSelector } from 'react-redux';
-import * as Dialog from '@radix-ui/react-dialog';
 
 import { Button } from 'js/components';
 import ModalWindow from 'js/components/ModalWindow/ModalWindow';
@@ -23,17 +22,9 @@ const Alert = () => {
 
   return (
     <ModalWindow icon={icon}>
-      {title && (
-        <Dialog.Title asChild>
-          <h1 className={style.title}>{title}</h1>
-        </Dialog.Title>
-      )}
+      {title && <h1 className={style.title}>{title}</h1>}
 
-      {body && (
-        <Dialog.Description asChild>
-          <div className={style.body}>{body}</div>
-        </Dialog.Description>
-      )}
+      {body && <div className={style.body}>{body}</div>}
 
       <div className={style.buttons}>
         <Button size="small" color="mono" onClick={action}>

@@ -14,7 +14,6 @@ export { default as ContextMenuCollections } from './ContextMenuCollections/Cont
 export { default as ContextMenuPlaylists } from './ContextMenuPlaylists/ContextMenuPlaylists';
 export { default as ContextMenuTracks } from './ContextMenuTracks/ContextMenuTracks';
 export { default as ControlBar } from './ControlBar/ControlBar';
-export { default as ElectronUI } from './ElectronUI/ElectronUI';
 export { default as Favourite } from './Favourite/Favourite';
 export { default as FormInput } from './FormInput/FormInput';
 export { default as Icon } from './Icon/Icon';
@@ -23,9 +22,7 @@ export { default as MenuEntry } from './MenuEntries/MenuEntries';
 export { default as PlaybackButton } from './PlaybackButton/PlaybackButton';
 export { default as PlaybackErrorMessage } from './PlaybackErrorMessage/PlaybackErrorMessage';
 export { default as PopoverMenu } from './PopoverMenu/PopoverMenu';
-export { default as Queue } from './Queue/Queue';
 export { default as RangeSlider } from './RangeSlider/RangeSlider';
-export { default as ReleaseBanner } from './ReleaseBanner/ReleaseBanner';
 export { default as SideBar } from './SideBar/SideBar';
 export { default as StarRating } from './StarRating/StarRating';
 export { default as TitleBasic } from './TitleBasic/TitleBasic';

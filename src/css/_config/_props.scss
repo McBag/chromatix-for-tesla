@@ -1,5 +1,5 @@
 // ======================================================================
-// CSS CUSTOM PROPS
+// CSS CUSTOM PROPS & SHARED ANIMATIONS
 // ======================================================================
 
 :root {
@@ -7,4 +7,13 @@
   --safe-area-inset-bottom: env(safe-area-inset-bottom);
 
   --scrollbar-width: 12px;
+
+  --mask-artwork-placeholder: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' fill='none' stroke='black' stroke-width='1' stroke-linecap='round' stroke-linejoin='round' viewBox='0 0 14 14'%3E%3Cpath d='M2.5 13.42a2 2 0 1 0 0-4 2 2 0 0 0 0 4M11.5 10.92a2 2 0 1 0 0-4 2 2 0 0 0 0 4'/%3E%3Cpath d='M13.5 8.92V1.08a.5.5 0 0 0-.63-.48l-8 2.22a.5.5 0 0 0-.37.48v8.12M4.5 5.92l9-2.5'/%3E%3C/svg%3E");
+  --mask-spinner: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='11' y='1' width='2' height='6' rx='1' opacity='1' transform='rotate(0 12 12)'/%3E%3Crect x='11' y='1' width='2' height='6' rx='1' opacity='.9' transform='rotate(-36 12 12)'/%3E%3Crect x='11' y='1' width='2' height='6' rx='1' opacity='.8' transform='rotate(-72 12 12)'/%3E%3Crect x='11' y='1' width='2' height='6' rx='1' opacity='.7' transform='rotate(-108 12 12)'/%3E%3Crect x='11' y='1' width='2' height='6' rx='1' opacity='.6' transform='rotate(-144 12 12)'/%3E%3Crect x='11' y='1' width='2' height='6' rx='1' opacity='.5' transform='rotate(-180 12 12)'/%3E%3Crect x='11' y='1' width='2' height='6' rx='1' opacity='.4' transform='rotate(-216 12 12)'/%3E%3Crect x='11' y='1' width='2' height='6' rx='1' opacity='.3' transform='rotate(-252 12 12)'/%3E%3Crect x='11' y='1' width='2' height='6' rx='1' opacity='.2' transform='rotate(-288 12 12)'/%3E%3Crect x='11' y='1' width='2' height='6' rx='1' opacity='.1' transform='rotate(-324 12 12)'/%3E%3C/svg%3E");
+}
+
+@keyframes chromatix-spinner {
+  to {
+    transform: rotate(360deg);
+  }
 }

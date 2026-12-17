@@ -1,4 +1,3 @@
-export { default as analyticsEvent } from './analyticsEvent';
 export { default as decimalMultiplier } from './decimalMultiplier';
 export { default as decimalToHex } from './decimalToHex';
 export { default as durationToStringLong } from './durationToStringLong';
@@ -20,13 +19,9 @@ export { default as raceStaggered } from './raceStaggered';
 export { default as requiresTranscoding } from './requiresTranscoding';
 export { default as safeDecodeURIComponent } from './safeDecodeURIComponent';
 export { default as safeEncodeURIComponent } from './safeEncodeURIComponent';
-export { default as sendToElectron } from './sendToElectron';
 export { default as setLocalStorage } from './setLocalStorage';
-export { default as slugifyTagName } from './slugifyTagName';
 export { default as sortList, getAlphabetLetter, findAlphabetEntryIndex } from './sortList';
 export { teslaSetMetadataFromTrack, formatMediaSessionTitle, formatMediaSessionArtist } from './teslaArtworkFix';
 export { findCachedAlbum } from './findCachedAlbum';
 export { default as resolveTrustedDurationSec, resolveTrustedDurationMs } from './trustedDuration';
 export { default as validateEntityName } from './validateEntityName';
-export { default as validateHttpsUrl } from './validateHttpsUrl';
-export { default as validateLocalPath } from './validateLocalPath';

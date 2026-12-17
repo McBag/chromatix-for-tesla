@@ -1,19 +1,66 @@
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
 import { defineConfig } from 'vitest/config';
 import react from '@vitejs/plugin-react';
 import svgr from 'vite-plugin-svgr';
 import { visualizer } from 'rollup-plugin-visualizer';
-// Absolute base for web builds so deep SPA routes (/artists/123, /debug/) load /static/...
-// on reload. Relative './' only for Electron (file://) builds: VITE_ELECTRON=1 / ELECTRON=1.
-// (Kept inline instead of importing lib/index-html-paths.mjs, which eslint cannot parse
-// once a TS-included file imports it.)
+
 const isElectronBuild = process.env.VITE_ELECTRON === '1' || process.env.ELECTRON === '1';
+
+const normalizeBasePath = (rawBase?: string): string => {
+  if (!rawBase) return '/';
+  const trimmed = rawBase.trim();
+  if (!trimmed || trimmed === '/') return '/';
+  if (trimmed === './') return './';
+  const stripped = trimmed.replace(/^\/+|\/+$/g, '');
+  return stripped ? `/${stripped}/` : '/';
+};
+
+const basePath = isElectronBuild ? './' : normalizeBasePath(process.env.VITE_BASE_PATH);
+
+/**
+ * Rewrites root-relative public asset paths in index.html (e.g. `/icon/...`) and
+ * `manifest.json` so subpath builds (`VITE_BASE_PATH=/slim/`) serve every asset
+ * under that subpath while standard builds stay on `/`.
+ */
+const subpathAssetsPlugin = {
+  name: 'subpath-assets',
+  transformIndexHtml(html: string) {
+    if (basePath === '/' || basePath === './') return html;
+    return html.replace(/(href|src)=(["'])\/(icon|images|manifest\.json)/g, `$1=$2${basePath}$3`);
+  },
+  writeBundle(options: { dir?: string }) {
+    if (basePath === '/' || basePath === './') return;
+    const outDir = options.dir
+      ? isAbsolute(options.dir)
+        ? options.dir
+        : join(process.cwd(), options.dir)
+      : join(process.cwd(), 'build');
+    const manifestPath = join(outDir, 'manifest.json');
+    if (!existsSync(manifestPath)) return;
+    try {
+      const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+      const withPrefix = (p: unknown) => {
+        if (typeof p !== 'string' || !p.startsWith('/') || p.startsWith(basePath)) return p;
+        return `${basePath}${p.slice(1)}`;
+      };
+      if (manifest.start_url) manifest.start_url = withPrefix(manifest.start_url);
+      if (manifest.scope) manifest.scope = withPrefix(manifest.scope);
+      if (Array.isArray(manifest.icons)) {
+        manifest.icons = manifest.icons.map((icon: { src?: string }) => ({
+          ...icon,
+          src: withPrefix(icon.src),
+        }));
+      }
+      writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+    } catch {
+      // ignore malformed manifest
+    }
+  },
+};
 
 /**
  * Forces a full page reload when a hook file is saved, instead of hot-swapping it.
- * Without this, Vite's HMR remounts components that use the hook, which re-fires
- * their useEffect calls. Those effects call bridge API functions that read from the
- * Redux store — but the store hasn't finished reloading its data from localStorage
- * yet, so the values are null and the app throws an error.
  */
 const fullReloadOnHooksChange = {
   name: 'full-reload-on-hooks-change',
@@ -26,12 +73,12 @@ const fullReloadOnHooksChange = {
 };
 
 export default defineConfig({
-  // or `/debug/` load the bundle from the site root on reload. Relative `./` is only
-  base: isElectronBuild ? './' : '/',
+  base: basePath,
   appType: 'spa',
   plugins: [
     react(),
     svgr(),
+    subpathAssetsPlugin,
     fullReloadOnHooksChange,
     !!process.env.ANALYZE && visualizer({ open: true, filename: 'build/stats.html', gzipSize: true, brotliSize: true }),
   ],
@@ -45,13 +92,12 @@ export default defineConfig({
   },
   build: {
     outDir: 'build',
-    // Keep empty so entry/chunk/asset file names control the full path under build/
     assetsDir: 'static',
     sourcemap: false,
     target: 'es2020',
     rolldownOptions: {
       output: {
-        // CRA-compatible folder layout for Tesla static hosting:
+        // CRA-compatible folder layout for static hosting:
         //   static/js/*.js  static/css/*.css  static/media/*
         entryFileNames: 'static/js/[name].[hash].js',
         chunkFileNames: 'static/js/[name].[hash].js',
@@ -63,15 +109,6 @@ export default defineConfig({
           return 'static/media/[name].[hash][extname]';
         },
         manualChunks: (id) => {
-          if (
-            id.includes('node_modules/@radix-ui/') &&
-            !id.includes('node_modules/@radix-ui/react-select/') &&
-            !id.includes('node_modules/@radix-ui/react-toggle-group/') &&
-            !id.includes('node_modules/@radix-ui/react-dialog/') &&
-            !id.includes('node_modules/@radix-ui/react-visually-hidden/')
-          ) {
-            return 'radix';
-          }
           if (id.includes('node_modules/dashjs/')) {
             return 'dashjs';
           }

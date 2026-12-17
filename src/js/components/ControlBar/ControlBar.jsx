@@ -9,7 +9,7 @@ import clsx from 'clsx';
 
 import { ArtworkImage, Favourite, Icon, PopoverMenu, RangeSlider, StarRating, ContextMenuTracks } from 'js/components';
 import { useKeyPlaybackControls, useMediaControls, useMediaMeta, usePlayerProgress } from 'js/hooks';
-import { analyticsEvent, durationToStringShort } from 'js/utils';
+import { durationToStringShort } from 'js/utils';
 import platformFeatures from 'js/_config/platformFeatures';
 
 import style from './ControlBar.module.scss';
@@ -75,7 +75,6 @@ const NowPlaying = memo(() => {
                     draggable="false"
                     onClick={() => {
                       dispatch.appModel.setAppState({ scrollToPlaying: true });
-                      analyticsEvent('Navigate to Playing');
                     }}
                   />
                 )}

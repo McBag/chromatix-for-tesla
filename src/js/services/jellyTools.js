@@ -2,7 +2,7 @@
 // IMPORTS
 // ======================================================================
 
-import axios from 'axios';
+import axios from 'js/services/http';
 
 import config from 'js/_config/config';
 import { getEnvironment, getJellyAuthHeader, getLocalStorage, safeDecodeURIComponent, setLocalStorage } from 'js/utils';

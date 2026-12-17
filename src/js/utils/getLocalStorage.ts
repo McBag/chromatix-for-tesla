@@ -1,7 +1,5 @@
-import AES from 'crypto-js/aes';
-import Utf8 from 'crypto-js/enc-utf8';
-
 import config from 'js/_config/config';
+import { aesDecrypt } from './crypto';
 
 const encryptionKey = config.encryptionKey;
 
@@ -17,14 +15,7 @@ const getLocalStorage = (key: string): string | null => {
     return null;
   }
 
-  try {
-    const bytes = AES.decrypt(encryptedValue, encryptionKey);
-    if (!bytes.sigBytes) return '';
-    const decryptedValue: string = bytes.toString(Utf8);
-    return decryptedValue;
-  } catch {
-    return '';
-  }
+  return aesDecrypt(encryptedValue, encryptionKey) ?? '';
 };
 
 export default getLocalStorage;

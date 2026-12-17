@@ -24,16 +24,6 @@
   &Playlist {
     max-width: 540px;
   }
-
-  &ReleaseNotes {
-    max-width: 880px;
-    min-height: 460px;
-    padding: 0;
-
-    @media (min-width: 880px) {
-      min-height: 500px;
-    }
-  }
 }
 
 .icon {
@@ -45,11 +35,6 @@
 
 .main {
   flex: 1 1 auto;
-
-  .wrapReleaseNotes & {
-    display: flex;
-    flex-direction: row;
-  }
 }
 
 @keyframes modalFadeIn {

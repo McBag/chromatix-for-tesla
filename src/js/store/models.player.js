@@ -5,7 +5,6 @@
 import { PlaybackErrorMessage } from 'js/components';
 import config from 'js/_config/config';
 import {
-  analyticsEvent,
   getDashSrc,
   getJellyStreamSrc,
   getLocalStorage,
@@ -682,8 +681,6 @@ const effects = (dispatch) => ({
       playingTrackProgress: 0,
       playingShuffle: isShuffle,
     });
-
-    analyticsEvent(toUpperFirst(currentService) + ' / Music / Play (Artist)');
   },
 
   async playerLoadAlbum(payload, rootState) {
@@ -739,8 +736,6 @@ const effects = (dispatch) => ({
       _lastQueuedAlbumId: null,
     });
 
-    analyticsEvent(toUpperFirst(currentService) + ' / Music / Play (Album)');
-
     // Prefetch previous/next album early (with retries) — Tesla needs this before album end.
     if (rootState.sessionModel.autoPlayPreviousAlbumOnAlbumEnd) {
       scheduleAdjacentPrefetch(dispatch);
@@ -783,8 +778,6 @@ const effects = (dispatch) => ({
       playingTrackProgress: 0,
       playingShuffle: isShuffle,
     });
-
-    analyticsEvent(toUpperFirst(currentService) + ' / Music / Play (Playlist)');
   },
 
   async playerLoadFolder(payload, rootState) {
@@ -823,8 +816,6 @@ const effects = (dispatch) => ({
       playingTrackProgress: 0,
       playingShuffle: isShuffle,
     });
-
-    analyticsEvent(toUpperFirst(currentService) + ' / Music / Play (Folder)');
   },
 
   playerLoadTrackList(payload, rootState) {
@@ -931,7 +922,6 @@ const effects = (dispatch) => ({
         // log playback state to server
         if (play && trackLoaded && !forceReload) {
           bridge.logPlaybackPlay(currentTrack, progress);
-          analyticsEvent(toUpperFirst(currentService) + ' / Music / Play (Track)');
         }
         // disable repeat once
         if (playingTrackIndex !== index && disableRepeatOnceOnTrackChange) {
@@ -1001,7 +991,6 @@ const effects = (dispatch) => ({
       const playingTrackList = rootState.sessionModel.playingTrackList;
       const currentTrack = playingTrackList[playingTrackKeys[playingTrackIndex]];
       bridge.logPlaybackPlay(currentTrack, progress);
-      analyticsEvent(toUpperFirst(currentService) + ' / Music / Play (Resume)');
     }
   },
 
@@ -1044,7 +1033,6 @@ const effects = (dispatch) => ({
       const playingTrackProgress = liveProgress > 0 ? liveProgress : rootState.sessionModel.playingTrackProgress;
       const currentTrack = playingTrackList[playingTrackKeys[playingTrackIndex]];
       bridge.logPlaybackPause(currentTrack, playingTrackProgress);
-      analyticsEvent(toUpperFirst(currentService) + ' / Music / Pause');
     }
     flushStorePersistence();
   },
@@ -1094,7 +1082,6 @@ const effects = (dispatch) => ({
     if (currentTrack) {
       const progress = liveProgress > 0 ? liveProgress : rootState.sessionModel.playingTrackProgress;
       bridge.logPlaybackPause(currentTrack, progress);
-      analyticsEvent(toUpperFirst(currentService) + ' / Music / Stop');
     }
     flushStorePersistence();
   },
@@ -1120,17 +1107,14 @@ const effects = (dispatch) => ({
     // play previous track, if available
     if (playingTrackIndex > 0 && currentTime <= 5) {
       dispatch.playerModel.playerLoadIndex({ index: playingTrackIndex - 1, play: true });
-      analyticsEvent(toUpperFirst(currentService) + ' / Music / Previous Track');
     }
     // else play last track, if on repeat
     else if (playingRepeatAll && currentTime <= 5) {
       dispatch.playerModel.playerLoadIndex({ index: playingTrackCount - 1, play: true });
-      analyticsEvent(toUpperFirst(currentService) + ' / Music / Previous Track');
     }
     // else restart current track
     else {
       dispatch.playerModel.playerRestart();
-      analyticsEvent(toUpperFirst(currentService) + ' / Music / Restart Track');
     }
   },
 
@@ -1148,25 +1132,14 @@ const effects = (dispatch) => ({
     // repeat current track, if on repeat once
     if (playingRepeatOnce && payload === true) {
       dispatch.playerModel.playerLoadIndex({ index: playingTrackIndex, play: true });
-      analyticsEvent(toUpperFirst(currentService) + ' / Music / Next Track (Repeat Once) (Auto)');
     } else {
       // play next track, if available
       if (playingTrackIndex < playingTrackCount - 1) {
         dispatch.playerModel.playerLoadIndex({ index: playingTrackIndex + 1, play: true });
-        if (payload === true) {
-          analyticsEvent(toUpperFirst(currentService) + ' / Music / Next Track (Auto)');
-        } else {
-          analyticsEvent(toUpperFirst(currentService) + ' / Music / Next Track');
-        }
       }
       // else play first track, if on repeat all
       else if (playingRepeatAll) {
         dispatch.playerModel.playerLoadIndex({ index: 0, play: true });
-        if (payload === true) {
-          analyticsEvent(toUpperFirst(currentService) + ' / Music / Next Track (Restart) (Auto)');
-        } else {
-          analyticsEvent(toUpperFirst(currentService) + ' / Music / Next Track (Restart)');
-        }
       }
       // else load first track, but don't play
       else {
@@ -1188,21 +1161,18 @@ const effects = (dispatch) => ({
         playingRepeatAll: false,
         playingRepeatOnce: true,
       });
-      analyticsEvent(toUpperFirst(currentService) + ' / Music / Repeat Once');
     } else if (playingRepeatOnce) {
       // repeat off
       dispatch.sessionModel.setSessionState({
         playingRepeatAll: false,
         playingRepeatOnce: false,
       });
-      analyticsEvent(toUpperFirst(currentService) + ' / Music / Repeat Off');
     } else {
       // repeat all
       dispatch.sessionModel.setSessionState({
         playingRepeatAll: true,
         playingRepeatOnce: false,
       });
-      analyticsEvent(toUpperFirst(currentService) + ' / Music / Repeat All');
     }
 
     // Update the next track based on new repeat settings
@@ -1219,7 +1189,6 @@ const effects = (dispatch) => ({
         playingRepeatAll: revertRepeatOnceToRepeatAll,
         playingRepeatOnce: false,
       });
-      analyticsEvent(toUpperFirst(currentService) + ' / Music / Repeat All');
 
       // Update the next track based on new repeat settings
       dispatch.playerModel.updateNextTrack();
@@ -1253,8 +1222,6 @@ const effects = (dispatch) => ({
 
     // Update the next track based on new order
     dispatch.playerModel.updateNextTrack();
-
-    analyticsEvent(toUpperFirst(currentService) + ' / Music / Shuffle ' + (isShuffle ? 'On' : 'Off'));
   },
 
   updateNextTrack(payload, rootState) {
@@ -1728,7 +1695,6 @@ const effects = (dispatch) => ({
     });
     const actualVolume = newVolumeMuted ? 0 : newVolumeLevel;
     playerX.setVolume(actualVolume);
-    analyticsEvent(toUpperFirst(currentService) + ' / Music / Mute ' + (newVolumeMuted ? 'On' : 'Off'));
   },
 });
 

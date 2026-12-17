@@ -21,43 +21,190 @@ type Entry = {
   userRating?: number;
 };
 
-type SortFunction = (a: Entry, b: Entry) => number;
-type SortValue = { value: string; ignoreArticles: boolean };
 type SortDirection = 'asc' | 'desc';
 
-const LEADING_ARTICLES = ['A', 'An', 'The'];
-const ARTICLE_AWARE_FIELDS = ['album', 'artist', 'title', 'genre'];
+const ARTICLE_AWARE_FIELDS = new Set(['album', 'artist', 'title', 'genre']);
+const STRING_FIELDS = new Set(['album', 'artist', 'title', 'genre', 'codec', 'country', 'kind']);
+const NUMBER_FIELDS = new Set([
+  'bitrate',
+  'discNumber',
+  'duration',
+  'sortOrder',
+  'totalItems',
+  'totalTracks',
+  'trackNumber',
+  'userRating',
+]);
+const DATE_FIELDS = new Set(['addedAt', 'lastPlayed', 'releaseDate']);
 
-// For some primary sort keys, we want to enforce a specific secondary sort key and direction.
-// For example, when sorting by userRating in any direction, we always want them to then be
-// sorted by title in ascending order.
-const FORCED_SORT_KEYS: { [key: string]: { key: string; direction: SortDirection } } = {
-  isFavourite: {
-    key: 'title',
-    direction: 'asc',
-  },
-  kind: {
-    key: 'sortOrder',
-    direction: 'asc',
-  },
-  userRating: {
-    key: 'title',
-    direction: 'asc',
-  },
+const VALID_KEYS = new Set([...STRING_FIELDS, ...NUMBER_FIELDS, ...DATE_FIELDS, 'isFavourite']);
+
+// Reuse a single Intl.Collator instead of recreating options on every comparison
+const numericCollator = new Intl.Collator(undefined, { numeric: true });
+
+// For some primary sort keys, enforce a specific secondary sort key and direction.
+const FORCED_SORT_KEYS: Record<string, { key: string; direction: SortDirection }> = {
+  isFavourite: { key: 'title', direction: 'asc' },
+  kind: { key: 'sortOrder', direction: 'asc' },
+  userRating: { key: 'title', direction: 'asc' },
+};
+
+const removeLeadingArticleUpper = (upper: string): string => {
+  if (upper.startsWith('THE ')) return upper.slice(4).trim();
+  if (upper.startsWith('AN ')) return upper.slice(3).trim();
+  if (upper.startsWith('A ')) return upper.slice(2).trim();
+  return upper;
+};
+
+interface PrecomputedStringKey {
+  /** Uppercased string with leading article removed (if applicable). */
+  norm: string;
+  /** True when a leading article was stripped from the original string. */
+  hadArticle: boolean;
+  /** True when the first character of `norm` is a numeric digit or space-coercible number (matches !isNaN(Number(ch))). */
+  startsNum: boolean;
+  /** Leading integer prefix (when startsNum && sortNumbersFirst), or -1. */
+  leadingInt: number;
+}
+
+const buildStringKey = (raw: string, ignoreArticles: boolean, extractLeadingInt: boolean): PrecomputedStringKey => {
+  const upper = raw.toUpperCase();
+  const norm = ignoreArticles ? removeLeadingArticleUpper(upper) : upper;
+  const hadArticle = ignoreArticles && norm !== upper;
+  const ch = norm.length > 0 ? norm.charCodeAt(0) : -1;
+  // Matches `norm.length > 0 && !isNaN(Number(norm[0]))`: digits '0'-'9' or whitespace
+  const startsNum = (ch >= 48 && ch <= 57) || ch === 32 || ch === 9 || ch === 10 || ch === 13;
+  let leadingInt = -1;
+  if (extractLeadingInt && startsNum && ch >= 48 && ch <= 57) {
+    let n = ch - 48;
+    for (let i = 1; i < norm.length; i++) {
+      const c = norm.charCodeAt(i);
+      if (c < 48 || c > 57) break;
+      n = n * 10 + (c - 48);
+    }
+    leadingInt = n;
+  }
+  return { norm, hadArticle, startsNum, leadingInt };
+};
+
+const compareStringKeys = (
+  a: PrecomputedStringKey,
+  b: PrecomputedStringKey,
+  isArticleAware: boolean,
+  sortNumbersFirst: boolean
+): number => {
+  if (sortNumbersFirst) {
+    if (a.startsNum && !b.startsNum) return -1;
+    if (!a.startsNum && b.startsNum) return 1;
+    if (a.startsNum && b.startsNum && a.leadingInt !== -1 && b.leadingInt !== -1 && a.leadingInt !== b.leadingInt) {
+      return a.leadingInt - b.leadingInt;
+    }
+    if (isArticleAware && a.norm === b.norm) {
+      if (a.hadArticle && !b.hadArticle) return 1;
+      if (!a.hadArticle && b.hadArticle) return -1;
+    }
+    // Note: original number-first branch falls through to compareStringsWithArticles(..., sortNumbersFirst=false)
+    // for article-aware fields where both are non-number (or same leading number) — already identical here.
+    return numericCollator.compare(a.norm, b.norm);
+  }
+
+  if (isArticleAware && a.norm === b.norm) {
+    if (a.hadArticle && !b.hadArticle) return 1;
+    if (!a.hadArticle && b.hadArticle) return -1;
+  }
+
+  if (a.startsNum && !b.startsNum) return 1;
+  if (!a.startsNum && b.startsNum) return -1;
+
+  return numericCollator.compare(a.norm, b.norm);
+};
+
+type KeyExtractor = (entry: Entry) => any;
+type KeyComparator = (a: any, b: any) => number;
+
+interface LevelSpec {
+  dir: number;
+  extract: KeyExtractor;
+  compare: KeyComparator;
+}
+
+const makeLevelSpec = (
+  key: string,
+  dir: number,
+  sortNumbersFirst: boolean,
+  ignoreLeadingArticles: boolean,
+  useSortTitle: boolean
+): LevelSpec => {
+  if (key === 'title') {
+    if (useSortTitle) {
+      return {
+        dir,
+        extract: (e) => {
+          const primary = e.sortTitle
+            ? buildStringKey(e.sortTitle, false, sortNumbersFirst)
+            : buildStringKey(e.title ?? '', ignoreLeadingArticles, sortNumbersFirst);
+          const display = e.sortTitle
+            ? buildStringKey(e.title ?? '', ignoreLeadingArticles, sortNumbersFirst)
+            : primary;
+          return [primary, display];
+        },
+        compare: (a, b) =>
+          compareStringKeys(a[0], b[0], true, sortNumbersFirst) ||
+          compareStringKeys(a[1], b[1], true, sortNumbersFirst),
+      };
+    }
+    return {
+      dir,
+      extract: (e) => buildStringKey(e.title ?? '', ignoreLeadingArticles, sortNumbersFirst),
+      compare: (a, b) => compareStringKeys(a, b, true, sortNumbersFirst),
+    };
+  }
+
+  if (STRING_FIELDS.has(key)) {
+    const isArticleAware = ARTICLE_AWARE_FIELDS.has(key);
+    const ignore = isArticleAware && ignoreLeadingArticles;
+    return {
+      dir,
+      extract: (e) => buildStringKey((e[key as keyof Entry] as string) ?? '', ignore, sortNumbersFirst),
+      compare: (a, b) => compareStringKeys(a, b, isArticleAware, sortNumbersFirst),
+    };
+  }
+
+  if (key === 'isFavourite') {
+    return {
+      dir,
+      extract: (e) => (e.isFavourite ? 1 : 0),
+      compare: (a, b) => b - a,
+    };
+  }
+
+  if (NUMBER_FIELDS.has(key)) {
+    return {
+      dir,
+      extract: (e) => (e[key as keyof Entry] as number) ?? 0,
+      compare: (a, b) => a - b,
+    };
+  }
+
+  if (DATE_FIELDS.has(key)) {
+    return {
+      dir,
+      extract: (e) => {
+        const val = e[key as keyof Entry];
+        return val == null ? 0 : new Date(val as string).getTime();
+      },
+      compare: (a, b) => a - b,
+    };
+  }
+
+  // Fallback to title
+  return makeLevelSpec('title', dir, sortNumbersFirst, ignoreLeadingArticles, useSortTitle);
 };
 
 /**
  * Sorts an array of entries with configurable multi-level sorting and advanced string handling.
- * Supports up to 4 levels of sorting with article-aware comparison and numeric sorting preferences.
- * @param entries - Array of entries to sort
- * @param options - Sort configuration string (e.g., "title-asc-artist-desc")
- * @param direction - Overall sort direction, reverses all levels except forced keys
- * @param sortNumbersFirst - Whether to sort numeric prefixes before alphabetic ones
- * @param ignoreLeadingArticles - Whether to ignore leading articles (A, An, The) in comparisons
- * @param useSortTitle - Whether to sort titles using each entry's sortTitle (if present) instead of its title
- * @returns New sorted array of entries
+ * Uses Schwartzian transform (precomputing keys in O(N)) and a shared Intl.Collator for speed.
  */
-
 const sortList = ({
   entries,
   options,
@@ -73,289 +220,79 @@ const sortList = ({
   ignoreLeadingArticles?: boolean;
   useSortTitle?: boolean;
 }): Entry[] => {
+  const len = entries.length;
+  if (len <= 1) return [...entries];
+
   const optionsArray = options.split('-');
 
   const primarySortKey = optionsArray[0];
   let primaryDirection: SortDirection = (optionsArray[1] as SortDirection) || 'asc';
 
-  const secondarySortKey = optionsArray[2] || FORCED_SORT_KEYS[primarySortKey]?.key || 'title';
+  const forced = FORCED_SORT_KEYS[primarySortKey];
+  const secondarySortKey = optionsArray[2] || forced?.key || 'title';
   let secondaryDirection: SortDirection = (optionsArray[3] as SortDirection) || 'asc';
 
-  const tertiarySortKey = optionsArray[4] || FORCED_SORT_KEYS[primarySortKey]?.key || 'title';
+  const tertiarySortKey = optionsArray[4] || forced?.key || 'title';
   let tertiaryDirection: SortDirection = (optionsArray[5] as SortDirection) || 'asc';
 
-  const quaternarySortKey = optionsArray[6] || FORCED_SORT_KEYS[primarySortKey]?.key || 'title';
+  const quaternarySortKey = optionsArray[6] || forced?.key || 'title';
   let quaternaryDirection: SortDirection = (optionsArray[7] as SortDirection) || 'asc';
 
-  // If the overall sort is reversed, reverse each of the individual sort keys
-  // (Unless they match a forced sort key, which we keep as is)
   if (direction === 'desc') {
     primaryDirection = primaryDirection === 'asc' ? 'desc' : 'asc';
-    secondaryDirection = FORCED_SORT_KEYS[primarySortKey]?.direction
-      ? FORCED_SORT_KEYS[primarySortKey].direction
-      : secondaryDirection === 'asc'
-        ? 'desc'
-        : 'asc';
-    tertiaryDirection = FORCED_SORT_KEYS[primarySortKey]?.direction
-      ? FORCED_SORT_KEYS[primarySortKey].direction
-      : tertiaryDirection === 'asc'
-        ? 'desc'
-        : 'asc';
-    quaternaryDirection = FORCED_SORT_KEYS[primarySortKey]?.direction
-      ? FORCED_SORT_KEYS[primarySortKey].direction
-      : quaternaryDirection === 'asc'
-        ? 'desc'
-        : 'asc';
+    secondaryDirection = forced?.direction ?? (secondaryDirection === 'asc' ? 'desc' : 'asc');
+    tertiaryDirection = forced?.direction ?? (tertiaryDirection === 'asc' ? 'desc' : 'asc');
+    quaternaryDirection = forced?.direction ?? (quaternaryDirection === 'asc' ? 'desc' : 'asc');
   }
 
-  // Create enhanced sort functions with the setting captured in the closure
-  const sortFunctions = getSortFunctions(sortNumbersFirst, ignoreLeadingArticles, useSortTitle);
+  const rawLevels: Array<[string, number]> = [
+    [VALID_KEYS.has(primarySortKey) ? primarySortKey : 'title', primaryDirection === 'asc' ? 1 : -1],
+    [VALID_KEYS.has(secondarySortKey) ? secondarySortKey : 'title', secondaryDirection === 'asc' ? 1 : -1],
+    [VALID_KEYS.has(tertiarySortKey) ? tertiarySortKey : 'title', tertiaryDirection === 'asc' ? 1 : -1],
+    [VALID_KEYS.has(quaternarySortKey) ? quaternarySortKey : 'title', quaternaryDirection === 'asc' ? 1 : -1],
+  ];
 
-  const validPrimaryKey = sortFunctions[primarySortKey] ? primarySortKey : 'title';
-  const validSecondaryKey = sortFunctions[secondarySortKey] ? secondarySortKey : 'title';
-  const validTertiaryKey = sortFunctions[tertiarySortKey] ? tertiarySortKey : 'title';
+  // Deduplicate repeated trailing keys (e.g. primary=title, secondary=title, tertiary=title -> 1 level!)
+  const levels: LevelSpec[] = [];
+  const seenKeys = new Set<string>();
+  for (const [k, dir] of rawLevels) {
+    if (seenKeys.has(k)) continue;
+    seenKeys.add(k);
+    levels.push(makeLevelSpec(k, dir, sortNumbersFirst, ignoreLeadingArticles, useSortTitle));
+  }
 
-  const primaryDirectionFactor = primaryDirection === 'asc' ? 1 : -1;
-  const secondaryDirectionFactor = secondaryDirection === 'asc' ? 1 : -1;
-  const tertiaryDirectionFactor = tertiaryDirection === 'asc' ? 1 : -1;
-  const quaternaryDirectionFactor = quaternaryDirection === 'asc' ? 1 : -1;
+  // Schwartzian transform: precompute keys once per entry (O(N))
+  const nLevels = levels.length;
+  const decorated = new Array<{ entry: Entry; k0: any; k1: any; k2: any; k3: any }>(len);
+  const l0 = levels[0];
+  const l1 = levels[1];
+  const l2 = levels[2];
+  const l3 = levels[3];
 
-  return [...entries].sort((a, b) => {
-    const primaryComparison = primaryDirectionFactor * sortFunctions[validPrimaryKey](a, b);
-    if (primaryComparison === 0 && secondarySortKey) {
-      const secondaryComparison = secondaryDirectionFactor * sortFunctions[validSecondaryKey](a, b);
-      if (secondaryComparison === 0 && tertiarySortKey) {
-        const tertiaryComparison = tertiaryDirectionFactor * sortFunctions[validTertiaryKey](a, b);
-        if (tertiaryComparison === 0 && quaternarySortKey) {
-          const quaternaryComparison = quaternaryDirectionFactor * sortFunctions[quaternarySortKey](a, b);
-          return quaternaryComparison;
-        }
-        return tertiaryComparison;
-      }
-      return secondaryComparison;
-    }
-    return primaryComparison;
+  for (let i = 0; i < len; i++) {
+    const entry = entries[i];
+    decorated[i] = {
+      entry,
+      k0: l0.extract(entry),
+      k1: nLevels > 1 ? l1.extract(entry) : undefined,
+      k2: nLevels > 2 ? l2.extract(entry) : undefined,
+      k3: nLevels > 3 ? l3.extract(entry) : undefined,
+    };
+  }
+
+  decorated.sort((a, b) => {
+    let c = l0.dir * l0.compare(a.k0, b.k0);
+    if (c !== 0 || nLevels === 1) return c;
+    c = l1.dir * l1.compare(a.k1, b.k1);
+    if (c !== 0 || nLevels === 2) return c;
+    c = l2.dir * l2.compare(a.k2, b.k2);
+    if (c !== 0 || nLevels === 3) return c;
+    return l3.dir * l3.compare(a.k3, b.k3);
   });
-};
 
-/**
- * Creates sort functions for different field types with configurable options.
- * @param sortNumbersFirst - Whether to sort numeric prefixes before alphabetic ones
- * @param ignoreLeadingArticles - Whether to ignore leading articles in comparisons
- * @param useSortTitle - Whether to sort titles using each entry's sortTitle (if present) instead of its title
- * @returns Object containing sort functions for each field type
- */
-
-const getSortFunctions = (
-  sortNumbersFirst: boolean,
-  ignoreLeadingArticles: boolean,
-  useSortTitle: boolean = false
-): Record<string, SortFunction> => {
-  // A sort title is compared as typed, so leading articles are never ignored in it
-  const getValue = (entry: Entry, field: keyof Entry): SortValue =>
-    useSortTitle && field === 'title' && entry.sortTitle
-      ? { value: entry.sortTitle, ignoreArticles: false }
-      : { value: (entry[field] as string) ?? '', ignoreArticles: ignoreLeadingArticles };
-
-  // Create string field comparer
-  const createStringFieldComparer = (field: keyof Entry, isArticleAware: boolean): SortFunction => {
-    return (a, b) => {
-      const aValue = getValue(a, field);
-      const bValue = getValue(b, field);
-
-      // Only apply article handling for article-aware fields
-      return compareStringsWithArticles(
-        aValue.value,
-        bValue.value,
-        isArticleAware && aValue.ignoreArticles,
-        isArticleAware && bValue.ignoreArticles,
-        sortNumbersFirst
-      );
-    };
-  };
-
-  // Entries with the same sort title fall back to their displayed titles, compared by the same
-  // title comparer with sort titles off, so the number-order and article settings still apply
-  const displayTitleCompare = useSortTitle
-    ? getSortFunctions(sortNumbersFirst, ignoreLeadingArticles, false).title
-    : null;
-  const withTitleTieBreak = (compare: SortFunction): SortFunction =>
-    displayTitleCompare ? (a, b) => compare(a, b) || displayTitleCompare(a, b) : compare;
-
-  // Base sort functions
-  const baseFunctions: Record<string, SortFunction> = {
-    // String fields with article awareness
-    album: createStringFieldComparer('album', true),
-    artist: createStringFieldComparer('artist', true),
-    title: withTitleTieBreak(createStringFieldComparer('title', true)),
-    genre: createStringFieldComparer('genre', true),
-
-    // String fields without article awareness
-    codec: createStringFieldComparer('codec', false),
-    country: createStringFieldComparer('country', false),
-    kind: createStringFieldComparer('kind', false),
-
-    // Boolean fields
-    isFavourite: (a, b) => {
-      const aFav = a.isFavourite ? 1 : 0;
-      const bFav = b.isFavourite ? 1 : 0;
-      // return aFav - bFav;
-      return bFav - aFav;
-    },
-
-    // Number fields
-    bitrate: (a, b) => (a.bitrate ?? 0) - (b.bitrate ?? 0),
-    discNumber: (a, b) => (a.discNumber ?? 0) - (b.discNumber ?? 0),
-    duration: (a, b) => (a.duration ?? 0) - (b.duration ?? 0),
-    sortOrder: (a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0),
-    totalItems: (a, b) => (a.totalItems ?? 0) - (b.totalItems ?? 0),
-    totalTracks: (a, b) => (a.totalTracks ?? 0) - (b.totalTracks ?? 0),
-    trackNumber: (a, b) => (a.trackNumber ?? 0) - (b.trackNumber ?? 0),
-    userRating: (a, b) => (a.userRating ?? 0) - (b.userRating ?? 0),
-
-    // Date fields
-    addedAt: (a, b) => new Date(a.addedAt ?? '1970-01-01').getTime() - new Date(b.addedAt ?? '1970-01-01').getTime(),
-    lastPlayed: (a, b) =>
-      new Date(a.lastPlayed ?? '1970-01-01').getTime() - new Date(b.lastPlayed ?? '1970-01-01').getTime(),
-    releaseDate: (a, b) =>
-      new Date(a.releaseDate ?? '1970-01-01').getTime() - new Date(b.releaseDate ?? '1970-01-01').getTime(),
-  };
-
-  // If sortNumbersFirst is false, we don't need special handling since that's the default
-  if (sortNumbersFirst) {
-    // Create enhanced string comparers with number-first handling
-    const createNumberFirstComparer = (field: keyof Entry): SortFunction => {
-      return (a, b) => {
-        const aValue = getValue(a, field);
-        const bValue = getValue(b, field);
-
-        let valueA = aValue.value.toUpperCase();
-        let valueB = bValue.value.toUpperCase();
-
-        const isArticleAware = ARTICLE_AWARE_FIELDS.includes(field as string);
-        const ignoreArticlesA = isArticleAware && aValue.ignoreArticles;
-        const ignoreArticlesB = isArticleAware && bValue.ignoreArticles;
-
-        // Apply article handling if needed
-        if (ignoreArticlesA) valueA = removeLeadingArticle(valueA).toUpperCase();
-        if (ignoreArticlesB) valueB = removeLeadingArticle(valueB).toUpperCase();
-
-        // Check for leading numbers
-        const isFirstCharNumberA = valueA.length > 0 && !isNaN(Number(valueA[0]));
-        const isFirstCharNumberB = valueB.length > 0 && !isNaN(Number(valueB[0]));
-
-        // One has number, one doesn't
-        if (isFirstCharNumberA && !isFirstCharNumberB) {
-          return -1; // Numbers first
-        }
-        if (!isFirstCharNumberA && isFirstCharNumberB) {
-          return 1; // Numbers first
-        }
-
-        // Both start with numbers
-        if (isFirstCharNumberA && isFirstCharNumberB) {
-          const numRegex = /^(\d+)/;
-          const matchA = valueA.match(numRegex);
-          const matchB = valueB.match(numRegex);
-
-          if (matchA && matchB) {
-            const numA = parseInt(matchA[1], 10);
-            const numB = parseInt(matchB[1], 10);
-            if (numA !== numB) {
-              return numA - numB; // Sort numerically
-            }
-          }
-        }
-
-        // Use standard string comparison with article handling for the rest
-        return isArticleAware
-          ? compareStringsWithArticles(aValue.value, bValue.value, ignoreArticlesA, ignoreArticlesB)
-          : valueA.localeCompare(valueB, undefined, { numeric: true });
-      };
-    };
-
-    // Override string comparers with number-first versions
-    return {
-      ...baseFunctions,
-      album: createNumberFirstComparer('album'),
-      artist: createNumberFirstComparer('artist'),
-      codec: createNumberFirstComparer('codec'),
-      country: createNumberFirstComparer('country'),
-      genre: createNumberFirstComparer('genre'),
-      kind: createNumberFirstComparer('kind'),
-      title: withTitleTieBreak(createNumberFirstComparer('title')),
-    };
-  }
-
-  return baseFunctions;
-};
-
-/**
- * Removes leading articles (A, An, The) from a string.
- * @param str - String to process
- * @returns String with leading article removed, or original string if no article found
- */
-
-const removeLeadingArticle = (str: string): string => {
-  const normalizedStr = str.toUpperCase();
-  for (const article of LEADING_ARTICLES) {
-    if (normalizedStr.startsWith(article.toUpperCase() + ' ')) {
-      return str.substring(article.length + 1).trim();
-    }
-  }
-  return str;
-};
-
-/**
- * Compares two strings with optional article handling and numeric sorting preferences.
- * @param strA - First string to compare
- * @param strB - Second string to compare
- * @param ignoreArticlesA - Whether to ignore a leading article in the first string
- * @param ignoreArticlesB - Whether to ignore a leading article in the second string
- * @param sortNumbersFirst - Whether to sort numeric prefixes before alphabetic ones
- * @returns Negative, zero, or positive number indicating sort order
- */
-
-const compareStringsWithArticles = (
-  strA: string,
-  strB: string,
-  ignoreArticlesA: boolean = true,
-  ignoreArticlesB: boolean = true,
-  sortNumbersFirst: boolean = false
-): number => {
-  let valueA = strA.toUpperCase();
-  let valueB = strB.toUpperCase();
-
-  // Store original values for secondary sorting
-  const originalA = valueA;
-  const originalB = valueB;
-
-  if (ignoreArticlesA) valueA = removeLeadingArticle(valueA).toUpperCase();
-  if (ignoreArticlesB) valueB = removeLeadingArticle(valueB).toUpperCase();
-
-  // If they're equal after removing articles, prefer the one without article
-  if ((ignoreArticlesA || ignoreArticlesB) && valueA === valueB) {
-    const aHasArticle = originalA !== valueA;
-    const bHasArticle = originalB !== valueB;
-    if (aHasArticle && !bHasArticle) return 1; // b comes first
-    if (!aHasArticle && bHasArticle) return -1; // a comes first
-  }
-
-  // Check for leading numbers - do this AFTER article removal
-  const isFirstCharNumberA = valueA.length > 0 && !isNaN(Number(valueA[0]));
-  const isFirstCharNumberB = valueB.length > 0 && !isNaN(Number(valueB[0]));
-
-  // If sortNumbersFirst is false (default), put numbers last
-  if (!sortNumbersFirst) {
-    if (isFirstCharNumberA && !isFirstCharNumberB) {
-      return 1; // Letters first, numbers last
-    }
-    if (!isFirstCharNumberA && isFirstCharNumberB) {
-      return -1; // Letters first, numbers last
-    }
-  }
-
-  return valueA.localeCompare(valueB, undefined, { numeric: true });
+  const out = new Array<Entry>(len);
+  for (let i = 0; i < len; i++) out[i] = decorated[i].entry;
+  return out;
 };
 
 const normalizeAlphabetChar = (char: string): string => {
@@ -370,19 +307,16 @@ export const getAlphabetLetter = (
   title: string | undefined,
   { ignoreLeadingArticles = true }: { ignoreLeadingArticles?: boolean } = {}
 ): string => {
-  let value = (title || '').trim();
-  if (!value) return '#';
+  const trimmed = (title || '').trim();
+  if (!trimmed) return '#';
 
-  if (ignoreLeadingArticles) {
-    value = removeLeadingArticle(value.toUpperCase());
-  } else {
-    value = value.toUpperCase();
-  }
+  const upper = trimmed.toUpperCase();
+  const value = ignoreLeadingArticles ? removeLeadingArticleUpper(upper) : upper;
 
   const firstChar = normalizeAlphabetChar(value[0] || '');
   if (!firstChar) return '#';
-  if (/^[0-9]$/.test(firstChar)) return '#';
-  if (/^[A-Z]$/.test(firstChar)) return firstChar;
+  const code = firstChar.charCodeAt(0);
+  if (code >= 65 && code <= 90) return firstChar;
   return '#';
 };
 

@@ -1,6 +1,5 @@
-import AES from 'crypto-js/aes';
-
 import config from 'js/_config/config';
+import { aesEncrypt } from './crypto';
 
 const encryptionKey = config.encryptionKey;
 
@@ -12,7 +11,7 @@ const encryptionKey = config.encryptionKey;
 
 const setLocalStorage = (key: string, value: string | number | boolean | object): void => {
   const stringValue: string = typeof value === 'object' ? JSON.stringify(value) : String(value);
-  const encryptedValue: string = AES.encrypt(stringValue, encryptionKey).toString();
+  const encryptedValue: string = aesEncrypt(stringValue, encryptionKey);
   window.localStorage.setItem(key, encryptedValue);
 };
 

@@ -8,8 +8,6 @@
   z-index: 555;
   // background: rgba(255, 0, 0, 0.1);
 
-  @include mixins.electron-no-drag;
-
   &SideBar {
     position: relative;
     top: 0;
@@ -19,13 +17,6 @@
   }
 
   &WithoutLibrary {
-    :global(html[data-electron-platform='lin']) &,
-    :global(html[data-electron-platform='win']) & {
-      // left: 20px;
-      // right: auto;
-      top: 50px;
-      right: 20px;
-    }
   }
 
   &WithQueue {
@@ -104,11 +95,6 @@
   }
 
   .wrapWithoutLibrary & {
-    :global(html[data-electron-platform='lin']) &,
-    :global(html[data-electron-platform='win']) & {
-      justify-content: flex-start;
-      margin: 0 auto 0 0;
-    }
   }
 }
 
@@ -222,12 +208,6 @@
 
   .group:first-child & {
     padding-top: 4px;
-  }
-
-  :global(html[data-electron-platform='lin']) &,
-  :global(html[data-electron-platform='win']) & {
-    font-weight: 600;
-    letter-spacing: 0.04em;
   }
 }
 

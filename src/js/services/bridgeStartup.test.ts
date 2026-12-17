@@ -1,6 +1,6 @@
 // Tests generated using AI
 
-import sha3 from 'crypto-js/sha3';
+import { keccak224 } from 'js/utils/crypto';
 
 import config from 'js/_config/config';
 import store from 'js/store/store';
@@ -87,7 +87,7 @@ const delay = <T>(ms: number, value: T, reject = false): Promise<T> =>
 const seedSavedSession = (overrides: Record<string, unknown> = {}) => {
   saveAuthToken('acct-token-1', 'plex');
   writeCachedAccount('plex', ACCOUNT);
-  const userHash = sha3('music' + ACCOUNT.userId, { outputLength: 224 }).toString();
+  const userHash = keccak224('music' + ACCOUNT.userId);
   const sessionKey = config.storageSessionKey + '-' + userHash;
   localStorage.setItem(
     sessionKey,

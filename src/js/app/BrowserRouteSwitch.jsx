@@ -13,8 +13,6 @@ import { Loading } from 'js/components';
 import ArtistArray from 'js/pages/ArtistArray';
 import Home from 'js/pages/Home';
 
-const isProduction = import.meta.env.VITE_ENV === 'production';
-
 // Keep the default logged-out (Home) and logged-in (ArtistArray) landing pages eager for
 // immediate first paint (avoids React 19's 300ms Suspense throttle); lazy-load all other
 // route pages so rarely-visited views (settings, changelog, login, tag/collection pages,
@@ -68,26 +66,11 @@ const pages = {
   SettingsAccounts: lazyWithPreload(() => import('js/pages/SettingsAccounts')),
   SettingsAppearance: lazyWithPreload(() => import('js/pages/SettingsAppearance')),
   SettingsBrowse: lazyWithPreload(() => import('js/pages/SettingsBrowse')),
-  SettingsChangelog: lazyWithPreload(() => import('js/pages/SettingsChangelog')),
   SettingsControls: lazyWithPreload(() => import('js/pages/SettingsControls')),
-  SettingsDownloads: lazyWithPreload(() => import('js/pages/SettingsDownloads')),
   SettingsKeyboard: lazyWithPreload(() => import('js/pages/SettingsKeyboard')),
   SettingsLastFM: lazyWithPreload(() => import('js/pages/SettingsLastFM')),
   SettingsPlayback: lazyWithPreload(() => import('js/pages/SettingsPlayback')),
   SettingsSidebar: lazyWithPreload(() => import('js/pages/SettingsSidebar')),
-  SettingsTagImages: lazyWithPreload(() => import('js/pages/SettingsTagImages')),
-
-  ...(!isProduction
-    ? {
-        Landing: lazyWithPreload(() => import('js/pages/Landing')),
-        DevComponents: lazyWithPreload(() => import('js/pages/DevComponents')),
-        DevIcons: lazyWithPreload(() => import('js/pages/DevIcons')),
-        DevIndex: lazyWithPreload(() => import('js/pages/DevIndex')),
-        DevModals: lazyWithPreload(() => import('js/pages/DevModals')),
-        DevSettings: lazyWithPreload(() => import('js/pages/DevSettings')),
-        DevTags: lazyWithPreload(() => import('js/pages/DevTags')),
-      }
-    : {}),
 
   Error404Auth: lazyWithPreload(() => import('js/pages/Error404Auth')),
   Error404Default: lazyWithPreload(() => import('js/pages/Error404Default')),

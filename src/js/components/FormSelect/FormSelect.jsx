@@ -3,7 +3,7 @@
 // ======================================================================
 
 import { forwardRef } from 'react';
-import * as RadixSelect from '@radix-ui/react-select';
+import { SelectPrimitive as RadixSelect } from 'js/components/MenuPrimitives/MenuPrimitives';
 
 import { Icon } from 'js/components';
 

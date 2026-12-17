@@ -18,6 +18,7 @@ tests/.auth/
 
 # Builds
 build/
+build-slim/
 dist/
 .vercel
 

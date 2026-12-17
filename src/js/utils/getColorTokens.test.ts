@@ -1,6 +1,6 @@
 // Tests generated using AI
 
-import chroma from 'chroma-js';
+import { contrast as contrastRatio, lchHue, luminance as colorLuminance } from './colorMath';
 
 import getColorTokens, { ColorTokensInput } from './getColorTokens';
 
@@ -45,7 +45,7 @@ describe('Testing "getColorTokens" function', () => {
 
   test('Surfaces lighten on dark themes and darken on light themes', () => {
     const luminance = (input: ColorTokensInput, token: string) =>
-      chroma(String(getColorTokens(input).tokens[token])).luminance();
+      colorLuminance(String(getColorTokens(input).tokens[token]));
     expect(luminance(dark, '--color-secondary-bg')).toBeGreaterThan(luminance(dark, '--color-primary-bg'));
     expect(luminance(light, '--color-secondary-bg')).toBeLessThan(luminance(light, '--color-primary-bg'));
   });
@@ -93,13 +93,16 @@ describe('Testing "getColorTokens" function', () => {
     for (const contrast of ['default', 'medium', 'high'] as const) {
       const { tokens } = getColorTokens({ ...dark, contrast });
       const target = { default: 1.15, medium: 1.2, high: 1.25 }[contrast];
-      expect(chroma.contrast(tokens['--color-core-hover'], tokens['--color-core-main'])).toBeGreaterThanOrEqual(target);
+      expect(
+        contrastRatio(String(tokens['--color-core-hover']), String(tokens['--color-core-main']))
+      ).toBeGreaterThanOrEqual(target);
     }
   });
 
   test('Checked checkboxes fill with core, shifted where it is too faint against the background', () => {
-    const checked = (input: ColorTokensInput) => getColorTokens(input).tokens['--color-checkbox-on-primary-checked-bg'];
-    const onBackground = (input: ColorTokensInput) => chroma.contrast(checked(input), input.background);
+    const checked = (input: ColorTokensInput) =>
+      String(getColorTokens(input).tokens['--color-checkbox-on-primary-checked-bg']);
+    const onBackground = (input: ColorTokensInput) => contrastRatio(checked(input), input.background);
     // Chromatix magenta: core already stands out, so it stays
     expect(checked(dark)).toBe('#f7277a');
     // White with a green core: core is faint on white, so it darkens just enough to reach each level's target
@@ -108,7 +111,7 @@ describe('Testing "getColorTokens" function', () => {
     expect(onBackground(green)).toBeLessThan(3.1);
     expect(onBackground({ ...green, contrast: 'high' })).toBeGreaterThanOrEqual(4);
     // It keeps its hue (within 5 degrees) rather than turning grey
-    expect(Math.abs(chroma(checked(green)).get('lch.h') - chroma('#7fbb09').get('lch.h'))).toBeLessThan(5);
+    expect(Math.abs(lchHue(checked(green)) - lchHue('#7fbb09'))).toBeLessThan(5);
     // The tick is always the primary background
     expect(getColorTokens(green).tokens['--color-checkbox-on-primary-checked-tick']).toBe('#ffffff');
   });
@@ -127,9 +130,9 @@ describe('Testing "getColorTokens" function', () => {
 
   test('Slider fills shift core to reach the focus contrast against their own surface', () => {
     const { tokens } = getColorTokens({ ...light, core: '#7fbb09', contrast: 'high' });
-    expect(chroma.contrast(tokens['--color-slider-on-primary-fill'], light.background)).toBeGreaterThanOrEqual(4);
+    expect(contrastRatio(String(tokens['--color-slider-on-primary-fill']), light.background)).toBeGreaterThanOrEqual(4);
     expect(
-      chroma.contrast(tokens['--color-slider-on-secondary-fill'], tokens['--color-secondary-bg'])
+      contrastRatio(String(tokens['--color-slider-on-secondary-fill']), String(tokens['--color-secondary-bg']))
     ).toBeGreaterThanOrEqual(4);
     // Chromatix magenta already stands out on both surfaces, so it stays
     expect(getColorTokens(dark).tokens['--color-slider-on-secondary-fill']).toBe('#f7277a');
@@ -138,10 +141,10 @@ describe('Testing "getColorTokens" function', () => {
   test('Selected select items reach the item accent contrast against both the popup and the highlighted row', () => {
     for (const contrast of ['default', 'high'] as const) {
       const { tokens } = getColorTokens({ ...dark, contrast });
-      const selected = tokens['--color-select-on-secondary-checked-text'];
+      const selected = String(tokens['--color-select-on-secondary-checked-text']);
       const target = contrast === 'high' ? 3 : 2.5;
-      expect(chroma.contrast(selected, tokens['--color-secondary-bg'])).toBeGreaterThanOrEqual(target);
-      expect(chroma.contrast(selected, tokens['--color-item-on-secondary-hover'])).toBeGreaterThanOrEqual(target);
+      expect(contrastRatio(selected, String(tokens['--color-secondary-bg']))).toBeGreaterThanOrEqual(target);
+      expect(contrastRatio(selected, String(tokens['--color-item-on-secondary-hover']))).toBeGreaterThanOrEqual(target);
     }
     // Chromatix magenta already reaches the default target on both, so it stays
     expect(getColorTokens(dark).tokens['--color-select-on-secondary-checked-text']).toBe('#f7277a');
@@ -149,13 +152,13 @@ describe('Testing "getColorTokens" function', () => {
 
   test('Active items reach the item accent contrast against every row state', () => {
     const { tokens } = getColorTokens({ ...dark, contrast: 'high' });
-    const onSecondary = tokens['--color-item-on-secondary-active-text'];
+    const onSecondary = String(tokens['--color-item-on-secondary-active-text']);
     for (const row of ['--color-secondary-bg', '--color-item-on-secondary-hover', '--color-item-on-secondary-active']) {
-      expect(chroma.contrast(onSecondary, tokens[row])).toBeGreaterThanOrEqual(3);
+      expect(contrastRatio(onSecondary, String(tokens[row]))).toBeGreaterThanOrEqual(3);
     }
-    const onPrimary = tokens['--color-item-on-primary-active-text'];
+    const onPrimary = String(tokens['--color-item-on-primary-active-text']);
     for (const row of ['--color-primary-bg', '--color-item-on-primary-hover']) {
-      expect(chroma.contrast(onPrimary, tokens[row])).toBeGreaterThanOrEqual(3);
+      expect(contrastRatio(onPrimary, String(tokens[row]))).toBeGreaterThanOrEqual(3);
     }
     // Selected select items share the secondary colour
     expect(tokens['--color-select-on-secondary-checked-text']).toBe(onSecondary);
@@ -180,7 +183,7 @@ describe('Testing "getColorTokens" function', () => {
   test('Field focus borders reach the focus contrast for each contrast level', () => {
     const focus = (contrast: ColorTokensInput['contrast'], surface: string) => {
       const { tokens } = getColorTokens({ ...light, contrast });
-      return chroma.contrast(
+      return contrastRatio(
         String(tokens[`--color-field-on-${surface}-focus-border`]),
         String(tokens[`--color-field-on-${surface}-bg`])
       );

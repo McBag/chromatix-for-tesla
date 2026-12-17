@@ -3,7 +3,7 @@
 // ======================================================================
 
 import { forwardRef } from 'react';
-import * as RadixSelect from '@radix-ui/react-select';
+import { SelectPrimitive as RadixSelect } from 'js/components/MenuPrimitives/MenuPrimitives';
 import clsx from 'clsx';
 
 import { Icon } from 'js/components';
@@ -32,9 +32,7 @@ export const ActionSelect = ({ variant, value, options, setter, icon = 'ArrowsVe
           <span className={style.icon}>
             <Icon icon={icon} cover stroke />
           </span>
-          <span className={style.label}>
-            <RadixSelect.Value />
-          </span>
+          <span className={style.label}>{valueLabel}</span>
         </RadixSelect.Trigger>
 
         <RadixSelect.Portal>

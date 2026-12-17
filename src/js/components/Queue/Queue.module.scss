@@ -5,11 +5,6 @@
   width: 100%;
   height: 100%;
   border-left: 1px solid var(--color-secondary-border);
-
-  :global(html[data-electron-platform='lin']) &,
-  :global(html[data-electron-platform='win']) & {
-    padding-top: 30px;
-  }
 }
 
 .scrollableOuter {
@@ -25,12 +20,6 @@
   }
   @media (min-width: 1140px) {
     padding: 17px 10px 20px;
-  }
-
-  :global(html[data-electron-platform='lin']) &,
-  :global(html[data-electron-platform='win']) & {
-    // height: calc(100% - 30px);
-    padding-top: 0px;
   }
 }
 
@@ -65,7 +54,6 @@
   border-radius: 6px;
 
   @include mixins.artwork-placeholder;
-  @include mixins.electron-no-drag;
 
   &:after {
     @include mixins.artwork-border(6px);
@@ -92,7 +80,7 @@
   padding: 5px;
   border-radius: 50%;
   opacity: 0;
-  transition: all ease-in-out 0.25s;
+  transition: opacity 0.2s ease-in-out;
 
   .expandedThumb:hover & {
     opacity: 1;
@@ -239,7 +227,6 @@
 }
 
 button.label {
-  @include mixins.electron-no-drag;
   @include mixins.focus-self-outline();
 }
 

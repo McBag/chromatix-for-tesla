@@ -12,7 +12,7 @@ import { execSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import chroma from 'chroma-js';
+import { contrast as contrastRatio, luminance, mixRgb, parseColor, rgbToHex } from './colorMath';
 
 import { devThemes } from 'js/_config/devThemes';
 import { themes } from 'js/_config/themes';
@@ -115,8 +115,8 @@ const toInput = (devTheme: (typeof devThemes)[number], contrast: ColorContrast):
 
 // Composites a colour (which may carry an alpha suffix) at an extra opacity over a solid background
 const over = (background: string, color: string, opacity = 1): string => {
-  const parsed = chroma(color);
-  return chroma.mix(background, parsed.alpha(1), parsed.alpha() * opacity, 'rgb').hex();
+  const [r, g, b, a] = parseColor(color);
+  return mixRgb(background, rgbToHex(r, g, b), a * opacity);
 };
 
 // ======================================================================
@@ -458,7 +458,7 @@ const renderGroup = (group: Group, contrast: ColorContrast, ratios: Record<strin
       const cells = Object.entries(group.pairs)
         .map(([name, pair]) => {
           const { fg, bg, outline } = pair(t, opacityDisabled);
-          const ratio = Number(chroma.contrast(fg, bg).toFixed(2));
+          const ratio = Number(contrastRatio(fg, bg).toFixed(2));
           const key = ratioKey(contrast, group.title, devTheme.label, name);
           ratios[key] = ratio;
 
@@ -746,13 +746,13 @@ type GuardrailMin = number | GuardrailTarget;
 const focusMin =
   (surface: string): GuardrailTarget =>
   (t, contrast) =>
-    Math.min(focusTargets[contrast], chroma.contrast(t['--color-text'], t[`--color-field-on-${surface}-bg`]));
+    Math.min(focusTargets[contrast], contrastRatio(t['--color-text'], t[`--color-field-on-${surface}-bg`]));
 
 // A hover reaches its target, or matches its surface's border when the border is too close to the fill
 const hoverMin =
   (fill: string, border: string): GuardrailTarget =>
   (t, contrast) =>
-    Math.min(hoverTargets[contrast], chroma.contrast(t[border], t[fill]));
+    Math.min(hoverTargets[contrast], contrastRatio(t[border], t[fill]));
 
 // Core's hover reaches the hover target, or as far as core can shift towards black or white (not at all when it's
 // already there)
@@ -760,8 +760,8 @@ const coreHoverMin: GuardrailTarget = (t, contrast) => {
   const core = t['--color-core-main'];
   const hover = t['--color-core-hover'];
   if (hover === core) return 1;
-  const furthest = chroma(hover).luminance() > chroma(core).luminance() ? '#ffffff' : '#000000';
-  return Math.min(hoverTargets[contrast], chroma.contrast(core, furthest));
+  const furthest = luminance(hover) > luminance(core) ? '#ffffff' : '#000000';
+  return Math.min(hoverTargets[contrast], contrastRatio(core, furthest));
 };
 
 // Core button text reaches its target, or is the better of the background and the text colour when neither can. Higher
@@ -770,12 +770,12 @@ const coreTextMin =
   (background: string): GuardrailTarget =>
   (t, contrast) =>
     Math.min(
-      chroma.contrast(t['--color-text'], t['--color-core-main']) >= contrastLevels[contrast].coreTextContrast
+      contrastRatio(t['--color-text'], t['--color-core-main']) >= contrastLevels[contrast].coreTextContrast
         ? contrastLevels[contrast].coreTextContrast
         : contrastLevels.default.coreTextContrast,
       Math.max(
-        chroma.contrast(t[background], t['--color-core-main']),
-        chroma.contrast(t['--color-text'], t['--color-core-main'])
+        contrastRatio(t[background], t['--color-core-main']),
+        contrastRatio(t['--color-text'], t['--color-core-main'])
       )
     );
 
@@ -786,10 +786,7 @@ const shiftedCoreMin =
   (t, contrast) =>
     Math.min(
       targets[contrast],
-      Math.max(
-        chroma.contrast(t['--color-core-main'], t[background]),
-        chroma.contrast(t['--color-text'], t[background])
-      )
+      Math.max(contrastRatio(t['--color-core-main'], t[background]), contrastRatio(t['--color-text'], t[background]))
     );
 
 const guardrails: { name: string; min: GuardrailMin; fg: string; bg: string }[] = [
@@ -940,10 +937,10 @@ describe('Colour guardrails', () => {
       for (const contrast of contrasts) {
         for (const devTheme of devThemes) {
           const t = getColorTokens(toInput(devTheme, contrast)).tokens as Record<string, string>;
-          if (chroma.contrast(t['--color-text'], t['--color-primary-bg']) < limitedThemeRatio) continue;
+          if (contrastRatio(t['--color-text'], t['--color-primary-bg']) < limitedThemeRatio) continue;
 
           const min = typeof guardrail.min === 'number' ? guardrail.min : guardrail.min(t, contrast);
-          const ratio = chroma.contrast(t[guardrail.fg], t[guardrail.bg]);
+          const ratio = contrastRatio(t[guardrail.fg], t[guardrail.bg]);
           expect(ratio, `${devTheme.label} at ${contrast} contrast`).toBeGreaterThanOrEqual(min);
         }
       }
@@ -954,9 +951,9 @@ describe('Colour guardrails', () => {
     for (const contrast of contrasts) {
       for (const devTheme of devThemes) {
         const t = getColorTokens(toInput(devTheme, contrast)).tokens as Record<string, string>;
-        if (chroma.contrast(t['--color-text'], t['--color-primary-bg']) < limitedThemeRatio) continue;
+        if (contrastRatio(t['--color-text'], t['--color-primary-bg']) < limitedThemeRatio) continue;
 
-        const onCore = (color: string) => chroma.contrast(color, t['--color-core-main']);
+        const onCore = (color: string) => contrastRatio(color, t['--color-core-main']);
         const textBeatsBoth =
           onCore(t['--color-text']) > onCore(t['--color-primary-bg']) &&
           onCore(t['--color-text']) > onCore(t['--color-secondary-bg']);

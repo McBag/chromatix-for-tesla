@@ -8,10 +8,9 @@ import { useHistory, useLocation } from 'react-router-dom';
 import clsx from 'clsx';
 
 import Modals from 'js/app/Modals';
-import { Blocker, ControlBar, ElectronUI, Loading, Queue, SideBar, ToastNotification, UserMenu } from 'js/components';
+import { Blocker, ControlBar, Loading, SideBar, ToastNotification, UserMenu } from 'js/components';
 import {
   useColorTheme,
-  useElectronStatus,
   useGotRequiredData,
   useNetworkStatus,
   usePlaybackKeepAlive,
@@ -21,7 +20,7 @@ import {
   useWindowSize,
 } from 'js/hooks';
 import ErrorPage from 'js/pages/ErrorPage';
-import { getEnvironment, sendToElectron } from 'js/utils';
+import { getEnvironment } from 'js/utils';
 import { lazyWithPreload, schedulePreloadLazyComponents } from 'js/utils/lazyWithPreload';
 import BrowserRouteSwitch from 'js/app/BrowserRouteSwitch';
 import { DebugEventWatch } from 'js/debug/DebugEventWatch';
@@ -32,12 +31,27 @@ import { bootLog } from 'js/debug/bootTiming';
 // ======================================================================
 
 const FullPagePlayer = lazyWithPreload(() => import('js/components/FullPagePlayer/FullPagePlayer'));
+const Queue = lazyWithPreload(() => import('js/components/Queue/Queue'));
 
 const isLocal = import.meta.env.VITE_ENV === 'local';
 const isPreview = import.meta.env.VITE_ENV === 'preview';
 const isProduction = import.meta.env.VITE_ENV === 'production';
 
 const envData = getEnvironment();
+
+const ERROR_CONFIGS = [
+  ['errorAllUsers', 'Sorry, there was an error retrieving your available users.', 'dismissErrorAllUsers'],
+  [
+    'errorFastestConnection',
+    'Sorry, it was not possible to connect to the requested server.',
+    'dismissErrorFastestConnection',
+  ],
+  ['errorLibraries', 'Sorry, there was an error retrieving your available libraries.', 'dismissErrorLibraries'],
+  ['errorLogin', 'Sorry, there was an error logging in to your account.', 'dismissErrorLogin'],
+  ['errorServers', 'Sorry, there was an error retrieving your available servers.', 'dismissErrorServers'],
+  ['errorSwitchUser', 'Sorry, there was an error switching your user.', 'dismissErrorSwitchUser'],
+  ['errorUser', 'Sorry, there was an error retrieving your user data.', 'dismissErrorUser'],
+];
 
 // Isolated sibling component so playback state subscriptions in these hooks
 // do not re-render the entire App tree on every track change or play/pause toggle.
@@ -66,13 +80,7 @@ const AppInner = () => {
   const inited = useSelector(({ appModel }) => appModel.inited);
   const loggedIn = useSelector(({ appModel }) => appModel.loggedIn);
 
-  const errorAllUsers = useSelector(({ appModel }) => appModel.errorAllUsers);
-  const errorFastestConnection = useSelector(({ appModel }) => appModel.errorFastestConnection);
-  const errorLibraries = useSelector(({ appModel }) => appModel.errorLibraries);
-  const errorLogin = useSelector(({ appModel }) => appModel.errorLogin);
-  const errorServers = useSelector(({ appModel }) => appModel.errorServers);
-  const errorSwitchUser = useSelector(({ appModel }) => appModel.errorSwitchUser);
-  const errorUser = useSelector(({ appModel }) => appModel.errorUser);
+  const activeError = useSelector(({ appModel }) => ERROR_CONFIGS.find(([key]) => appModel[key]) || null);
 
   const themeKeyFocus = useSelector(({ sessionModel }) => sessionModel.themeKeyFocus);
   const currentUser = useSelector(({ sessionModel }) => sessionModel.currentUser);
@@ -88,7 +96,6 @@ const AppInner = () => {
   const history = useHistory();
 
   useColorTheme();
-  useElectronStatus();
   useNetworkStatus();
   useScrollRestoration();
   useStyleOptions();
@@ -123,34 +130,18 @@ const AppInner = () => {
 
   // set document title based on environment
   useEffect(() => {
-    if (isLocal) {
-      if (document.title.indexOf('(Local)') === -1) {
-        document.title = document.title + ' (Local)';
-      }
-    } else if (isPreview) {
-      if (document.title.indexOf('(Preview)') === -1) {
-        document.title = document.title + ' (Preview)';
-      }
+    if (isLocal && !document.title.includes('(Local)')) {
+      document.title += ' (Local)';
+    } else if (isPreview && !document.title.includes('(Preview)')) {
+      document.title += ' (Preview)';
     }
   }, []);
 
   // initialise on load
   useEffect(() => {
-    // send app info to electron
-    sendToElectron('any', 'app-info', {
-      version: import.meta.env.VITE_VERSION,
-    });
-
-    // add web environment data attributes to html
     document.documentElement.setAttribute('data-env', envData.webEnvId);
     document.documentElement.setAttribute('data-browser', envData.browserName);
     document.documentElement.setAttribute('data-os', envData.osName);
-
-    // add electron environment data attributes to html
-    if (envData.isElectron) {
-      document.documentElement.setAttribute('data-is-electron', true);
-      document.documentElement.setAttribute('data-electron-platform', envData.electronPlatformId);
-    }
 
     // save history for reference within models
     dispatch.appModel.init({
@@ -160,205 +151,72 @@ const AppInner = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // toggle logged-in data attribute on html
   useEffect(() => {
     document.documentElement.setAttribute('data-logged-in', loggedIn);
   }, [loggedIn]);
 
-  // toggle light mode data attribute on html
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', isLightTheme ? 'light' : 'dark');
   }, [isLightTheme]);
 
-  // toggle accessibility focus data attribute on html
   useEffect(() => {
     document.documentElement.setAttribute('data-access-focus', themeKeyFocus);
   }, [themeKeyFocus]);
 
-  // toggle scrollbar preference data attributes on html (Windows and Linux only)
   useEffect(() => {
     if (envData.osName !== 'Linux' && envData.osName !== 'Windows') return;
     document.documentElement.setAttribute('data-scrollbars-custom', winCustomScrollbars);
     document.documentElement.setAttribute('data-scrollbars-autohide', winAutoHideScrollbars);
   }, [winCustomScrollbars, winAutoHideScrollbars]);
 
-  // error pages
-  if (errorAllUsers) {
+  if (activeError) {
+    const [, message, dismissAction] = activeError;
     return (
       <div className="wrap">
-        {envData.isElectron && <ElectronUI />}
         <ErrorPage
           title="Oops!"
           body={
             <>
-              Sorry, there was an error retrieving your available users.
+              {message}
               <br />
               <br />
               Please try again.
             </>
           }
           buttonText="Ok"
-          buttonClick={dispatch.appModel.dismissErrorAllUsers}
-        />
-        {loggedIn && <UserMenu withoutLibrary />}
-      </div>
-    );
-  } else if (errorFastestConnection) {
-    return (
-      <div className="wrap">
-        {envData.isElectron && <ElectronUI />}
-        <ErrorPage
-          title="Oops!"
-          body={
-            <>
-              Sorry, it was not possible to connect to the requested server.
-              <br />
-              <br />
-              Please try again.
-            </>
-          }
-          buttonText="Ok"
-          buttonClick={dispatch.appModel.dismissErrorFastestConnection}
-        />
-        {loggedIn && <UserMenu withoutLibrary />}
-      </div>
-    );
-  } else if (errorLibraries) {
-    return (
-      <div className="wrap">
-        {envData.isElectron && <ElectronUI />}
-        <ErrorPage
-          title="Oops!"
-          body={
-            <>
-              Sorry, there was an error retrieving your available libraries.
-              <br />
-              <br />
-              Please try again.
-            </>
-          }
-          buttonText="Ok"
-          buttonClick={dispatch.appModel.dismissErrorLibraries}
-        />
-        {loggedIn && <UserMenu withoutLibrary />}
-      </div>
-    );
-  } else if (errorLogin) {
-    return (
-      <div className="wrap">
-        {envData.isElectron && <ElectronUI />}
-        <ErrorPage
-          title="Oops!"
-          body={
-            <>
-              Sorry, there was an error logging in to your account.
-              <br />
-              <br />
-              Please try again.
-            </>
-          }
-          buttonText="Ok"
-          buttonClick={dispatch.appModel.dismissErrorLogin}
-        />
-        {loggedIn && <UserMenu withoutLibrary />}
-      </div>
-    );
-  } else if (errorServers) {
-    return (
-      <div className="wrap">
-        {envData.isElectron && <ElectronUI />}
-        <ErrorPage
-          title="Oops!"
-          body={
-            <>
-              Sorry, there was an error retrieving your available servers.
-              <br />
-              <br />
-              Please try again.
-            </>
-          }
-          buttonText="Ok"
-          buttonClick={dispatch.appModel.dismissErrorServers}
-        />
-        {loggedIn && <UserMenu withoutLibrary />}
-      </div>
-    );
-  } else if (errorSwitchUser) {
-    return (
-      <div className="wrap">
-        {envData.isElectron && <ElectronUI />}
-        <ErrorPage
-          title="Oops!"
-          body={
-            <>
-              Sorry, there was an error switching your user.
-              <br />
-              <br />
-              Please try again.
-            </>
-          }
-          buttonText="Ok"
-          buttonClick={dispatch.appModel.dismissErrorSwitchUser}
-        />
-        {loggedIn && <UserMenu withoutLibrary />}
-      </div>
-    );
-  } else if (errorUser) {
-    return (
-      <div className="wrap">
-        {envData.isElectron && <ElectronUI />}
-        <ErrorPage
-          title="Oops!"
-          body={
-            <>
-              Sorry, there was an error retrieving your user data.
-              <br />
-              <br />
-              Please try again.
-            </>
-          }
-          buttonText="Ok"
-          buttonClick={dispatch.appModel.dismissErrorUser}
+          buttonClick={dispatch.appModel[dismissAction]}
         />
         {loggedIn && <UserMenu withoutLibrary />}
       </div>
     );
   }
 
-  // loading
-  else if (!inited || (loggedIn && !gotRequiredData)) {
+  if (!inited || (loggedIn && !gotRequiredData)) {
     return (
       <div className="wrap">
-        {envData.isElectron && <ElectronUI />}
         <div className="loading"></div>
       </div>
     );
   }
 
-  // logged out
-  else if (!loggedIn) {
+  if (!loggedIn) {
     return (
       <div className="wrap wrap--home">
-        {envData.isElectron && <ElectronUI />}
         <BrowserRouteSwitch />
       </div>
     );
   }
 
-  // logged in
-  else {
-    if (!currentUser || !currentServer || !currentLibrary) {
-      return (
-        <div className="wrap">
-          {envData.isElectron && <ElectronUI />}
-          <BrowserRouteSwitch />
-          <UserMenu />
-        </div>
-      );
-    } else {
-      return <AppMain />;
-    }
+  if (!currentUser || !currentServer || !currentLibrary) {
+    return (
+      <div className="wrap">
+        <BrowserRouteSwitch />
+        <UserMenu />
+      </div>
+    );
   }
+
+  return <AppMain />;
 };
 
 const breakPoints = [540, 620, 680, 800, 860, 920, 980, 1100, 1220];
@@ -405,21 +263,13 @@ const AppMain = memo(() => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [windowWidth, queueIsVisible, fullPageMode]);
 
-  // Store current breakpoint (this theoretically won't run until after the HTML has re-rendered, which is essential)
   useEffect(() => {
     dispatch.appModel.setAppState({
       contentBreakpoint,
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [contentBreakpoint]);
-
-  // Store current content width
-  useEffect(() => {
-    dispatch.appModel.setAppState({
       contentWidth,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [contentWidth]);
+  }, [contentBreakpoint, contentWidth]);
 
   return (
     <div
@@ -430,8 +280,6 @@ const AppMain = memo(() => {
         }
       }}
     >
-      {envData.isElectron && <ElectronUI />}
-
       <DebugEventWatch />
 
       {fullPageMode && (
@@ -449,12 +297,14 @@ const AppMain = memo(() => {
             <ControlBar />
           </section>
           <main ref={contentRef} id="content" className={clsx('layout-content', contentContainerClass)}>
-            {envData.electronPlatformId !== 'lin' && envData.electronPlatformId !== 'win' && <UserMenu />}
+            <UserMenu />
             <BrowserRouteSwitch />
           </main>
           {queueIsVisible && (
             <aside className="layout-rightbar" aria-label="Queue">
-              <Queue />
+              <Suspense fallback={null}>
+                <Queue />
+              </Suspense>
             </aside>
           )}
         </div>
@@ -466,9 +316,5 @@ const AppMain = memo(() => {
     </div>
   );
 });
-
-// ======================================================================
-// EXPORT
-// ======================================================================
 
 export default App;

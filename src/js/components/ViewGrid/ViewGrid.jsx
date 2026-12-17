@@ -19,7 +19,7 @@ import {
   Icon,
   StarRating,
 } from 'js/components';
-import { useScrollToTrack, useScrollToVirtualTrack, useTagImage, useWindowSize } from 'js/hooks';
+import { useScrollToTrack, useScrollToVirtualTrack, useWindowSize } from 'js/hooks';
 import { durationToStringMed, formatReleaseYear } from 'js/utils';
 import platformFeatures from 'js/_config/platformFeatures';
 
@@ -195,6 +195,9 @@ const ListBodyStatic = ({
         return acc;
       }, []);
 
+  const currentLibraryId = useSelector(({ sessionModel }) => sessionModel.currentLibrary?.libraryId);
+  const optionCircularArtistImages = useSelector(({ sessionModel }) => sessionModel.optionCircularArtistImages);
+
   return (
     <div id="scrollable" className={clsx(style.scrollableOuter, style.scrollableOuterStatic)}>
       <div id="scrollable-inner" className={style.scrollableInner}>
@@ -231,6 +234,8 @@ const ListBodyStatic = ({
                 isCurrentlyLoaded={isCurrentlyLoaded(variant, entryKey)}
                 isCurrentlyPlaying={playerPlaying}
                 entryIndex={entryIndex}
+                currentLibraryId={currentLibraryId}
+                optionCircularArtistImages={optionCircularArtistImages}
                 {...entry}
               />
             );
@@ -279,6 +284,8 @@ const ListBodyVirtual = ({
 
   const contentWidth = useSelector(({ appModel }) => appModel.contentWidth);
   const contentBreakpoint = useSelector(({ appModel }) => appModel.contentBreakpoint);
+  const currentLibraryId = useSelector(({ sessionModel }) => sessionModel.currentLibrary?.libraryId);
+  const optionCircularArtistImages = useSelector(({ sessionModel }) => sessionModel.optionCircularArtistImages);
 
   const initialDimensions = useMemo(
     () => {
@@ -493,6 +500,8 @@ const ListBodyVirtual = ({
                   iconImage={iconImage}
                   folderId={folderId}
                   playingOrder={playingOrder}
+                  currentLibraryId={currentLibraryId}
+                  optionCircularArtistImages={optionCircularArtistImages}
                   sortKey={sortKey}
                   showArtist={showArtist}
                   showDuration={showDuration}
@@ -666,10 +675,11 @@ const ListEntry = React.memo(
     isCurrentlyLoaded,
     isCurrentlyPlaying,
     entryIndex,
+    currentLibraryId,
+    optionCircularArtistImages,
   }) => {
     const history = useHistory();
     const dispatch = useDispatch();
-    const currentLibraryId = useSelector(({ sessionModel }) => sessionModel.currentLibrary?.libraryId);
 
     const resolvedArtistLink =
       artistLink || (artistId && currentLibraryId ? `/libraries/${currentLibraryId}/artists/${artistId}` : null);
@@ -681,8 +691,6 @@ const ListEntry = React.memo(
         : variant === 'artists' && artistId && currentLibraryId
           ? `/libraries/${currentLibraryId}/artists/${artistId}`
           : null);
-
-    const optionCircularArtistImages = useSelector(({ sessionModel }) => sessionModel.optionCircularArtistImages);
 
     // Play button handler
     const handlePlay = useCallback(
@@ -804,9 +812,6 @@ const ListEntry = React.memo(
 
     const isCircle = isArtist && optionCircularArtistImages;
 
-    // Tag image thumbnails
-    const [tagImageSrc, handleTagImageError] = useTagImage(title, isIconCard && variant !== 'folders');
-
     const card = (
       <div
         id={variant === 'folders' && trackId ? trackId : null}
@@ -834,20 +839,8 @@ const ListEntry = React.memo(
             {/* Artwork */}
             <ArtworkImage src={thumbSm} alt={title} loading="lazy" decoding="async" />
 
-            {/* Tag image */}
-            {tagImageSrc && (
-              <img
-                src={tagImageSrc}
-                alt={title}
-                draggable="false"
-                loading="lazy"
-                decoding="async"
-                onError={handleTagImageError}
-              />
-            )}
-
             {/* Icon */}
-            {isIconCard && !tagImageSrc && (
+            {isIconCard && (
               <div className={style.icon}>
                 <Icon icon={iconImage} cover stroke strokeWidth={1.6} />
               </div>

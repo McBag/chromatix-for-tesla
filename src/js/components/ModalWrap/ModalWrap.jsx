@@ -1,18 +1,10 @@
-// ======================================================================
-// IMPORTS
-// ======================================================================
-
-import { useLayoutEffect, useRef, useState } from 'react';
-import * as Dialog from '@radix-ui/react-dialog';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import clsx from 'clsx';
 
 import { useWindowSize } from 'js/hooks';
 
 import style from './ModalWrap.module.scss';
-
-// ======================================================================
-// RENDER
-// ======================================================================
 
 export const ModalWrap = ({ children, close, open = true }) => {
   const modalRef = useRef(null);
@@ -26,25 +18,37 @@ export const ModalWrap = ({ children, close, open = true }) => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [windowWidth, windowHeight]);
 
-  return (
-    <Dialog.Root open={open} onOpenChange={(isOpen) => !isOpen && close()}>
-      <Dialog.Portal>
-        <Dialog.Overlay className={style.blackout} />
-        <Dialog.Content
-          className={clsx(style.center, { [style.centerWithOverflow]: hasOverflow })}
-          onPointerDownOutside={close}
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        close?.();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [open, close]);
+
+  if (!open) return null;
+
+  return createPortal(
+    <div className={style.wrap} role="dialog" aria-modal="true">
+      <div className={style.blackout} onClick={close} />
+      <div className={clsx(style.center, { [style.centerWithOverflow]: hasOverflow })}>
+        <div
+          ref={modalRef}
+          className={style.overflow}
+          onClick={(event) => {
+            if (event.target === event.currentTarget) close?.();
+          }}
         >
-          <div ref={modalRef} className={style.overflow}>
-            {children}
-          </div>
-        </Dialog.Content>
-      </Dialog.Portal>
-    </Dialog.Root>
+          {children}
+        </div>
+      </div>
+    </div>,
+    document.body
   );
 };
-
-// ======================================================================
-// EXPORT
-// ======================================================================
 
 export default ModalWrap;

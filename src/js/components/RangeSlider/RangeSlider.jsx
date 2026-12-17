@@ -3,10 +3,27 @@
 // ======================================================================
 
 import { useEffect, useRef } from 'react';
-import debounce from 'lodash/debounce';
 import clsx from 'clsx';
 
 import style from './RangeSlider.module.scss';
+
+const debounce = (fn, wait) => {
+  let timer = null;
+  const wrapped = (...args) => {
+    if (timer !== null) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      fn(...args);
+    }, wait);
+  };
+  wrapped.cancel = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+  return wrapped;
+};
 
 // ======================================================================
 // COMPONENT

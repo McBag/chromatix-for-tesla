@@ -3,7 +3,6 @@
 // ======================================================================
 
 import { init } from '@rematch/core';
-import sha3 from 'crypto-js/sha3';
 
 import { appModel } from 'js/store/models.app';
 import { dialogModel } from 'js/store/models.dialog';
@@ -11,6 +10,7 @@ import { persistentModel } from 'js/store/models.persistent';
 import { playerModel } from 'js/store/models.player';
 import { sessionModel } from 'js/store/models.session';
 import config from 'js/_config/config';
+import { keccak224 } from 'js/utils/crypto';
 
 // ======================================================================
 // TYPES
@@ -83,32 +83,43 @@ if (typeof document !== 'undefined') {
 
 // actually save the data
 
+let lastPersistentRef: unknown = null;
+let lastSessionRef: unknown = null;
 let persistentString: string | null = null;
 let sessionString: string | null = null;
+let cachedSessionUserId: string | number | null = null;
+let cachedSessionKey: string | null = null;
+
+const getSessionKey = (userId: string | number): string => {
+  if (cachedSessionUserId === userId && cachedSessionKey) return cachedSessionKey;
+  cachedSessionUserId = userId;
+  cachedSessionKey = config.storageSessionKey + '-' + keccak224('music' + userId);
+  return cachedSessionKey;
+};
 
 const savePersistentData = (): void => {
-  const newPersistentString = JSON.stringify(store.getState().persistentModel);
+  const current = store.getState().persistentModel;
+  if (current === lastPersistentRef) return;
+  lastPersistentRef = current;
+  const newPersistentString = JSON.stringify(current);
   if (newPersistentString !== persistentString) {
-    // console.log('%cSAVE PERSISTENT DATA', 'color:#1fb800');
     persistentString = newPersistentString;
     localStorage.setItem(config.storagePersistentKey, persistentString);
   }
 };
 
 const saveSessionData = (): void => {
-  const loggedIn = store.getState().appModel.loggedIn;
-  if (loggedIn) {
-    const userId = store.getState().appModel.currentAccount?.userId;
-    if (userId) {
-      const newSessionString = JSON.stringify(store.getState().sessionModel);
-      if (newSessionString !== sessionString) {
-        // console.log('%cSAVE SESSION DATA', 'color:#1fb800');
-        sessionString = newSessionString;
-        const userHash = sha3('music' + userId, { outputLength: 224 }).toString();
-        const sessionKey = config.storageSessionKey + '-' + userHash;
-        localStorage.setItem(sessionKey, sessionString);
-      }
-    }
+  const state = store.getState();
+  if (!state.appModel.loggedIn) return;
+  const userId = state.appModel.currentAccount?.userId;
+  if (!userId) return;
+  const current = state.sessionModel;
+  if (current === lastSessionRef && cachedSessionUserId === userId) return;
+  lastSessionRef = current;
+  const newSessionString = JSON.stringify(current);
+  if (newSessionString !== sessionString) {
+    sessionString = newSessionString;
+    localStorage.setItem(getSessionKey(userId), sessionString);
   }
 };
 

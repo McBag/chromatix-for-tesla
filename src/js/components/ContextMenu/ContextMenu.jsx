@@ -2,7 +2,7 @@
 // IMPORTS
 // ======================================================================
 
-import * as RadixMenu from '@radix-ui/react-context-menu';
+import { ContextMenuPrimitive as RadixMenu } from 'js/components/MenuPrimitives/MenuPrimitives';
 import clsx from 'clsx';
 
 import { MenuEntry } from 'js/components';

@@ -2,8 +2,6 @@ import { useEffect } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { useHistory } from 'react-router-dom';
 
-import { analyticsEvent } from 'js/utils';
-
 interface NavigationHistory {
   canGoBack: boolean;
   canGoForward: boolean;
@@ -31,14 +29,12 @@ const useNavigationHistory = (): NavigationHistory => {
   const goBack = (): void => {
     if (canGoBack) {
       history.goBack();
-      analyticsEvent('Navigate Backwards');
     }
   };
 
   const goForward = (): void => {
     if (canGoForward) {
       history.goForward();
-      analyticsEvent('Navigate Forwards');
     }
   };
 

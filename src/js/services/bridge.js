@@ -2,9 +2,9 @@
 // IMPORTS
 // ======================================================================
 
-import * as jellyTools from 'js/services/jellyTools';
 import * as plexTools from 'js/services/plexTools';
-import { analyticsEvent, getLocalStorage } from 'js/utils';
+import { getLocalStorage } from 'js/utils';
+import { stripBasePath } from 'js/utils/basePath';
 import { dlog } from 'js/debug/audioDebug';
 import { bootLog, resetBootClock } from 'js/debug/bootTiming';
 import {
@@ -28,14 +28,26 @@ import store from 'js/store/store';
 // ======================================================================
 
 const serviceTools = {
-  jellyfin: jellyTools,
+  jellyfin: null,
   plex: plexTools,
 };
 
+let jellyToolsPromise = null;
+const loadJellyTools = () => {
+  if (serviceTools.jellyfin) return Promise.resolve(serviceTools.jellyfin);
+  if (!jellyToolsPromise) {
+    jellyToolsPromise = import('js/services/jellyTools').then((mod) => {
+      serviceTools.jellyfin = mod;
+      return mod;
+    });
+  }
+  return jellyToolsPromise;
+};
+
+const getServiceTools = (service) => (service === 'jellyfin' ? loadJellyTools() : Promise.resolve(plexTools));
+
 const storageServiceKey = config.storageServiceKey;
 const storageTokenKey = config.storageTokenKey;
-
-const isLocal = import.meta.env.VITE_ENV === 'local';
 
 // [NOTE] this is a temporary flag just in case this change
 // causes any issues and needs to be reverted
@@ -84,7 +96,7 @@ export const resetBridgeBootStateForTest = () => {
 
 const detectStartupPrefetchKind = () => {
   if (typeof window === 'undefined') return 'artists';
-  const path = window.location.pathname.replace(/^\/debug(?=\/|$)/, '') || '/';
+  const path = stripBasePath(window.location.pathname);
   if (path === '/' || path === '/login-jellyfin' || /^\/libraries\/[^/]+(?:\/artists)?\/?$/.test(path)) {
     return 'artists';
   }
@@ -106,7 +118,7 @@ export const abortAllRequests = () => {
     clearTimeout(tagItemsTimeouts[i]);
   }
   lastStartupPrefetch = { kind: null, libraryId: null, at: 0 };
-  jellyTools.abortAllRequests();
+  serviceTools.jellyfin?.abortAllRequests();
   plexTools.abortAllRequests();
 };
 
@@ -147,11 +159,9 @@ export const init = () => {
               ].includes(error.code)
             ) {
               console.error(error);
-              analyticsEvent('Error / Init / ' + error.code);
             }
           } else {
             console.error(error);
-            analyticsEvent('Error / Init / Unknown Error');
           }
         });
     });
@@ -167,7 +177,6 @@ const checkIfLoggedIn = () => {
       if (!service) {
         service = 'plex';
       }
-      analyticsEvent(toUpperFirst(service) + ' / Logged In');
       resolve({ service });
     } else {
       reject({
@@ -191,16 +200,14 @@ Jellyfin login is API based and does not redirect you away.
 export const jellyLogin = (values) => {
   console.log('%c--- bridge - jellyLogin ---', 'color:#f9743b;');
   return new Promise((resolve, reject) => {
-    jellyTools
-      .login(values)
+    loadJellyTools()
+      .then((jelly) => jelly.login(values))
       .then((_response) => {
-        analyticsEvent('Jellyfin / Logged In');
         mirrorJellyfinToken();
         getUserInfo('jellyfin');
       })
       .catch((error) => {
         console.error(error);
-        analyticsEvent('Jellyfin / Error / Login');
         reject(error);
       });
   });
@@ -222,12 +229,10 @@ export const plexLogin = () => {
     .login()
     .then((_response) => {
       // [NOTE] this isn't normally reached as Plex login redirects you away
-      analyticsEvent('Plex / Logged In');
     })
     .catch((error) => {
       console.error(error);
       store.dispatch.appModel.setAppState({ errorLogin: true });
-      analyticsEvent('Plex / Error / Login');
     });
 };
 
@@ -238,7 +243,6 @@ export const plexLogin = () => {
 export const completePlexLogin = () => {
   console.log('%c--- bridge - completePlexLogin ---', 'color:#f9743b;');
   dlog('AUTH login complete -> loading account');
-  analyticsEvent('Plex / Logged In');
   getUserInfo('plex');
 };
 
@@ -261,14 +265,9 @@ export const logout = () => {
   abortAllRequests();
   resetBootState();
   clearLastConnection();
-  jellyTools.logout();
+  serviceTools.jellyfin?.logout();
   plexTools.logout();
   store.dispatch.appModel.setLoggedOut();
-  if (currentService) {
-    analyticsEvent(toUpperFirst(currentService) + ' / Logout');
-  } else {
-    analyticsEvent('Logout (could not get user info)');
-  }
 };
 
 // ======================================================================
@@ -485,10 +484,8 @@ const startPlexFastServerConnect = async (gen, cachedUser, cachedServer, cachedL
     console.error(error);
     if (failedStage === 'connection') {
       store.dispatch.appModel.setAppState({ errorFastestConnection: true });
-      analyticsEvent('Plex / Error / Get Fastest Server Connection');
     } else {
       store.dispatch.appModel.setAppState({ errorLibraries: true });
-      analyticsEvent('Plex / Error / Get All Libraries');
     }
   }
 };
@@ -566,8 +563,8 @@ export const getUserInfo = (service) => {
     startPlexParallelBoot(gen);
   }
 
-  serviceTools[service]
-    .getUserInfo()
+  getServiceTools(service)
+    .then((tools) => tools.getUserInfo())
     .then((response) => {
       if (bootGeneration !== gen) return;
       userInfoRetryCount = 0;
@@ -592,7 +589,6 @@ export const getUserInfo = (service) => {
     .catch(async (error) => {
       if (bootGeneration !== gen) return;
       console.error(error);
-      analyticsEvent(toUpperFirst(service) + ' / Error / Get User Info');
       if (service !== 'plex') {
         logout();
         return;
@@ -641,7 +637,6 @@ export const getAllUsers = (service) => {
       .catch((error) => {
         if (bootGeneration !== gen) return;
         console.error(error);
-        analyticsEvent(toUpperFirst(service) + ' / Error / Get All Users');
         if (fastBootServerReady) {
           dlog('BOOT allUsers bg failed (ignored; server ready)');
           return;
@@ -674,7 +669,6 @@ const runSwitchUser = ({ uuid, pin }) => {
       if (bootGeneration !== gen) return;
       bootSwitchUserUuid = null;
       console.error(error);
-      analyticsEvent(toUpperFirst(currentService) + ' / Error / Switch User');
       if (fastBootServerReady) {
         dlog('BOOT switchUser bg failed (ignored; server ready)');
         return;
@@ -730,7 +724,6 @@ export const getAllServers = () => {
           if (bootGeneration !== gen) return;
           bootServersSettled = true;
           console.error(error);
-          analyticsEvent(toUpperFirst(currentService) + ' / Error / Get All Servers');
           if (fastBootServerReady) {
             dlog('BOOT allServers bg failed (ignored; server ready)');
             return;
@@ -766,7 +759,6 @@ const getBestConnection = async (currentServer, currentService, currentAccount) 
   } catch (error) {
     console.error(error);
     store.dispatch.appModel.setAppState({ errorFastestConnection: true });
-    analyticsEvent(toUpperFirst(currentService) + ' / Error / Get Fastest Server Connection');
     throw error;
   }
   return serverBaseUrl;
@@ -822,7 +814,6 @@ export const getAllLibraries = async () => {
             if (bootGeneration !== gen) return;
             console.error(error);
             store.dispatch.appModel.setAppState({ errorLibraries: true });
-            analyticsEvent(toUpperFirst(currentService) + ' / Error / Get All Libraries');
           })
           .finally(() => {
             getUserLibrariesRunning = false;
@@ -875,7 +866,6 @@ export const getAllArtists = () => {
         })
         .catch((error) => {
           console.error(error);
-          analyticsEvent(toUpperFirst(currentService) + ' / Error / Get All Artists');
         })
         .finally(() => {
           getAllArtistsRunning = false;
@@ -917,7 +907,6 @@ export const getAllAlbumArtists = () => {
         })
         .catch((error) => {
           console.error(error);
-          analyticsEvent(toUpperFirst(currentService) + ' / Error / Get All Album Artists');
         })
         .finally(() => {
           getAllAlbumArtistsRunning = false;
@@ -963,7 +952,6 @@ export const getArtistDetails = (libraryId, artistId) => {
           if (error?.error?.status === 400 || error?.error?.status === 404) {
             store.dispatch.appModel.storeArtist404({ artistId });
           }
-          analyticsEvent(toUpperFirst(currentService) + ' / Error / Get Artist Details');
         });
     });
   }
@@ -1008,7 +996,6 @@ export const getAlbumArtistDetails = (libraryId, artistId) => {
           if (error?.error?.status === 400 || error?.error?.status === 404) {
             store.dispatch.appModel.storeAlbumArtist404({ artistId });
           }
-          analyticsEvent(toUpperFirst(currentService) + ' / Error / Get Album Artist Details');
         });
     });
   }
@@ -1048,7 +1035,6 @@ export const getAllArtistAlbums = (libraryId, artistId) => {
         })
         .catch((error) => {
           console.error(error);
-          analyticsEvent(toUpperFirst(currentService) + ' / Error / Get Artist Albums');
         });
     });
   }
@@ -1086,7 +1072,6 @@ export const getAllArtistRelatedAlbums = (libraryId, artistId) => {
         })
         .catch((error) => {
           console.error(error);
-          analyticsEvent(toUpperFirst(currentService) + ' / Error / Get Artist Related Albums');
         });
     });
   }
@@ -1132,7 +1117,6 @@ export const getAllArtistAppearanceAlbums = (libraryId, artistId, artistName) =>
         })
         .catch((error) => {
           console.error(error);
-          analyticsEvent(toUpperFirst(currentService) + ' / Error / Get Artist Appearance Albums');
         });
     });
   }
@@ -1177,7 +1161,6 @@ export const getAllArtistTracks = (libraryId, artistId, artistName) => {
         })
         .catch((error) => {
           console.error(error);
-          analyticsEvent(toUpperFirst(currentService) + ' / Error / Get Artist Tracks');
         });
     });
   }
@@ -1226,7 +1209,6 @@ export const getAllAlbums = () => {
         })
         .catch((error) => {
           console.error(error);
-          analyticsEvent(toUpperFirst(currentService) + ' / Error / Get All Albums');
         })
         .finally(() => {
           getAllAlbumsRunning = false;
@@ -1273,7 +1255,6 @@ export const getAlbumDetails = (libraryId, albumId, callback) => {
           if (error?.error?.status === 400 || error?.error?.status === 404) {
             store.dispatch.appModel.storeAlbum404({ albumId });
           }
-          analyticsEvent(toUpperFirst(currentService) + ' / Error / Get Album Details');
         });
     });
   }
@@ -1313,7 +1294,6 @@ export const getAlbumTracks = (libraryId, albumId) => {
         })
         .catch((error) => {
           console.error(error);
-          analyticsEvent(toUpperFirst(currentService) + ' / Error / Get Album Tracks');
         });
     });
   }
@@ -1355,7 +1335,6 @@ export const getFolderItems = (folderId) => {
           if (error?.error?.status === 400 || error?.error?.status === 404) {
             store.dispatch.appModel.storeFolder404({ libraryId, folderId });
           }
-          analyticsEvent(toUpperFirst(currentService) + ' / Error / Get Folder Items');
         });
     });
   }
@@ -1397,7 +1376,6 @@ export const getAllPlaylists = () => {
         })
         .catch((error) => {
           console.error(error);
-          analyticsEvent(toUpperFirst(currentService) + ' / Error / Get All Playlists');
         })
         .finally(() => {
           getAllPlaylistsRunning = false;
@@ -1448,7 +1426,6 @@ export const getPlaylistDetails = (libraryId, playlistId) => {
           if (error?.error?.status === 400 || error?.error?.status === 404) {
             store.dispatch.appModel.storePlaylist404({ playlistId });
           }
-          analyticsEvent(toUpperFirst(currentService) + ' / Error / Get Playlist Details');
         });
     });
   }
@@ -1486,7 +1463,6 @@ export const getPlaylistTracks = (libraryId, playlistId) => {
         })
         .catch((error) => {
           console.error(error);
-          analyticsEvent(toUpperFirst(currentService) + ' / Error / Get Playlist Tracks');
         });
     });
   }
@@ -1507,7 +1483,6 @@ export const createPlaylist = ({ title, itemIds, navigate = true }) => {
   return serviceTools[currentService]
     .createPlaylist({ accessToken, libraryId, serverId, serverBaseUrl, title, userId, itemIds })
     .then(async (response) => {
-      analyticsEvent(toUpperFirst(currentService) + ' / Create Playlist');
       // refresh data
       await getAllPlaylists();
       const newPlaylistId = currentService === 'jellyfin' ? response.Id : response.ratingKey;
@@ -1519,7 +1494,6 @@ export const createPlaylist = ({ title, itemIds, navigate = true }) => {
     })
     .catch((error) => {
       console.error(error);
-      analyticsEvent(toUpperFirst(currentService) + ' / Error / Create Playlist');
       throw error;
     });
 };
@@ -1537,13 +1511,11 @@ export const editPlaylist = ({ playlistId, title }) => {
   return serviceTools[currentService]
     .editPlaylist({ accessToken, serverBaseUrl, playlistId, title })
     .then(async () => {
-      analyticsEvent(toUpperFirst(currentService) + ' / Edit Playlist');
       // refresh data
       await Promise.all([getAllPlaylists(), getPlaylistDetails(libraryId, playlistId)]);
     })
     .catch((error) => {
       console.error(error);
-      analyticsEvent(toUpperFirst(currentService) + ' / Error / Edit Playlist');
       throw error;
     });
 };
@@ -1561,7 +1533,6 @@ export const deletePlaylist = ({ playlistId }) => {
   return serviceTools[currentService]
     .deletePlaylist({ accessToken, serverBaseUrl, playlistId })
     .then(async () => {
-      analyticsEvent(toUpperFirst(currentService) + ' / Delete Playlist');
       // refresh data
       await getAllPlaylists();
       // navigate to playlists page
@@ -1569,7 +1540,6 @@ export const deletePlaylist = ({ playlistId }) => {
     })
     .catch((error) => {
       console.error(error);
-      analyticsEvent(toUpperFirst(currentService) + ' / Error / Delete Playlist');
       throw error;
     });
 };
@@ -1589,7 +1559,6 @@ export const addTracksToPlaylist = ({ playlistId, trackIds }) => {
   return serviceTools[currentService]
     .addTracksToPlaylist({ accessToken, serverBaseUrl, playlistId, serverId, trackIds, userId })
     .then(() => {
-      analyticsEvent(toUpperFirst(currentService) + ' / Add Track To Playlist');
       // refresh the playlist
       store.dispatch.appModel.incrementPlaylistEditCount(playlistId);
       getPlaylistDetails(libraryId, playlistId);
@@ -1597,7 +1566,6 @@ export const addTracksToPlaylist = ({ playlistId, trackIds }) => {
     })
     .catch((error) => {
       console.error(error);
-      analyticsEvent(toUpperFirst(currentService) + ' / Error / Add Track To Playlist');
     });
 };
 
@@ -1614,7 +1582,6 @@ export const removeTrackFromPlaylist = ({ playlistId, playlistItemId }) => {
   return serviceTools[currentService]
     .removeTrackFromPlaylist({ accessToken, serverBaseUrl, playlistId, playlistItemId })
     .then(() => {
-      analyticsEvent(toUpperFirst(currentService) + ' / Remove Track From Playlist');
       // refresh the playlist
       store.dispatch.appModel.incrementPlaylistEditCount(playlistId);
       getPlaylistDetails(libraryId, playlistId);
@@ -1622,7 +1589,6 @@ export const removeTrackFromPlaylist = ({ playlistId, playlistItemId }) => {
     })
     .catch((error) => {
       console.error(error);
-      analyticsEvent(toUpperFirst(currentService) + ' / Error / Remove Track From Playlist');
     });
 };
 
@@ -1639,7 +1605,6 @@ export const removeTracksFromPlaylist = ({ playlistId, playlistItemIds }) => {
   return serviceTools[currentService]
     .removeTracksFromPlaylist({ accessToken, serverBaseUrl, playlistId, playlistItemIds })
     .then(() => {
-      analyticsEvent(toUpperFirst(currentService) + ' / Remove Tracks From Playlist');
       // refresh the playlist
       store.dispatch.appModel.incrementPlaylistEditCount(playlistId);
       getPlaylistDetails(libraryId, playlistId);
@@ -1647,7 +1612,6 @@ export const removeTracksFromPlaylist = ({ playlistId, playlistItemIds }) => {
     })
     .catch((error) => {
       console.error(error);
-      analyticsEvent(toUpperFirst(currentService) + ' / Error / Remove Tracks From Playlist');
     });
 };
 
@@ -1676,13 +1640,11 @@ export const movePlaylistItem = ({ playlistId, playlistItemId, afterPlaylistItem
       orderedPlaylistItemIds,
     })
     .then(async () => {
-      analyticsEvent(toUpperFirst(currentService) + ' / Move Playlist Item');
       // refresh the playlist
       await getPlaylistTracks(libraryId, playlistId);
     })
     .catch((error) => {
       console.error(error);
-      analyticsEvent(toUpperFirst(currentService) + ' / Error / Move Playlist Item');
       throw error;
     });
 };
@@ -1741,7 +1703,6 @@ export const getAllCollections = () => {
         })
         .catch((error) => {
           console.error(error);
-          analyticsEvent(toUpperFirst(currentService) + ' / Error / Get All Collections');
         })
         .finally(() => {
           getAllCollectionsRunning = false;
@@ -1802,7 +1763,6 @@ export const getCollectionItems = (libraryId, collectionId, typeKey) => {
           if (error?.error?.status === 400 || error?.error?.status === 404) {
             store.dispatch.appModel[`store${typeKey}Collection404`]({ collectionId });
           }
-          analyticsEvent(toUpperFirst(currentService) + ' / Error / Get Collection Items');
         });
     });
   }
@@ -1822,13 +1782,11 @@ export const createCollection = ({ title, type, itemIds }) => {
   return serviceTools[currentService]
     .createCollection({ accessToken, libraryId, serverId, serverBaseUrl, title, type, itemIds })
     .then(async () => {
-      analyticsEvent(toUpperFirst(currentService) + ' / Create Collection');
       // refresh data
       await getAllCollections();
     })
     .catch((error) => {
       console.error(error);
-      analyticsEvent(toUpperFirst(currentService) + ' / Error / Create Collection');
       throw error;
     });
 };
@@ -1845,13 +1803,11 @@ export const editCollection = ({ collectionId, title, sortTitle }) => {
   return serviceTools[currentService]
     .editCollection({ accessToken, serverBaseUrl, collectionId, title, sortTitle })
     .then(async () => {
-      analyticsEvent(toUpperFirst(currentService) + ' / Edit Collection');
       // refresh data
       await getAllCollections();
     })
     .catch((error) => {
       console.error(error);
-      analyticsEvent(toUpperFirst(currentService) + ' / Error / Edit Collection');
       throw error;
     });
 };
@@ -1869,7 +1825,6 @@ export const deleteCollection = ({ collectionId, type }) => {
   return serviceTools[currentService]
     .deleteCollection({ accessToken, serverBaseUrl, collectionId })
     .then(async () => {
-      analyticsEvent(toUpperFirst(currentService) + ' / Delete Collection');
       // refresh data
       await getAllCollections();
       // navigate to the collections list page
@@ -1878,7 +1833,6 @@ export const deleteCollection = ({ collectionId, type }) => {
     })
     .catch((error) => {
       console.error(error);
-      analyticsEvent(toUpperFirst(currentService) + ' / Error / Delete Collection');
       throw error;
     });
 };
@@ -1896,14 +1850,12 @@ export const addItemsToCollection = ({ collectionId, libraryId, typeKey, itemIds
   return serviceTools[currentService]
     .addItemsToCollection({ accessToken, serverBaseUrl, collectionId, serverId, itemIds })
     .then(() => {
-      analyticsEvent(toUpperFirst(currentService) + ' / Add Items To Collection');
       // refresh the collection
       getAllCollections();
       getCollectionItems(libraryId, collectionId, typeKey);
     })
     .catch((error) => {
       console.error(error);
-      analyticsEvent(toUpperFirst(currentService) + ' / Error / Add Items To Collection');
     });
 };
 
@@ -1919,14 +1871,12 @@ export const removeItemFromCollection = ({ collectionId, libraryId, typeKey, ite
   return serviceTools[currentService]
     .removeItemFromCollection({ accessToken, serverBaseUrl, collectionId, itemId })
     .then(() => {
-      analyticsEvent(toUpperFirst(currentService) + ' / Remove Item From Collection');
       // refresh the collection
       getAllCollections();
       getCollectionItems(libraryId, collectionId, typeKey);
     })
     .catch((error) => {
       console.error(error);
-      analyticsEvent(toUpperFirst(currentService) + ' / Error / Remove Item From Collection');
     });
 };
 
@@ -1975,11 +1925,9 @@ const getAllPlexTags = (typeKey) => {
         .then((response) => {
           // console.log(response);
           store.dispatch.appModel.setAppState({ [`all${typeKey}`]: response });
-          syncTagsToBlob(typeKey, response);
         })
         .catch((error) => {
           console.error(error);
-          analyticsEvent('Plex / Error / Get All Tags');
         })
         .finally(() => {
           getAllTagsRunning[typeKey] = false;
@@ -2005,22 +1953,20 @@ const getAllJellyfinTags = () => {
       const userId = store.getState().appModel.currentAccount.userId;
       const { libraryId } = store.getState().sessionModel.currentLibrary;
 
-      jellyTools
-        .getAllTags({
-          accessToken,
-          libraryId,
-          serverBaseUrl,
-          userId,
-        })
+      loadJellyTools()
+        .then((jelly) =>
+          jelly.getAllTags({
+            accessToken,
+            libraryId,
+            serverBaseUrl,
+            userId,
+          })
+        )
         .then((response) => {
           store.dispatch.appModel.setAppState(response);
-          Object.entries(response).forEach(([key, tags]) => {
-            syncTagsToBlob(key.replace(/^all/, ''), tags);
-          });
         })
         .catch((error) => {
           console.error(error);
-          analyticsEvent('Jellyfin / Error / Get All Tags');
         })
         .finally(() => {
           getAllJellyfinTagsRunning = false;
@@ -2092,34 +2038,9 @@ export const getTagItems = (libraryId, tagId, typeKey) => {
           if (error?.error?.status === 400 || error?.error?.status === 404) {
             store.dispatch.appModel[`store${typeKey}404`]({ tagId });
           }
-          analyticsEvent(toUpperFirst(currentService) + ' / Error / Get Tag Items');
         });
     });
   }
-};
-
-// ======================================================================
-// SYNC TAGS TO BLOB STORAGE
-// ======================================================================
-
-const syncTagsLocally = false;
-const syncTagsApiBase = isLocal ? 'http://localhost:3000' : '';
-
-const syncedTagTypes = new Set();
-
-const syncTagsToBlob = (typeKey, tags) => {
-  if ((isLocal && !syncTagsLocally) || !tags?.length || syncedTagTypes.has(typeKey)) return;
-  fetch(`${syncTagsApiBase}/api/tags/add`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Api-Key': import.meta.env.VITE_TAGS_ADD_API_KEY },
-    body: JSON.stringify({ tags: tags.map((tag) => tag.title) }),
-  })
-    .then((response) => {
-      if (response.ok) syncedTagTypes.add(typeKey);
-    })
-    .catch((error) => {
-      console.error(error);
-    });
 };
 
 // ======================================================================
@@ -2158,11 +2079,9 @@ const searchLibrary2 = (query, searchCounter) => {
           searchResultCounter: searchCounter,
         });
       }
-      analyticsEvent(toUpperFirst(currentService) + ' / Search');
     })
     .catch((error) => {
       console.error(error);
-      analyticsEvent(toUpperFirst(currentService) + ' / Error / Search Library');
     });
 };
 
@@ -2176,14 +2095,16 @@ export const toggleFavourite = (type, itemId, isFavourite) => {
   const serverBaseUrl = store.getState().appModel.serverBaseUrl;
   const userId = store.getState().appModel.currentAccount.userId;
 
-  jellyTools
-    .toggleFavourite({
-      accessToken,
-      isFavourite,
-      itemId,
-      serverBaseUrl,
-      userId,
-    })
+  loadJellyTools()
+    .then((jelly) =>
+      jelly.toggleFavourite({
+        accessToken,
+        isFavourite,
+        itemId,
+        serverBaseUrl,
+        userId,
+      })
+    )
     .then(() => {
       if (type === 'artist' || type === 'artists') {
         store.dispatch.appModel.setArtistRating({ ratingKey: itemId, isFavourite });
@@ -2196,11 +2117,9 @@ export const toggleFavourite = (type, itemId, isFavourite) => {
       } else if (type === 'collection' || type === 'collections') {
         store.dispatch.appModel.setCollectionRating({ ratingKey: itemId, isFavourite });
       }
-      analyticsEvent('Jellyfin / Toggle Favourite');
     })
     .catch((error) => {
       console.error(error);
-      analyticsEvent('Jellyfin / Error / Toggle Favourite');
     });
 };
 
@@ -2233,11 +2152,9 @@ export const setStarRating = (type, ratingKey, rating) => {
       } else if (type === 'collection' || type === 'collections') {
         store.dispatch.appModel.setCollectionRating({ ratingKey, rating });
       }
-      analyticsEvent('Plex / Set Star Rating');
     })
     .catch((error) => {
       console.error(error);
-      analyticsEvent('Plex / Error / Set Star Rating');
     });
 };
 
@@ -2287,25 +2204,8 @@ export const logPlaybackStatus = (currentTrack, state, currentTime) => {
         type: 'music',
         userId,
       })
-      .catch((error) => {
-        // console.error(error);
-        const errorCode = error?.code || 'Unknown';
-        const errorStatus = error?.error?.response?.status || 'Unknown';
-        const errorMessage = error?.error?.response?.statusText || 'Unknown Error';
-        analyticsEvent(
-          toUpperFirst(currentService) +
-            ' / Error / Log Playback / ' +
-            errorCode +
-            ' / ' +
-            errorStatus +
-            ' / ' +
-            errorMessage
-        );
-        try {
-          analyticsEvent('Log Error / ' + JSON.stringify(error));
-        } catch (_event) {
-          //
-        }
+      .catch(() => {
+        // Ignore playback logging errors
       });
   }
 };
@@ -2348,14 +2248,6 @@ const isStoreReady = () => {
 };
 
 // ======================================================================
-// HELPER - UPPERCASE FIRST LETTER
-// ======================================================================
-
-const toUpperFirst = (string) => {
-  return string?.charAt(0).toUpperCase() + string?.slice(1);
-};
-
-// ======================================================================
 // HELPER - PER-ENTITY IN-FLIGHT REQUEST GUARD
 // ======================================================================
 
@@ -2389,7 +2281,7 @@ const runFetch = (key, startFetch) => {
 // DEBUGGING - BROWSER CONSOLE ACCESS
 // ======================================================================
 
-if (isLocal) {
+if (import.meta.env.VITE_ENV === 'local') {
   window.bridge = {
     abortAllRequests,
     addItemsToCollection,

@@ -1,12 +1,6 @@
-import dayjs from 'dayjs';
-import advancedFormat from 'dayjs/plugin/advancedFormat';
-
-dayjs.extend(advancedFormat);
-
 import config from 'js/_config/config';
 
 import getBrowserName from './getBrowserName';
-import getElectronDetails from './getElectronDetails';
 import getLocalStorage from './getLocalStorage';
 import getOperatingSystemName from './getOperatingSystemName';
 import setLocalStorage from './setLocalStorage';
@@ -18,14 +12,6 @@ interface EnvironmentData {
   browserName: string;
   deviceId: string;
   deviceName: string;
-  electronBuildDate: string | null;
-  electronBuildTime: string | null;
-  electronBuildUnix: number | null;
-  electronPlatformId: string | null;
-  electronPlatformName: string | null;
-  electronVersion: string | null;
-  isElectron: boolean;
-  isRealElectron: boolean;
   osName: string;
   webBuildDate: string | null;
   webBuildTime: string | null;
@@ -35,103 +21,82 @@ interface EnvironmentData {
   webVersion: string | null;
 }
 
+const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const MONTHS = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December',
+];
+
+const ordinal = (day: number): string => {
+  const mod100 = day % 100;
+  if (mod100 >= 11 && mod100 <= 13) return `${day}th`;
+  switch (day % 10) {
+    case 1:
+      return `${day}st`;
+    case 2:
+      return `${day}nd`;
+    case 3:
+      return `${day}rd`;
+    default:
+      return `${day}th`;
+  }
+};
+
+const pad2 = (n: number): string => String(n).padStart(2, '0');
+
+const formatBuildTimestamp = (unixSec: string | null): { date: string | null; time: string | null } => {
+  if (!unixSec) return { date: null, time: null };
+  const parsed = parseInt(unixSec, 10);
+  if (!Number.isFinite(parsed)) return { date: null, time: null };
+  const d = new Date(parsed * 1000);
+  if (Number.isNaN(d.getTime())) return { date: null, time: null };
+  return {
+    date: `${WEEKDAYS[d.getDay()]} ${ordinal(d.getDate())} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`,
+    time: `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`,
+  };
+};
+
 let cachedData: EnvironmentData | null = null;
 
-// const isLocal = import.meta.env.VITE_ENV === 'local';
-
 /**
- * Determine various useful information about the user's environment
+ * Determine various useful information about the user's browser environment.
  * @returns An object containing the user's environment details
  */
-
 const getEnvironment = (): EnvironmentData => {
-  // Return cached value if already computed
   if (cachedData !== null) {
     return cachedData;
   }
 
-  const electronDetails = getElectronDetails();
-  const { isElectron } = electronDetails;
-
   const webBuildUnix = import.meta.env.VITE_DATE || null;
-  const webBuildDayjs = webBuildUnix ? dayjs(parseInt(webBuildUnix, 10) * 1000) : null;
-  const webBuildDate = webBuildDayjs ? webBuildDayjs.format('dddd Do MMMM YYYY') : null;
-  const webBuildTime = webBuildDayjs ? webBuildDayjs.format('HH:mm:ss') : null;
+  const { date: webBuildDate, time: webBuildTime } = formatBuildTimestamp(webBuildUnix);
 
-  const envData: EnvironmentData = {
+  cachedData = {
     appName: 'Chromatix',
-    browserName: '',
+    appPlatformId: 'web',
+    appPlatformName: 'Web',
+    browserName: getBrowserName(),
     deviceId: getDeviceId(),
-    deviceName: '',
-    isRealElectron: isElectron,
-    osName: '',
-    webBuildDate: webBuildDate,
-    webBuildTime: webBuildTime,
-    webBuildUnix: webBuildUnix,
+    deviceName: 'Chromatix for Web',
+    osName: getOperatingSystemName(),
+    webBuildDate,
+    webBuildTime,
+    webBuildUnix,
     webEnvId: import.meta.env.VITE_ENV || null,
     webEnvName: capitalise(import.meta.env.VITE_ENV),
     webVersion: import.meta.env.VITE_VERSION || null,
-    ...electronDetails,
   };
 
-  // If running in Electron, override browser and OS names
-  if (isElectron) {
-    envData.browserName = 'Chromatix';
-    envData.osName = envData.appPlatformName;
-  } else {
-    envData.browserName = getBrowserName();
-    envData.osName = getOperatingSystemName();
-  }
-
-  envData.deviceName = 'Chromatix for ' + envData.appPlatformName;
-
-  // Dev only - display the app as if running in another environment
-  applySimulatedEnvironment(envData);
-
-  // // Debug logging
-  // if (isLocal) {
-  //   const sortedKeys = Object.keys(envData).sort();
-  //   for (let keyIndex = 0; keyIndex < sortedKeys.length; keyIndex++) {
-  //     const key = sortedKeys[keyIndex];
-  //     const value = envData[key as keyof EnvironmentData];
-  //     console.log(key, ':', value);
-  //   }
-  // }
-
-  // Cache for efficiency
-  cachedData = envData;
-
-  // Return
-  return envData;
-};
-
-const simulatedOsNames = {
-  mac: 'macOS',
-  win: 'Windows',
-  lin: 'Linux',
-} as const;
-
-/**
- * Overrides display-related fields with the environment chosen on the dev components page (e.g. 'electron-win').
- * Browser and non-production only. Server-facing fields (appPlatformName, deviceName) and isRealElectron are left
- * untouched, so API requests and Electron-only behaviour are unaffected.
- */
-
-const applySimulatedEnvironment = (envData: EnvironmentData): void => {
-  if (import.meta.env.VITE_ENV === 'production' || envData.isRealElectron) return;
-
-  const [platform, platformId] = getLocalStorage(config.storageDevEnvironmentKey)?.split('-') ?? [];
-  const osName = simulatedOsNames[platformId as keyof typeof simulatedOsNames];
-  if ((platform !== 'web' && platform !== 'electron') || !osName) return;
-
-  const isElectron = platform === 'electron';
-
-  envData.isElectron = isElectron;
-  envData.osName = osName;
-  envData.browserName = isElectron ? 'Chromatix' : envData.browserName;
-  envData.electronPlatformId = isElectron ? platformId : null;
-  envData.electronPlatformName = isElectron ? osName : null;
-  envData.electronVersion = isElectron ? '0.3.1+simulated' : null;
+  return cachedData;
 };
 
 /**
@@ -139,7 +104,6 @@ const applySimulatedEnvironment = (envData: EnvironmentData): void => {
  * a user's other sessions on the same device ID, so each install needs its own. Uses getRandomValues
  * rather than randomUUID, which isn't available outside secure contexts (e.g. plain http).
  */
-
 const getDeviceId = (): string => {
   const storedId = getLocalStorage(config.storageDeviceIdKey);
   if (storedId) return storedId;

@@ -2,7 +2,7 @@
 // IMPORTS
 // ======================================================================
 
-import * as RadixMenu from '@radix-ui/react-dropdown-menu';
+import { DropdownMenu as RadixMenu } from 'js/components/MenuPrimitives/MenuPrimitives';
 import clsx from 'clsx';
 
 import { Icon, MenuEntry } from 'js/components';

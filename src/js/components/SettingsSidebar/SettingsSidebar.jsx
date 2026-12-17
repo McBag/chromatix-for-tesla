@@ -2,8 +2,7 @@
 // IMPORTS
 // ======================================================================
 
-import { useEffect, useRef } from 'react';
-import { useDispatch, useSelector } from 'react-redux';
+import { useSelector } from 'react-redux';
 
 import SettingsList from 'js/components/SettingsList/SettingsList';
 import platformFeatures from 'js/_config/platformFeatures';
@@ -18,50 +17,12 @@ export const SettingsSidebar = () => {
 
   return (
     <>
-      {/* <PageText fontSize="small">
-        <p>Some sections may be unavailable, depending on whether you are logged in with Plex or Jellyfin.</p>
-      </PageText> */}
-      <>
-        <AnnouncementSettings />
-        <GeneralSettings platformOpts={platformOpts} />
-        <LibrarySettings platformOpts={platformOpts} />
-        <BrowseSettings platformOpts={platformOpts} />
-        <PlaylistSettings />
-      </>
+      <GeneralSettings platformOpts={platformOpts} />
+      <LibrarySettings platformOpts={platformOpts} />
+      <BrowseSettings platformOpts={platformOpts} />
+      <PlaylistSettings />
     </>
   );
-};
-
-//
-// ANNOUNCEMENTS
-//
-
-const AnnouncementSettings = () => {
-  const menuShowBanners = useSelector(({ sessionModel }) => sessionModel.menuShowBanners);
-  const prevMenuShowBanners = useRef(menuShowBanners);
-  const dispatch = useDispatch();
-
-  useEffect(() => {
-    if (!prevMenuShowBanners.current && menuShowBanners) {
-      dispatch.sessionModel.setSessionState({
-        savedAppVersion: '0.0.0',
-      });
-    }
-    prevMenuShowBanners.current = menuShowBanners;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [menuShowBanners]);
-
-  const menuItems = [
-    {
-      key: 'menuShowBanners',
-      label: 'Show "what’s new" banners',
-      description:
-        'When major new features are added, we’ll display a small notification banner at the top of the sidebar menu to let you know. These can be dismissed by clicking the "X" in the corner of the banner.',
-      state: menuShowBanners,
-    },
-  ];
-
-  return <SettingsList title="Announcements" menuItems={menuItems} />;
 };
 
 //

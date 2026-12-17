@@ -4,7 +4,7 @@
 
 import { forwardRef } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
-import * as RadixSelect from '@radix-ui/react-select';
+import { SelectPrimitive as RadixSelect } from 'js/components/MenuPrimitives/MenuPrimitives';
 
 import { themes } from 'js/_config/themes';
 import { Icon } from 'js/components';

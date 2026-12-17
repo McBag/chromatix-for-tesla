@@ -3,8 +3,6 @@
 // ======================================================================
 
 import { useDispatch, useSelector } from 'react-redux';
-import { VisuallyHidden } from '@radix-ui/react-visually-hidden';
-import * as Dialog from '@radix-ui/react-dialog';
 import clsx from 'clsx';
 
 import ModalWindow from 'js/components/ModalWindow/ModalWindow';
@@ -24,10 +22,10 @@ const ImagePreview = () => {
 
   return (
     <ModalWindow variant="ImagePreview">
-      <VisuallyHidden>
-        <Dialog.Title>Image preview</Dialog.Title>
-        <Dialog.Description>This is an expanded preview of a thumbnail image.</Dialog.Description>
-      </VisuallyHidden>
+      <div className="u-hidden">
+        <h1>Image preview</h1>
+        <p>This is an expanded preview of a thumbnail image.</p>
+      </div>
 
       <div className={style.imagePreview}>
         <img src={currentModalData.src} alt={currentModalData?.title} />

@@ -2,21 +2,18 @@
 // IMPORTS
 // ======================================================================
 
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useDispatch, useSelector } from 'react-redux';
 import { NavLink } from 'react-router-dom';
-import * as RadixPopover from '@radix-ui/react-popover';
 import clsx from 'clsx';
 
-import { ArtworkImage, ContextMenuPlaylists, Icon, ReleaseBanner, UserMenu } from 'js/components';
+import { ArtworkImage, ContextMenuPlaylists, Icon } from 'js/components';
 import { useGetGlobalData, useKeyControl, useNavigationHistory } from 'js/hooks';
-import { getEnvironment } from 'js/utils';
 import * as bridge from 'js/services/bridge';
 import platformFeatures from 'js/_config/platformFeatures';
 
 import style from './SideBar.module.scss';
-
-const envData = getEnvironment();
 
 // ======================================================================
 // COMPONENT
@@ -31,7 +28,6 @@ const SideBar = memo(() => {
   const currentService = useSelector(({ appModel }) => appModel.currentService);
   const currentLibraryId = useSelector(({ sessionModel }) => sessionModel.currentLibrary?.libraryId);
 
-  const menuShowBanners = useSelector(({ sessionModel }) => sessionModel.menuShowBanners);
   const menuShowIcons = useSelector(({ sessionModel }) => sessionModel.menuShowIcons);
   const menuShowSearch = useSelector(({ sessionModel }) => sessionModel.menuShowSearch);
   const menuShowAllPlaylists = useSelector(({ sessionModel }) => sessionModel.menuShowAllPlaylists);
@@ -99,15 +95,7 @@ const SideBar = memo(() => {
         </button>
       </div>
       <div className={style.wrap} data-allow-key-controls>
-        {(envData.electronPlatformId === 'lin' || envData.electronPlatformId === 'win') && (
-          <div className={style.userMenu}>
-            <UserMenu variant="SideBar" />
-          </div>
-        )}
-
         {menuShowSearch && <SearchField />}
-
-        {menuShowBanners && <ReleaseBanner />}
 
         {(libraryIsVisible || (browseIsVisible && !menuShowSeparateBrowseSection)) && (
           <>
@@ -544,100 +532,105 @@ const SearchField = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [debouncedSearchValue]);
 
+  const searchWrapRef = useRef(null);
+  const [popoverPos, setPopoverPos] = useState(null);
+
+  useLayoutEffect(() => {
+    if (!searchResultsVisible || !searchWrapRef.current) return;
+    const updatePos = () => {
+      const rect = searchWrapRef.current?.getBoundingClientRect();
+      if (rect) {
+        setPopoverPos({ left: Math.round(rect.right + 26), top: Math.max(42, Math.round(rect.top)) });
+      }
+    };
+    updatePos();
+    window.addEventListener('resize', updatePos);
+    return () => window.removeEventListener('resize', updatePos);
+  }, [searchResultsVisible]);
+
+  useEffect(() => {
+    if (!searchResultsVisible) return;
+    const onPointerDown = (event) => {
+      const target = event.target;
+      if (
+        searchWrapRef.current?.contains(target) ||
+        searchResultsRef.current?.contains(target) ||
+        clearButtonRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setSearchResultsVisible(false);
+    };
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setSearchResultsVisible(false);
+        focusOnInput();
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchResultsVisible]);
+
   return (
-    <div className={style.search} role="search">
-      <RadixPopover.Root open={searchResultsVisible}>
-        <RadixPopover.Anchor>
-          <div className={style.searchInput}>
-            <input
-              ref={searchInputRef}
-              type="text"
-              name="Search"
-              placeholder="Search"
-              value={searchValue}
-              autoComplete="off"
-              autoCorrect="off"
-              autoCapitalize="off"
-              spellCheck="false"
-              onChange={(event) => setSearchValue(event.target.value)}
-              onFocus={() => {
-                if (searchValue && debouncedSearchValue && debouncedSearchValue.length > 1 && !searchResultsVisible) {
-                  setSearchResultsVisible(true);
-                }
-              }}
-            />
-            <div className={style.searchIcon}>
-              <Icon icon="SearchIcon" cover stroke />
-            </div>
-            {searchValue && (
-              <button
-                type="button"
-                ref={clearButtonRef}
-                className={style.crossIcon}
-                // onFocus={() => {
-                //   if (debouncedSearchValue && debouncedSearchValue.length > 1 && !searchResultsVisible) {
-                //     setSearchResultsVisible(true);
-                //   }
-                // }}
-                onClick={() => {
-                  setSearchValue('');
-                  setTimeout(function () {
-                    focusOnInput();
-                  }, 20);
-                }}
-              >
-                <span>
-                  <Icon icon="CrossSmallIcon" cover stroke />
-                </span>
-              </button>
-            )}
-          </div>
-        </RadixPopover.Anchor>
-        <RadixPopover.Portal>
-          <RadixPopover.Content
-            ref={searchResultsRef}
-            className={style.searchPopover}
-            side="right"
-            sideOffset={26}
-            collisionPadding={{
-              top: 42,
-            }}
-            onOpenAutoFocus={(event) => {
-              event.preventDefault();
-            }}
-            onEscapeKeyDown={(event) => {
-              event.preventDefault();
-              event.stopPropagation();
-              setSearchResultsVisible(false);
-              focusOnInput();
-            }}
-            onFocusOutside={(event) => {
-              if (
-                (searchInputRef.current && searchInputRef.current?.contains(event.target)) ||
-                (clearButtonRef.current && clearButtonRef.current?.contains(event.target))
-              ) {
-                return;
-              }
-              event.preventDefault();
-              event.stopPropagation();
-              setSearchResultsVisible(false);
-            }}
-            onInteractOutside={(event) => {
-              if (
-                (searchInputRef.current && searchInputRef.current?.contains(event.target)) ||
-                (clearButtonRef.current && clearButtonRef.current?.contains(event.target))
-              ) {
-                return;
-              }
-              event.preventDefault();
-              event.stopPropagation();
-              setSearchResultsVisible(false);
+    <div ref={searchWrapRef} className={style.search} role="search">
+      <div className={style.searchInput}>
+        <input
+          ref={searchInputRef}
+          type="text"
+          name="Search"
+          placeholder="Search"
+          value={searchValue}
+          autoComplete="off"
+          autoCorrect="off"
+          autoCapitalize="off"
+          spellCheck="false"
+          onChange={(event) => setSearchValue(event.target.value)}
+          onFocus={() => {
+            if (searchValue && debouncedSearchValue && debouncedSearchValue.length > 1 && !searchResultsVisible) {
+              setSearchResultsVisible(true);
+            }
+          }}
+        />
+        <div className={style.searchIcon}>
+          <Icon icon="SearchIcon" cover stroke />
+        </div>
+        {searchValue && (
+          <button
+            type="button"
+            ref={clearButtonRef}
+            className={style.crossIcon}
+            onClick={() => {
+              setSearchValue('');
+              setTimeout(function () {
+                focusOnInput();
+              }, 20);
             }}
           >
+            <span>
+              <Icon icon="CrossSmallIcon" cover stroke />
+            </span>
+          </button>
+        )}
+      </div>
+      {searchResultsVisible &&
+        popoverPos &&
+        createPortal(
+          <div
+            ref={searchResultsRef}
+            className={style.searchPopover}
+            style={{ position: 'fixed', left: popoverPos.left, top: popoverPos.top }}
+          >
             <SearchResults setSearchResultsVisible={setSearchResultsVisible} />
-          </RadixPopover.Content>
-        </RadixPopover.Portal>
-      </RadixPopover.Root>
+          </div>,
+          document.body
+        )}
     </div>
   );
 };

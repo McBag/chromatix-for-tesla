@@ -3,7 +3,7 @@
 // ======================================================================
 
 // const isLocal = import.meta.env.VITE_ENV === 'local';
-const isProduction = import.meta.env.VITE_ENV === 'production';
+const isProduction = import.meta.env.PROD || import.meta.env.VITE_ENV === 'production';
 
 export const defaultRoutes = [
   // main
@@ -17,17 +17,6 @@ export const defaultRoutes = [
     exact: true,
     component: 'LoginJelly',
   },
-
-  // app landing page
-  ...(!isProduction
-    ? [
-        {
-          path: '/landing',
-          exact: true,
-          component: 'Landing',
-        },
-      ]
-    : []),
 
   // error
   {
@@ -288,19 +277,9 @@ export const authRoutes = [
     component: 'SettingsBrowse',
   },
   {
-    path: '/settings/changelog',
-    exact: true,
-    component: 'SettingsChangelog',
-  },
-  {
     path: '/settings/controls',
     exact: true,
     component: 'SettingsControls',
-  },
-  {
-    path: '/settings/downloads',
-    exact: true,
-    component: 'SettingsDownloads',
   },
   {
     path: '/settings/keyboard',
@@ -322,47 +301,6 @@ export const authRoutes = [
     exact: true,
     component: 'SettingsSidebar',
   },
-  {
-    path: '/settings/tag-images',
-    exact: true,
-    component: 'SettingsTagImages',
-  },
-
-  // dev tools
-  ...(!isProduction
-    ? [
-        {
-          path: '/dev',
-          exact: true,
-          component: 'DevIndex',
-        },
-        {
-          path: '/dev/components',
-          exact: true,
-          component: 'DevComponents',
-        },
-        {
-          path: '/dev/icons',
-          exact: true,
-          component: 'DevIcons',
-        },
-        {
-          path: '/dev/modals',
-          exact: true,
-          component: 'DevModals',
-        },
-        {
-          path: '/dev/settings',
-          exact: true,
-          component: 'DevSettings',
-        },
-        {
-          path: '/dev/tags',
-          exact: true,
-          component: 'DevTags',
-        },
-      ]
-    : []),
 
   // legacy path redirects — handled by BrowserRouteSwitch
   // [NOTE] not used locally to avoid masking potential issues with legacy paths during development,

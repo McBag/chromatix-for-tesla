@@ -11,7 +11,6 @@ import clsx from 'clsx';
 import platformFeatures from 'js/_config/platformFeatures';
 import { ArtworkImage, Favourite, Icon, PopoverMenu, StarRating, ContextMenuTracks } from 'js/components';
 import { useGetQueuedTracks, useWindowSize } from 'js/hooks';
-import { analyticsEvent } from 'js/utils';
 
 import style from './Queue.module.scss';
 
@@ -394,7 +393,6 @@ const NowPlayingLarge = memo(({ entry, virtualEntry }) => {
               className={style.expandedLink}
               onClick={() => {
                 dispatch.appModel.setAppState({ scrollToPlaying: true });
-                analyticsEvent('Navigate to Playing');
               }}
               tabIndex={-1}
             ></NavLink>

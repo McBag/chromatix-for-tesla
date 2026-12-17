@@ -4,7 +4,6 @@
 
 import { useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
-import * as Dialog from '@radix-ui/react-dialog';
 // import clsx from 'clsx';
 
 import { Button } from 'js/components';
@@ -53,17 +52,9 @@ const Confirmation = () => {
 
   return (
     <ModalWindow icon={icon}>
-      {title && (
-        <Dialog.Title asChild>
-          <h1 className={style.title}>{title}</h1>
-        </Dialog.Title>
-      )}
+      {title && <h1 className={style.title}>{title}</h1>}
 
-      {body && (
-        <Dialog.Description asChild>
-          <div className={style.body}>{body}</div>
-        </Dialog.Description>
-      )}
+      {body && <div className={style.body}>{body}</div>}
 
       {(yesButton || noButton) && (
         <div className={style.buttons}>

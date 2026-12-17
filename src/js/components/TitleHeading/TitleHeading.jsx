@@ -7,7 +7,7 @@ import { useDispatch } from 'react-redux';
 import clsx from 'clsx';
 
 import { ArtworkImage, Icon, PlaybackButton } from 'js/components';
-import { useNearTop, useTagImage } from 'js/hooks';
+import { useNearTop } from 'js/hooks';
 
 import style from './TitleHeading.module.scss';
 
@@ -42,9 +42,6 @@ const TitleHeading = ({
   const titleLength = typeof title === 'string' ? title.replace(/<[^>]*>/g, '').length : 0;
   const titleSize = titleLength <= 10 ? 'xl' : titleLength <= 30 ? 'lg' : titleLength <= 40 ? 'md' : 'sm';
 
-  // Tag image thumbnails
-  const [tagImageSrc, handleTagImageError] = useTagImage(title, icon && !thumb);
-
   return (
     <>
       <div
@@ -70,22 +67,7 @@ const TitleHeading = ({
           </button>
         )}
 
-        {icon && tagImageSrc && (
-          <button
-            type="button"
-            className={style.thumb}
-            onClick={() => {
-              dispatch.dialogModel.showModal({
-                modal: 'ImagePreview',
-                data: { src: tagImageSrc, title },
-              });
-            }}
-          >
-            <img src={tagImageSrc} alt={title} draggable="false" onError={handleTagImageError} />
-          </button>
-        )}
-
-        {icon && !tagImageSrc && (
+        {icon && (
           <div className={style.thumbBg}>
             <div className={style.thumbIcon}>
               <Icon icon={icon} cover stroke strokeWidth={1.6} />

@@ -1,10 +1,10 @@
-import axios from 'axios';
+import axios from 'js/services/http';
 
 import config from 'js/_config/config';
 import { readAuthValue, resetAuthStorageMemory, writeAuthValue } from './authStorage';
 import { createLinkPin, getUserInfo, pollLinkPin, signInWithPassword, verifyToken } from './plexTools';
 
-vi.mock('axios', () => ({ default: { get: vi.fn(), post: vi.fn(), head: vi.fn() } }));
+vi.mock('js/services/http', () => ({ default: { get: vi.fn(), post: vi.fn(), head: vi.fn() } }));
 
 const mocked = axios as unknown as { get: ReturnType<typeof vi.fn>; post: ReturnType<typeof vi.fn> };
 

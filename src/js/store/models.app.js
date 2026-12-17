@@ -3,7 +3,6 @@
 // ======================================================================
 
 import * as bridge from 'js/services/bridge';
-import { analyticsEvent } from 'js/utils';
 
 // ======================================================================
 // OPTIONS
@@ -22,7 +21,6 @@ const appState = {
   isOnline: true,
   standalone: false,
   history: null,
-  electronMenu: null,
 
   contentBreakpoint: 0,
   contentWidth: 0,
@@ -155,14 +153,10 @@ const reducers = {
   },
 
   fullPageOn(rootState) {
-    // console.log('%c--- fullPageOn ---', 'color:#07a098');
-    analyticsEvent('Full Page / Show');
     return { ...rootState, fullPageMode: true };
   },
 
   fullPageOff(rootState) {
-    // console.log('%c--- fullPageOff ---', 'color:#07a098');
-    analyticsEvent('Full Page / Hide');
     return { ...rootState, fullPageMode: false };
   },
 

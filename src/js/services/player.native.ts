@@ -1993,6 +1993,7 @@ const startTrackEndPolling = (): void => {
     }
     const element = getCurrentPlayerElement();
     if (!element || advanceFired) {
+      if (typeof window === 'undefined') return;
       trackEndPollId = window.setTimeout(tick, trackEndPollMsCurrent);
       return;
     }
@@ -2013,6 +2014,7 @@ const startTrackEndPolling = (): void => {
       ensureActivePlayback();
     }
 
+    if (typeof window === 'undefined') return;
     trackEndPollId = window.setTimeout(tick, trackEndPollMsCurrent);
   };
 

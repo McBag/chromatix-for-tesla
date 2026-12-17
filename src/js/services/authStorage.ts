@@ -2,11 +2,9 @@
 // IMPORTS
 // ======================================================================
 
-import AES from 'crypto-js/aes';
-import Utf8 from 'crypto-js/enc-utf8';
-
 import config from 'js/_config/config';
 import { dlog } from 'js/debug/audioDebug';
+import { aesDecrypt, aesEncrypt } from 'js/utils/crypto';
 
 // ======================================================================
 // OPTIONS
@@ -42,18 +40,12 @@ export const AUTH_KEYS: readonly string[] = [
 // HELPERS
 // ======================================================================
 
-const encrypt = (value: string): string => AES.encrypt(value, encryptionKey).toString();
+const encrypt = (value: string): string => aesEncrypt(value, encryptionKey);
 
 const decrypt = (encrypted: string | null): string | null => {
   if (!encrypted) return null;
-  try {
-    const bytes = AES.decrypt(encrypted, encryptionKey);
-    if (!bytes.sigBytes) return null;
-    const value = bytes.toString(Utf8);
-    return value || null;
-  } catch {
-    return null;
-  }
+  const value = aesDecrypt(encrypted, encryptionKey);
+  return value || null;
 };
 
 // --- localStorage ---

@@ -4,7 +4,6 @@
 
 import { useId, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
-import * as Dialog from '@radix-ui/react-dialog';
 
 import { Button, FormInput } from 'js/components';
 import ModalWindow from 'js/components/ModalWindow/ModalWindow';
@@ -74,55 +73,49 @@ const CollectionEdit = () => {
 
   return (
     <ModalWindow variant="playlist">
-      <Dialog.Title asChild>
-        <h1 className={style.title}>Edit Collection</h1>
-      </Dialog.Title>
-
-      <Dialog.Description asChild>
-        <div className={style.body}>
-          <div className={style.field}>
-            <label htmlFor={titleId} className={style.label}>
-              Title
-            </label>
-            <FormInput
-              id={titleId}
-              size="large"
-              color="secondary"
-              type="text"
-              placeholder="Collection title"
-              value={title}
-              autoFocus
-              maxLength={128}
-              disabled={loading}
-              onChange={setTitle}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') handleSubmit();
-              }}
-              error={title.trim() && validationError ? validationError : undefined}
-            />
-          </div>
-          <div className={style.field}>
-            <label htmlFor={sortTitleId} className={style.label}>
-              Sort title
-            </label>
-            <FormInput
-              id={sortTitleId}
-              size="large"
-              color="secondary"
-              type="text"
-              placeholder="Default"
-              value={sortTitle}
-              maxLength={128}
-              disabled={loading}
-              onChange={setTypedSortTitle}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') handleSubmit();
-              }}
-            />
-          </div>
+      <h1 className={style.title}>Edit Collection</h1>
+      <div className={style.body}>
+        <div className={style.field}>
+          <label htmlFor={titleId} className={style.label}>
+            Title
+          </label>
+          <FormInput
+            id={titleId}
+            size="large"
+            color="secondary"
+            type="text"
+            placeholder="Collection title"
+            value={title}
+            autoFocus
+            maxLength={128}
+            disabled={loading}
+            onChange={setTitle}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') handleSubmit();
+            }}
+            error={title.trim() && validationError ? validationError : undefined}
+          />
         </div>
-      </Dialog.Description>
-
+        <div className={style.field}>
+          <label htmlFor={sortTitleId} className={style.label}>
+            Sort title
+          </label>
+          <FormInput
+            id={sortTitleId}
+            size="large"
+            color="secondary"
+            type="text"
+            placeholder="Default"
+            value={sortTitle}
+            maxLength={128}
+            disabled={loading}
+            onChange={setTypedSortTitle}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') handleSubmit();
+            }}
+          />
+        </div>
+      </div>
       <div className={style.buttons}>
         <Button onClick={handleSubmit} size="small" color="mono" disabled={!!validationError} loading={loading}>
           Save Collection

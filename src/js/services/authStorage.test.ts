@@ -1,5 +1,4 @@
-import AES from 'crypto-js/aes';
-import Utf8 from 'crypto-js/enc-utf8';
+import { aesDecrypt, aesEncrypt } from 'js/utils/crypto';
 
 import config from 'js/_config/config';
 import {
@@ -13,8 +12,8 @@ import {
   writeAuthValue,
 } from './authStorage';
 
-const enc = (v: string) => AES.encrypt(v, config.encryptionKey).toString();
-const plain = (v: string | null) => (v ? AES.decrypt(v, config.encryptionKey).toString(Utf8) : null);
+const enc = (v: string) => aesEncrypt(v, config.encryptionKey);
+const plain = (v: string | null) => (v ? (aesDecrypt(v, config.encryptionKey) ?? '') : null);
 
 const cookieValue = (key: string) => {
   const m = document.cookie

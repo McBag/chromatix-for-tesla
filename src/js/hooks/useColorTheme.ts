@@ -2,7 +2,7 @@ import { useEffect } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
 import { themes } from 'js/_config/themes';
-import { getColorTokens, sendToElectron } from 'js/utils';
+import { getColorTokens } from 'js/utils';
 
 /**
  * Custom hook that manages dynamic color theming for the application.
@@ -16,13 +16,6 @@ function useColorTheme(): void {
 
   const fullPageMode = useSelector(({ appModel }: any) => appModel.fullPageMode);
   const fullPageTheme = useSelector(({ sessionModel }: any) => sessionModel.fullPageTheme);
-
-  const currentServer = useSelector(({ sessionModel }: any) => sessionModel.currentServer);
-  const currentLibrary = useSelector(({ sessionModel }: any) => sessionModel.currentLibrary);
-  const queueIsVisible = useSelector(({ sessionModel }: any) => sessionModel.queueIsVisible);
-
-  const hasSelectedLibrary = currentServer && currentLibrary;
-  const hasQueueVisible = queueIsVisible && hasSelectedLibrary;
 
   const currentTheme = useSelector(({ sessionModel }: any) => sessionModel.currentTheme);
   const currentColorBackground = useSelector(({ sessionModel }: any) => sessionModel.currentColorBackground);
@@ -64,13 +57,6 @@ function useColorTheme(): void {
       .join('\n')}\n}`;
     styleElement.textContent = cssText;
 
-    // Send updated colors to Electron main process
-    sendToElectron(['win', 'lin'], 'color-theme', {
-      background: tokens[hasQueueVisible && !fullPageMode ? '--color-secondary-bg' : '--color-primary-bg'],
-      text: tokens['--color-text'],
-      primary: tokens['--color-core-main'],
-    });
-
     // Save whether the theme is light or dark in the session state
     dispatch.sessionModel.setSessionState({
       isLightTheme,
@@ -81,7 +67,6 @@ function useColorTheme(): void {
   }, [
     currentContrast,
     currentUiTinting,
-    hasQueueVisible,
     currentTheme,
     currentColorBackground,
     currentColorText,

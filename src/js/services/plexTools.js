@@ -2,11 +2,12 @@
 // IMPORTS
 // ======================================================================
 
-import axios from 'axios';
+import axios from 'js/services/http';
 
 import config from 'js/_config/config';
 import { dlog } from 'js/debug/audioDebug';
 import { getEnvironment, getLocalStorage, raceStaggered, setLocalStorage } from 'js/utils';
+import { getAppBaseUrl } from 'js/utils/basePath';
 import { clearAuthStorage, getPlexClientId, readAuthValue, saveAuthToken } from 'js/services/authStorage';
 import { clearLastConnection, getLastConnection, saveLastConnection } from 'js/services/plexConnectionCache';
 import * as plexTranspose from 'js/services/plexTranspose';
@@ -29,9 +30,7 @@ const storageTokenKey = config.storageTokenKey;
 const requestTimeout = 20000;
 const pinPollIntervalMs = 2500;
 
-const redirectPath = window.location.pathname.startsWith('/debug')
-  ? `${window.location.origin}/debug/`
-  : window.location.origin;
+const redirectPath = getAppBaseUrl();
 const redirectQuery = 'plex-login';
 const redirectUrl = `${redirectPath}?${redirectQuery}=true`;
 
@@ -775,1547 +774,518 @@ export const getBestConnection = ({ server, skipUris = /** @type {string[]} */ (
 };
 
 // ======================================================================
-// GET ALL LIBRARIES
+// SHARED REQUEST HELPER
 // ======================================================================
 
-export const getAllLibraries = ({ accessToken, serverBaseUrl, userId, timeout = undefined, signal = undefined }) => {
-  return new Promise((resolve, reject) => {
-    try {
-      const endpoint = endpointConfig.library.getAllLibraries(serverBaseUrl);
-      axios
-        .get(endpoint, {
-          headers: getRequestHeaders(accessToken),
-          ...(timeout ? { timeout } : {}),
-          ...(signal ? { signal } : {}),
-        })
-        .then((response) => {
-          resolve(plexTranspose.transposeLibraryArray(response));
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.getAllLibraries.1',
-            message: 'Failed to get all libraries: ' + error?.message,
-            error: error,
-          });
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.getAllLibraries.2',
-        message: 'Failed to get all libraries: ' + error?.message,
-        error: error,
-      });
-    }
-  });
-};
-
-// ======================================================================
-// GET ALL ARTISTS
-// ======================================================================
-
-export const getAllArtists = ({ accessToken, libraryId, serverBaseUrl, signal = undefined }) => {
-  return new Promise((resolve, reject) => {
-    try {
-      const endpoint = endpointConfig.artist.getAllArtists(serverBaseUrl, libraryId);
-      const controller = new AbortController();
-      abortControllers.push(controller);
-      const onExternalAbort = () => controller.abort();
-      if (signal) {
-        if (signal.aborted) {
-          controller.abort();
-        } else {
-          signal.addEventListener('abort', onExternalAbort, { once: true });
-        }
-      }
-
-      axios
-        .get(endpoint, {
-          headers: getRequestHeaders(accessToken),
-          params: {
-            type: 8,
-            excludeFields: artistExcludeFields,
-            excludeElements: excludeElements,
-          },
-          signal: controller.signal,
-        })
-        .then((response) => {
-          resolve(plexTranspose.transposeArtistArray(response, libraryId, serverBaseUrl, accessToken));
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.getAllArtists.1',
-            message: 'Failed to get all artists: ' + error?.message,
-            error: error,
-          });
-        })
-        .finally(() => {
-          if (signal) signal.removeEventListener('abort', onExternalAbort);
-          abortControllers = abortControllers.filter((ctrl) => ctrl !== controller);
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.getAllArtists.2',
-        message: 'Failed to get all artists: ' + error?.message,
-        error: error,
-      });
-    }
-  });
-};
-
-// ======================================================================
-// GET ALL ALBUM ARTISTS
-// ======================================================================
-
-/*
-STUB
-This is not supported by the Plex API, but is here for compatibility with other services.
-*/
-
-export const getAllAlbumArtists = ({ accessToken, libraryId, serverBaseUrl }) => {
-  return new Promise((resolve, reject) => {
-    resolve([]);
-  });
-};
-
-// ======================================================================
-// GET ARTIST DETAILS
-// ======================================================================
-
-export const getArtistDetails = ({ accessToken, artistId, libraryId, serverBaseUrl, userId }) => {
-  return new Promise((resolve, reject) => {
-    try {
-      const endpoint = endpointConfig.artist.getArtistDetails(serverBaseUrl, artistId);
-      const controller = new AbortController();
-      abortControllers.push(controller);
-
-      axios
-        .get(endpoint, {
-          headers: getRequestHeaders(accessToken),
-          signal: controller.signal,
-        })
-        .then((response) => {
-          resolve(plexTranspose.transposeArtistDetails(response, libraryId, serverBaseUrl, accessToken));
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.getArtistDetails.1',
-            message: 'Failed to get artist details: ' + error?.message,
-            error: error,
-          });
-        })
-        .finally(() => {
-          abortControllers = abortControllers.filter((ctrl) => ctrl !== controller);
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.getArtistDetails.2',
-        message: 'Failed to get artist details: ' + error?.message,
-        error: error,
-      });
-    }
-  });
-};
-
-// ======================================================================
-// GET ALL ARTIST ALBUMS
-// ======================================================================
-
-export const getAllArtistAlbums = ({ accessToken, artistId, libraryId, serverBaseUrl, userId }) => {
-  return new Promise((resolve, reject) => {
-    try {
-      const endpoint = endpointConfig.artist.getAllArtistAlbums(serverBaseUrl, artistId);
-      const controller = new AbortController();
-      abortControllers.push(controller);
-
-      axios
-        .get(endpoint, {
-          headers: getRequestHeaders(accessToken),
-          params: {
-            excludeFields: albumExcludeFields,
-            excludeElements: excludeElements,
-            // excludeAllLeaves: 1,
-          },
-          signal: controller.signal,
-        })
-        .then((response) => {
-          resolve(plexTranspose.transposeAlbumArray(response, libraryId, serverBaseUrl, accessToken));
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.getAllArtistAlbums.1',
-            message: 'Failed to get all artist albums: ' + error?.message,
-            error: error,
-          });
-        })
-        .finally(() => {
-          abortControllers = abortControllers.filter((ctrl) => ctrl !== controller);
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.getAllArtistAlbums.2',
-        message: 'Failed to get all artist albums: ' + error?.message,
-        error: error,
-      });
-    }
-  });
-};
-
-// ======================================================================
-// GET ALL ARTIST RELATED ALBUMS
-// ======================================================================
-
-export const getAllArtistRelatedAlbums = ({ accessToken, artistId, libraryId, serverBaseUrl }) => {
-  return new Promise((resolve, reject) => {
-    try {
-      const endpoint = endpointConfig.artist.getArtistDetails(serverBaseUrl, artistId);
-      const controller = new AbortController();
-      abortControllers.push(controller);
-
-      axios
-        .get(endpoint, {
-          headers: getRequestHeaders(accessToken),
-          params: {
-            includeRelated: 1,
-            includeRelatedCount: 999,
-            excludeFields: albumExcludeFields,
-            excludeElements: artistRelatedExcludeElements,
-            // excludeAllLeaves: 1,
-          },
-          signal: controller.signal,
-        })
-        .then((response) => {
-          resolve(plexTranspose.transposeArtistRelatedArray(response, libraryId, serverBaseUrl, accessToken));
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.getAllArtistRelatedAlbums.1',
-            message: 'Failed to get all artist related albums: ' + error?.message,
-            error: error,
-          });
-        })
-        .finally(() => {
-          abortControllers = abortControllers.filter((ctrl) => ctrl !== controller);
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.getAllArtistRelatedAlbums.2',
-        message: 'Failed to get all artist related albums: ' + error?.message,
-        error: error,
-      });
-    }
-  });
-};
-
-// ======================================================================
-// GET ALL ARTIST APPEARANCES
-// ======================================================================
-
-export const getAllArtistAppearanceAlbums = ({
+const plexRequest = ({
+  method = 'get',
+  url,
   accessToken,
-  artistId,
-  artistName,
-  libraryId,
-  serverBaseUrl,
-  store,
-  userId,
+  headers,
+  params,
+  data = null,
+  timeout,
+  signal,
+  trackAbort = true,
+  code,
+  label,
+  transform,
 }) => {
-  return new Promise((resolve, reject) => {
-    try {
-      getAllArtistAppearanceAlbumIds({
-        accessToken,
-        artistName,
-        serverBaseUrl,
-        libraryId,
-      })
-        .then((response) => {
-          if (response.length <= 0) {
-            resolve([]);
-          } else {
-            let artistAppearanceAlbums = [];
-            const allAlbums1 = store.getState().appModel.allAlbums;
+  let controller = null;
+  let onExternalAbort = null;
+  let effectiveSignal = signal;
 
-            // For each returned album ID, get the album details
-            const albumPromises = response.map((albumId) => {
-              // Check to see if we already have the album info in the store
-              const albumInfo1 = allAlbums1 ? allAlbums1?.find((album) => album.albumId === albumId) : null;
-              if (albumInfo1) {
-                artistAppearanceAlbums.push(albumInfo1);
-                return Promise.resolve();
-              }
-
-              // If not, get the album details
-              return new Promise((resolve2) => {
-                getAlbumDetails({
-                  accessToken,
-                  albumId,
-                  libraryId,
-                  serverBaseUrl,
-                })
-                  .then((response) => {
-                    artistAppearanceAlbums.push(response);
-                    resolve2();
-                  })
-                  .catch((error) => {
-                    reject({
-                      code: 'plex.getAllArtistAppearanceAlbums.1',
-                      message: 'Failed to get all artist appearance albums: ' + error?.message,
-                      error: error,
-                    });
-                  });
-              });
-            });
-
-            Promise.all(albumPromises)
-              .then(() => {
-                resolve(artistAppearanceAlbums);
-              })
-              .catch((error) => {
-                reject({
-                  code: 'plex.getAllArtistAppearanceAlbums.2',
-                  message: 'Failed to get all artist appearance albums: ' + error?.message,
-                  error: error,
-                });
-              });
-          }
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.getAllArtistAppearanceAlbums.3',
-            message: 'Failed to get all artist appearance albums: ' + error?.message,
-            error: error,
-          });
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.getAllArtistAppearanceAlbums.4',
-        message: 'Failed to get all artist appearance albums: ' + error?.message,
-        error: error,
-      });
+  if (trackAbort) {
+    controller = new AbortController();
+    abortControllers.push(controller);
+    if (signal) {
+      onExternalAbort = () => controller.abort();
+      if (signal.aborted) controller.abort();
+      else signal.addEventListener('abort', onExternalAbort, { once: true });
     }
+    effectiveSignal = controller.signal;
+  }
+
+  const config = {
+    headers: headers || getRequestHeaders(accessToken),
+    ...(params ? { params } : {}),
+    ...(timeout ? { timeout } : {}),
+    ...(effectiveSignal ? { signal: effectiveSignal } : {}),
+  };
+
+  const req = method === 'post' || method === 'put' ? axios[method](url, data, config) : axios[method](url, config);
+
+  return req
+    .then((response) => (transform ? transform(response) : undefined))
+    .catch((error) => {
+      throw { code, message: `${label}: ${error?.message}`, error };
+    })
+    .finally(() => {
+      if (signal && onExternalAbort) signal.removeEventListener('abort', onExternalAbort);
+      if (controller) abortControllers = abortControllers.filter((ctrl) => ctrl !== controller);
+    });
+};
+
+// ======================================================================
+// LIBRARY / ARTIST / ALBUM / FOLDER / PLAYLIST / COLLECTION / TAG / SEARCH
+// ======================================================================
+
+export const getAllLibraries = ({ accessToken, serverBaseUrl, timeout = undefined, signal = undefined }) =>
+  plexRequest({
+    url: endpointConfig.library.getAllLibraries(serverBaseUrl),
+    accessToken,
+    timeout,
+    signal,
+    trackAbort: false,
+    code: 'plex.getAllLibraries.1',
+    label: 'Failed to get all libraries',
+    transform: (res) => plexTranspose.transposeLibraryArray(res),
   });
+
+export const getAllArtists = ({ accessToken, libraryId, serverBaseUrl, signal = undefined }) =>
+  plexRequest({
+    url: endpointConfig.artist.getAllArtists(serverBaseUrl, libraryId),
+    accessToken,
+    signal,
+    params: { type: 8, excludeFields: artistExcludeFields, excludeElements },
+    code: 'plex.getAllArtists.1',
+    label: 'Failed to get all artists',
+    transform: (res) => plexTranspose.transposeArtistArray(res, libraryId, serverBaseUrl, accessToken),
+  });
+
+// Not supported by Plex API; kept for cross-service compatibility
+export const getAllAlbumArtists = () => Promise.resolve([]);
+
+export const getArtistDetails = ({ accessToken, artistId, libraryId, serverBaseUrl }) =>
+  plexRequest({
+    url: endpointConfig.artist.getArtistDetails(serverBaseUrl, artistId),
+    accessToken,
+    code: 'plex.getArtistDetails.1',
+    label: 'Failed to get artist details',
+    transform: (res) => plexTranspose.transposeArtistDetails(res, libraryId, serverBaseUrl, accessToken),
+  });
+
+export const getAllArtistAlbums = ({ accessToken, artistId, libraryId, serverBaseUrl }) =>
+  plexRequest({
+    url: endpointConfig.artist.getAllArtistAlbums(serverBaseUrl, artistId),
+    accessToken,
+    params: { excludeFields: albumExcludeFields, excludeElements },
+    code: 'plex.getAllArtistAlbums.1',
+    label: 'Failed to get all artist albums',
+    transform: (res) => plexTranspose.transposeAlbumArray(res, libraryId, serverBaseUrl, accessToken),
+  });
+
+export const getAllArtistRelatedAlbums = ({ accessToken, artistId, libraryId, serverBaseUrl }) =>
+  plexRequest({
+    url: endpointConfig.artist.getArtistDetails(serverBaseUrl, artistId),
+    accessToken,
+    params: {
+      includeRelated: 1,
+      includeRelatedCount: 999,
+      excludeFields: albumExcludeFields,
+      excludeElements: artistRelatedExcludeElements,
+    },
+    code: 'plex.getAllArtistRelatedAlbums.1',
+    label: 'Failed to get all artist related albums',
+    transform: (res) => plexTranspose.transposeArtistRelatedArray(res, libraryId, serverBaseUrl, accessToken),
+  });
+
+export const getAllArtistAppearanceAlbums = async ({ accessToken, artistName, libraryId, serverBaseUrl, store }) => {
+  try {
+    const albumIds = await getAllArtistAppearanceAlbumIds({ accessToken, artistName, serverBaseUrl, libraryId });
+    if (albumIds.length <= 0) return [];
+    const allAlbums = store.getState().appModel.allAlbums;
+    return await Promise.all(
+      albumIds.map((albumId) => {
+        const cached = allAlbums?.find((album) => album.albumId === albumId);
+        return cached || getAlbumDetails({ accessToken, albumId, libraryId, serverBaseUrl });
+      })
+    );
+  } catch (error) {
+    throw {
+      code: 'plex.getAllArtistAppearanceAlbums.3',
+      message: 'Failed to get all artist appearance albums: ' + error?.message,
+      error,
+    };
+  }
 };
 
 export const getAllArtistAppearanceAlbumIds = ({ accessToken, artistName, libraryId, serverBaseUrl }) => {
-  return new Promise((resolve, reject) => {
-    try {
-      const endpoint = endpointConfig.artist.getAllArtistAppearanceTracks(serverBaseUrl, libraryId);
-      const controller = new AbortController();
-      abortControllers.push(controller);
-
-      // [NOTE] we are using a query string because of the use of a != operator
-      const queryString = `?type=10&track.originalTitle=${encodeURIComponent(
-        artistName
-      )}&artist.title!=${encodeURIComponent(artistName)}&excludeFields=${albumExcludeFields}`;
-
-      axios
-        .get(endpoint + queryString, {
-          headers: getRequestHeaders(accessToken),
-          signal: controller.signal,
-        })
-        .then((response) => {
-          resolve(
-            plexTranspose.transposeArtistAppearanceAlbumIdsArray(response, libraryId, serverBaseUrl, accessToken)
-          );
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.getAllArtistAppearanceAlbumIds.1',
-            message: 'Failed to get all artist appearance album IDs: ' + error?.message,
-            error: error,
-          });
-        })
-        .finally(() => {
-          abortControllers = abortControllers.filter((ctrl) => ctrl !== controller);
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.getAllArtistAppearanceAlbumIds.2',
-        message: 'Failed to get all artist appearance album IDs: ' + error?.message,
-        error: error,
-      });
-    }
+  const endpoint = endpointConfig.artist.getAllArtistAppearanceTracks(serverBaseUrl, libraryId);
+  // Query string required because of the != operator
+  const queryString = `?type=10&track.originalTitle=${encodeURIComponent(
+    artistName
+  )}&artist.title!=${encodeURIComponent(artistName)}&excludeFields=${albumExcludeFields}`;
+  return plexRequest({
+    url: endpoint + queryString,
+    accessToken,
+    code: 'plex.getAllArtistAppearanceAlbumIds.1',
+    label: 'Failed to get all artist appearance album IDs',
+    transform: (res) =>
+      plexTranspose.transposeArtistAppearanceAlbumIdsArray(res, libraryId, serverBaseUrl, accessToken),
   });
 };
 
-// ======================================================================
-// GET ARTIST TRACKS
-// ======================================================================
+export const getAllArtistTracks = ({ accessToken, artistId, artistName, libraryId, serverBaseUrl }) => {
+  const endpoint = endpointConfig.artist.getAllArtistTracks(serverBaseUrl, libraryId);
+  const queryString = `?type=10&track.originalTitle=${encodeURIComponent(
+    artistName
+  )}&artist.title!=${encodeURIComponent(artistName)}&excludeFields=${albumExcludeFields}`;
 
-export const getAllArtistTracks = ({ accessToken, artistId, artistName, libraryId, serverBaseUrl, userId }) => {
-  return new Promise((resolve, reject) => {
-    try {
-      const endpoint = endpointConfig.artist.getAllArtistTracks(serverBaseUrl, libraryId);
-      const controller1 = new AbortController();
-      const controller2 = new AbortController();
-      abortControllers.push(controller1, controller2);
-
-      // Request 1: Get artist's own tracks
-      const artistTracksRequest = axios.get(endpoint, {
-        headers: getRequestHeaders(accessToken),
-        params: {
-          type: 10,
-          'artist.id': artistId,
-          excludeFields: albumExcludeFields,
-        },
-        signal: controller1.signal,
-      });
-
-      // Request 2: Get artist appearance tracks
-      // [NOTE] we are using a query string because of the use of a != operator
-      const queryString = `?type=10&track.originalTitle=${encodeURIComponent(
-        artistName
-      )}&artist.title!=${encodeURIComponent(artistName)}&excludeFields=${albumExcludeFields}`;
-      const appearanceTracksRequest = axios.get(endpoint + queryString, {
-        headers: getRequestHeaders(accessToken),
-        signal: controller2.signal,
-      });
-
-      Promise.all([artistTracksRequest, appearanceTracksRequest])
-        .then(([artistResponse, appearanceResponse]) => {
-          const artistTracks = plexTranspose.transposeTrackArray(artistResponse, libraryId, serverBaseUrl, accessToken);
-          const appearanceTracks = plexTranspose.transposeTrackArray(
-            appearanceResponse,
-            libraryId,
-            serverBaseUrl,
-            accessToken
-          );
-          resolve([...artistTracks, ...appearanceTracks]);
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.getAllArtistTracks.1',
-            message: 'Failed to get all artist tracks: ' + error?.message,
-            error: error,
-          });
-        })
-        .finally(() => {
-          abortControllers = abortControllers.filter((ctrl) => ctrl !== controller1 && ctrl !== controller2);
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.getAllArtistTracks.2',
-        message: 'Failed to get all artist tracks: ' + error?.message,
-        error: error,
-      });
-    }
-  });
+  return Promise.all([
+    plexRequest({
+      url: endpoint,
+      accessToken,
+      params: { type: 10, 'artist.id': artistId, excludeFields: albumExcludeFields },
+      code: 'plex.getAllArtistTracks.1',
+      label: 'Failed to get all artist tracks',
+      transform: (res) => plexTranspose.transposeTrackArray(res, libraryId, serverBaseUrl, accessToken),
+    }),
+    plexRequest({
+      url: endpoint + queryString,
+      accessToken,
+      code: 'plex.getAllArtistTracks.1',
+      label: 'Failed to get all artist tracks',
+      transform: (res) => plexTranspose.transposeTrackArray(res, libraryId, serverBaseUrl, accessToken),
+    }),
+  ]).then(([artistTracks, appearanceTracks]) => [...artistTracks, ...appearanceTracks]);
 };
 
-// ======================================================================
-// GET ALL ALBUMS
-// ======================================================================
-
-export const getAllAlbums = ({ accessToken, libraryId, serverBaseUrl, signal = undefined }) => {
-  return new Promise((resolve, reject) => {
-    try {
-      const endpoint = endpointConfig.album.getAllAlbums(serverBaseUrl, libraryId);
-      const controller = new AbortController();
-      abortControllers.push(controller);
-      const onExternalAbort = () => controller.abort();
-      if (signal) {
-        if (signal.aborted) {
-          controller.abort();
-        } else {
-          signal.addEventListener('abort', onExternalAbort, { once: true });
-        }
-      }
-
-      axios
-        .get(endpoint, {
-          headers: getRequestHeaders(accessToken),
-          params: {
-            type: 9,
-            excludeFields: albumExcludeFields,
-            excludeElements: excludeElements,
-          },
-          signal: controller.signal,
-        })
-        .then((response) => {
-          resolve(plexTranspose.transposeAlbumArray(response, libraryId, serverBaseUrl, accessToken));
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.getAllAlbums.1',
-            message: 'Failed to get all albums: ' + error?.message,
-            error: error,
-          });
-        })
-        .finally(() => {
-          if (signal) signal.removeEventListener('abort', onExternalAbort);
-          abortControllers = abortControllers.filter((ctrl) => ctrl !== controller);
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.getAllAlbums.2',
-        message: 'Failed to get all albums: ' + error?.message,
-        error: error,
-      });
-    }
+export const getAllAlbums = ({ accessToken, libraryId, serverBaseUrl, signal = undefined }) =>
+  plexRequest({
+    url: endpointConfig.album.getAllAlbums(serverBaseUrl, libraryId),
+    accessToken,
+    signal,
+    params: { type: 9, excludeFields: albumExcludeFields, excludeElements },
+    code: 'plex.getAllAlbums.1',
+    label: 'Failed to get all albums',
+    transform: (res) => plexTranspose.transposeAlbumArray(res, libraryId, serverBaseUrl, accessToken),
   });
-};
 
-// ======================================================================
-// GET ALBUM DETAILS
-// ======================================================================
-
-export const getAlbumDetails = ({ accessToken, albumId, libraryId, serverBaseUrl }) => {
-  return new Promise((resolve, reject) => {
-    try {
-      const endpoint = endpointConfig.album.getAlbumDetails(serverBaseUrl, albumId);
-      const controller = new AbortController();
-      abortControllers.push(controller);
-
-      axios
-        .get(endpoint, {
-          headers: getRequestHeaders(accessToken),
-          signal: controller.signal,
-        })
-        .then((response) => {
-          resolve(plexTranspose.transposeAlbumDetails(response, libraryId, serverBaseUrl, accessToken));
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.getAlbumDetails.1',
-            message: 'Failed to get album details: ' + error?.message,
-            error: error,
-          });
-        })
-        .finally(() => {
-          abortControllers = abortControllers.filter((ctrl) => ctrl !== controller);
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.getAlbumDetails.2',
-        message: 'Failed to get album details: ' + error?.message,
-        error: error,
-      });
-    }
+export const getAlbumDetails = ({ accessToken, albumId, libraryId, serverBaseUrl }) =>
+  plexRequest({
+    url: endpointConfig.album.getAlbumDetails(serverBaseUrl, albumId),
+    accessToken,
+    code: 'plex.getAlbumDetails.1',
+    label: 'Failed to get album details',
+    transform: (res) => plexTranspose.transposeAlbumDetails(res, libraryId, serverBaseUrl, accessToken),
   });
-};
 
-// ======================================================================
-// GET ALBUM TRACKS
-// ======================================================================
-
-export const getAlbumTracks = ({ accessToken, albumId, libraryId, serverBaseUrl, userId }) => {
-  return new Promise((resolve, reject) => {
-    try {
-      const endpoint = endpointConfig.album.getAlbumTracks(serverBaseUrl, albumId);
-      const controller = new AbortController();
-      abortControllers.push(controller);
-
-      axios
-        .get(endpoint, {
-          headers: getRequestHeaders(accessToken),
-          params: {
-            excludeFields: trackExcludeFields,
-            excludeElements: excludeElements,
-          },
-          signal: controller.signal,
-        })
-        .then((response) => {
-          resolve(plexTranspose.transposeTrackArray(response, libraryId, serverBaseUrl, accessToken));
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.getAlbumTracks.1',
-            message: 'Failed to get album tracks: ' + error?.message,
-            error: error,
-          });
-        })
-        .finally(() => {
-          abortControllers = abortControllers.filter((ctrl) => ctrl !== controller);
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.getAlbumTracks.2',
-        message: 'Failed to get album tracks: ' + error?.message,
-        error: error,
-      });
-    }
+export const getAlbumTracks = ({ accessToken, albumId, libraryId, serverBaseUrl }) =>
+  plexRequest({
+    url: endpointConfig.album.getAlbumTracks(serverBaseUrl, albumId),
+    accessToken,
+    params: { excludeFields: trackExcludeFields, excludeElements },
+    code: 'plex.getAlbumTracks.1',
+    label: 'Failed to get album tracks',
+    transform: (res) => plexTranspose.transposeTrackArray(res, libraryId, serverBaseUrl, accessToken),
   });
-};
-
-// ======================================================================
-// GET FOLDER ITEMS
-// ======================================================================
 
 export const getFolderItems = ({ accessToken, folderId, libraryId, serverBaseUrl }) => {
-  return new Promise((resolve, reject) => {
-    try {
-      const endpoint = endpointConfig.folder.getFolderItems(serverBaseUrl, libraryId);
-      const controller = new AbortController();
-      abortControllers.push(controller);
-
-      if (folderId !== 'root' && (isNaN(folderId) || folderId === null || folderId === undefined)) {
-        const error = new Error('Invalid folder ID');
-        error.status = 404;
-        reject({
-          code: 'plex.getFolderItems.1',
-          message: 'Invalid folder ID provided',
-          error: error,
-        });
-        return;
-      }
-
-      axios
-        .get(endpoint, {
-          headers: getRequestHeaders(accessToken),
-          params: {
-            parent: folderId,
-          },
-          signal: controller.signal,
-        })
-        .then((response) => {
-          resolve(plexTranspose.transposeFolderArray(response, libraryId, serverBaseUrl, accessToken));
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.getFolderItems.2',
-            message: 'Failed to get folder items: ' + error?.message,
-            error: error,
-          });
-        })
-        .finally(() => {
-          abortControllers = abortControllers.filter((ctrl) => ctrl !== controller);
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.getFolderItems.3',
-        message: 'Failed to get folder items: ' + error?.message,
-        error: error,
-      });
-    }
+  if (folderId !== 'root' && (isNaN(folderId) || folderId === null || folderId === undefined)) {
+    const error = new Error('Invalid folder ID');
+    error.status = 404;
+    return Promise.reject({ code: 'plex.getFolderItems.1', message: 'Invalid folder ID provided', error });
+  }
+  return plexRequest({
+    url: endpointConfig.folder.getFolderItems(serverBaseUrl, libraryId),
+    accessToken,
+    params: { parent: folderId },
+    code: 'plex.getFolderItems.2',
+    label: 'Failed to get folder items',
+    transform: (res) => plexTranspose.transposeFolderArray(res, libraryId, serverBaseUrl, accessToken),
   });
 };
 
-// ======================================================================
-// GET ALL PLAYLISTS
-// ======================================================================
-
-export const getAllPlaylists = ({ accessToken, libraryId, serverBaseUrl, timeStamp, allPlaylistEdits, userId }) => {
-  return new Promise((resolve, reject) => {
-    try {
-      const endpoint = endpointConfig.playlist.getAllPlaylists(serverBaseUrl, libraryId);
-      const controller = new AbortController();
-      abortControllers.push(controller);
-
-      axios
-        .get(endpoint, {
-          headers: getRequestHeaders(accessToken),
-          params: {
-            playlistType: 'audio',
-            sectionID: libraryId,
-            excludeFields: playlistExcludeFields,
-          },
-          signal: controller.signal,
-        })
-        .then((response) => {
-          resolve(
-            plexTranspose.transposePlaylistArray(
-              response,
-              libraryId,
-              serverBaseUrl,
-              accessToken,
-              timeStamp,
-              allPlaylistEdits
-            )
-          );
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.getAllPlaylists.1',
-            message: 'Failed to get all playlists: ' + error?.message,
-            error: error,
-          });
-        })
-        .finally(() => {
-          abortControllers = abortControllers.filter((ctrl) => ctrl !== controller);
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.getAllPlaylists.2',
-        message: 'Failed to get all playlists: ' + error?.message,
-        error: error,
-      });
-    }
+export const getAllPlaylists = ({ accessToken, libraryId, serverBaseUrl, timeStamp, allPlaylistEdits }) =>
+  plexRequest({
+    url: endpointConfig.playlist.getAllPlaylists(serverBaseUrl, libraryId),
+    accessToken,
+    params: { playlistType: 'audio', sectionID: libraryId, excludeFields: playlistExcludeFields },
+    code: 'plex.getAllPlaylists.1',
+    label: 'Failed to get all playlists',
+    transform: (res) =>
+      plexTranspose.transposePlaylistArray(res, libraryId, serverBaseUrl, accessToken, timeStamp, allPlaylistEdits),
   });
-};
 
-// ======================================================================
-// GET PLAYLIST DETAILS
-// ======================================================================
-
-export const getPlaylistDetails = ({ accessToken, libraryId, playlistId, serverBaseUrl, timeStamp, userId }) => {
-  return new Promise((resolve, reject) => {
-    try {
-      const endpoint = endpointConfig.playlist.getPlaylistDetails(serverBaseUrl, playlistId);
-      const controller = new AbortController();
-      abortControllers.push(controller);
-
-      axios
-        .get(endpoint, {
-          headers: getRequestHeaders(accessToken),
-          signal: controller.signal,
-        })
-        .then((response) => {
-          resolve(plexTranspose.transposePlaylistDetails(response, libraryId, serverBaseUrl, accessToken, timeStamp));
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.getPlaylistDetails.1',
-            message: 'Failed to get playlist details: ' + error?.message,
-            error: error,
-          });
-        })
-        .finally(() => {
-          abortControllers = abortControllers.filter((ctrl) => ctrl !== controller);
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.getPlaylistDetails.2',
-        message: 'Failed to get playlist details: ' + error?.message,
-        error: error,
-      });
-    }
+export const getPlaylistDetails = ({ accessToken, libraryId, playlistId, serverBaseUrl, timeStamp }) =>
+  plexRequest({
+    url: endpointConfig.playlist.getPlaylistDetails(serverBaseUrl, playlistId),
+    accessToken,
+    code: 'plex.getPlaylistDetails.1',
+    label: 'Failed to get playlist details',
+    transform: (res) => plexTranspose.transposePlaylistDetails(res, libraryId, serverBaseUrl, accessToken, timeStamp),
   });
-};
 
-// ======================================================================
-// GET PLAYLIST TRACKS
-// ======================================================================
-
-export const getPlaylistTracks = ({ accessToken, libraryId, playlistId, serverBaseUrl }) => {
-  return new Promise((resolve, reject) => {
-    try {
-      const endpoint = endpointConfig.playlist.getPlaylistTracks(serverBaseUrl, playlistId);
-      const controller = new AbortController();
-      abortControllers.push(controller);
-
-      axios
-        .get(endpoint, {
-          headers: getRequestHeaders(accessToken),
-          params: {
-            excludeFields: trackExcludeFields,
-            excludeElements: excludeElements,
-          },
-          signal: controller.signal,
-        })
-        .then((response) => {
-          resolve(plexTranspose.transposeTrackArray(response, libraryId, serverBaseUrl, accessToken));
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.getPlaylistTracks.1',
-            message: 'Failed to get playlist tracks: ' + error?.message,
-            error: error,
-          });
-        })
-        .finally(() => {
-          abortControllers = abortControllers.filter((ctrl) => ctrl !== controller);
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.getPlaylistTracks.2',
-        message: 'Failed to get playlist tracks: ' + error?.message,
-        error: error,
-      });
-    }
+export const getPlaylistTracks = ({ accessToken, libraryId, playlistId, serverBaseUrl }) =>
+  plexRequest({
+    url: endpointConfig.playlist.getPlaylistTracks(serverBaseUrl, playlistId),
+    accessToken,
+    params: { excludeFields: trackExcludeFields, excludeElements },
+    code: 'plex.getPlaylistTracks.1',
+    label: 'Failed to get playlist tracks',
+    transform: (res) => plexTranspose.transposeTrackArray(res, libraryId, serverBaseUrl, accessToken),
   });
-};
-
-// ======================================================================
-// CREATE PLAYLIST
-// ======================================================================
 
 export const createPlaylist = ({ accessToken, libraryId, serverId, serverBaseUrl, title, itemIds }) => {
-  return new Promise((resolve, reject) => {
-    try {
-      const endpoint = endpointConfig.playlist.createPlaylist(serverBaseUrl);
-      const uri = itemIds?.length
-        ? `server://${serverId}/com.plexapp.plugins.library/library/metadata/${itemIds.join(',')}`
-        : `server://${serverId}/com.plexapp.plugins.library/library/sections/${libraryId}`;
-      axios
-        .post(endpoint, null, {
-          headers: getRequestHeaders(accessToken),
-          params: {
-            title,
-            type: 'audio',
-            smart: 0,
-            sectionID: libraryId,
-            uri,
-          },
-        })
-        .then((response) => {
-          resolve(response.data?.MediaContainer?.Metadata?.[0]);
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.createPlaylist.1',
-            message: 'Failed to create playlist: ' + error?.message,
-            error: error,
-          });
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.createPlaylist.2',
-        message: 'Failed to create playlist: ' + error?.message,
-        error: error,
-      });
-    }
+  const uri = itemIds?.length
+    ? `server://${serverId}/com.plexapp.plugins.library/library/metadata/${itemIds.join(',')}`
+    : `server://${serverId}/com.plexapp.plugins.library/library/sections/${libraryId}`;
+  return plexRequest({
+    method: 'post',
+    url: endpointConfig.playlist.createPlaylist(serverBaseUrl),
+    accessToken,
+    trackAbort: false,
+    params: { title, type: 'audio', smart: 0, sectionID: libraryId, uri },
+    code: 'plex.createPlaylist.1',
+    label: 'Failed to create playlist',
+    transform: (res) => res.data?.MediaContainer?.Metadata?.[0],
   });
 };
 
-// ======================================================================
-// EDIT PLAYLIST
-// ======================================================================
-
-export const editPlaylist = ({ accessToken, serverBaseUrl, playlistId, title }) => {
-  return new Promise((resolve, reject) => {
-    try {
-      const endpoint = endpointConfig.playlist.editPlaylist(serverBaseUrl, playlistId);
-      axios
-        .put(endpoint, null, {
-          headers: getRequestHeaders(accessToken),
-          params: {
-            ...(title !== undefined && { title }),
-          },
-        })
-        .then(() => {
-          resolve();
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.editPlaylist.1',
-            message: 'Failed to edit playlist: ' + error?.message,
-            error: error,
-          });
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.editPlaylist.2',
-        message: 'Failed to edit playlist: ' + error?.message,
-        error: error,
-      });
-    }
+export const editPlaylist = ({ accessToken, serverBaseUrl, playlistId, title }) =>
+  plexRequest({
+    method: 'put',
+    url: endpointConfig.playlist.editPlaylist(serverBaseUrl, playlistId),
+    accessToken,
+    trackAbort: false,
+    params: { ...(title !== undefined && { title }) },
+    code: 'plex.editPlaylist.1',
+    label: 'Failed to edit playlist',
   });
-};
 
-// ======================================================================
-// DELETE PLAYLIST
-// ======================================================================
-
-export const deletePlaylist = ({ accessToken, serverBaseUrl, playlistId }) => {
-  return new Promise((resolve, reject) => {
-    try {
-      const endpoint = endpointConfig.playlist.deletePlaylist(serverBaseUrl, playlistId);
-      axios
-        .delete(endpoint, {
-          headers: getRequestHeaders(accessToken),
-        })
-        .then(() => {
-          resolve();
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.deletePlaylist.1',
-            message: 'Failed to delete playlist: ' + error?.message,
-            error: error,
-          });
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.deletePlaylist.2',
-        message: 'Failed to delete playlist: ' + error?.message,
-        error: error,
-      });
-    }
+export const deletePlaylist = ({ accessToken, serverBaseUrl, playlistId }) =>
+  plexRequest({
+    method: 'delete',
+    url: endpointConfig.playlist.deletePlaylist(serverBaseUrl, playlistId),
+    accessToken,
+    trackAbort: false,
+    code: 'plex.deletePlaylist.1',
+    label: 'Failed to delete playlist',
   });
-};
 
-// ======================================================================
-// ADD TRACK TO PLAYLIST
-// ======================================================================
-
-export const addTracksToPlaylist = ({ accessToken, serverBaseUrl, playlistId, serverId, trackIds }) => {
-  return new Promise((resolve, reject) => {
-    try {
-      const endpoint = endpointConfig.playlist.addTracksToPlaylist(serverBaseUrl, playlistId);
-      axios
-        .put(endpoint, null, {
-          headers: getRequestHeaders(accessToken),
-          params: {
-            uri: `server://${serverId}/com.plexapp.plugins.library/library/metadata/${trackIds.join(',')}`,
-          },
-        })
-        .then(() => {
-          resolve();
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.addTracksToPlaylist.1',
-            message: 'Failed to add track to playlist: ' + error?.message,
-            error: error,
-          });
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.addTracksToPlaylist.2',
-        message: 'Failed to add track to playlist: ' + error?.message,
-        error: error,
-      });
-    }
+export const addTracksToPlaylist = ({ accessToken, serverBaseUrl, playlistId, serverId, trackIds }) =>
+  plexRequest({
+    method: 'put',
+    url: endpointConfig.playlist.addTracksToPlaylist(serverBaseUrl, playlistId),
+    accessToken,
+    trackAbort: false,
+    params: { uri: `server://${serverId}/com.plexapp.plugins.library/library/metadata/${trackIds.join(',')}` },
+    code: 'plex.addTracksToPlaylist.1',
+    label: 'Failed to add track to playlist',
   });
-};
 
-// ======================================================================
-// REMOVE TRACK FROM PLAYLIST
-// ======================================================================
-
-export const removeTrackFromPlaylist = ({ accessToken, serverBaseUrl, playlistId, playlistItemId }) => {
-  return new Promise((resolve, reject) => {
-    try {
-      const endpoint = endpointConfig.playlist.removeTrackFromPlaylist(serverBaseUrl, playlistId, playlistItemId);
-      axios
-        .delete(endpoint, {
-          headers: getRequestHeaders(accessToken),
-        })
-        .then(() => {
-          resolve();
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.removeTrackFromPlaylist.1',
-            message: 'Failed to remove track from playlist: ' + error?.message,
-            error: error,
-          });
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.removeTrackFromPlaylist.2',
-        message: 'Failed to remove track from playlist: ' + error?.message,
-        error: error,
-      });
-    }
+export const removeTrackFromPlaylist = ({ accessToken, serverBaseUrl, playlistId, playlistItemId }) =>
+  plexRequest({
+    method: 'delete',
+    url: endpointConfig.playlist.removeTrackFromPlaylist(serverBaseUrl, playlistId, playlistItemId),
+    accessToken,
+    trackAbort: false,
+    code: 'plex.removeTrackFromPlaylist.1',
+    label: 'Failed to remove track from playlist',
   });
-};
 
-// ======================================================================
-// REMOVE TRACKS FROM PLAYLIST
-// ======================================================================
-
-// [NOTE] Plex has no bulk-remove endpoint, so this just loops removeTrackFromPlaylist -
-// exists purely so bridge.js can call the same function name across both services
-
-export const removeTracksFromPlaylist = ({ accessToken, serverBaseUrl, playlistId, playlistItemIds }) => {
-  return Promise.all(
+export const removeTracksFromPlaylist = ({ accessToken, serverBaseUrl, playlistId, playlistItemIds }) =>
+  Promise.all(
     playlistItemIds.map((playlistItemId) =>
       removeTrackFromPlaylist({ accessToken, serverBaseUrl, playlistId, playlistItemId })
     )
   );
-};
 
-// ======================================================================
-// MOVE PLAYLIST ITEM
-// ======================================================================
-
-export const movePlaylistItem = ({ accessToken, serverBaseUrl, playlistId, playlistItemId, afterPlaylistItemId }) => {
-  return new Promise((resolve, reject) => {
-    try {
-      const endpoint = endpointConfig.playlist.movePlaylistItem(serverBaseUrl, playlistId, playlistItemId);
-      axios
-        .put(endpoint, null, {
-          headers: getRequestHeaders(accessToken),
-          params: {
-            ...(afterPlaylistItemId != null && {
-              after: afterPlaylistItemId,
-            }),
-          },
-        })
-        .then(() => {
-          resolve();
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.movePlaylistItem.1',
-            message: 'Failed to move playlist item: ' + error?.message,
-            error: error,
-          });
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.movePlaylistItem.2',
-        message: 'Failed to move playlist item: ' + error?.message,
-        error: error,
-      });
-    }
+export const movePlaylistItem = ({ accessToken, serverBaseUrl, playlistId, playlistItemId, afterPlaylistItemId }) =>
+  plexRequest({
+    method: 'put',
+    url: endpointConfig.playlist.movePlaylistItem(serverBaseUrl, playlistId, playlistItemId),
+    accessToken,
+    trackAbort: false,
+    params: { ...(afterPlaylistItemId != null && { after: afterPlaylistItemId }) },
+    code: 'plex.movePlaylistItem.1',
+    label: 'Failed to move playlist item',
   });
-};
 
-// ======================================================================
-// GET SHARED MEDIA
-// ======================================================================
-
-export const getSharedMedia = ({ accessToken, serverBaseUrl }) => {
-  return new Promise((resolve, reject) => {
-    try {
-      const endpoint = endpointConfig.shared.getSharedMedia(serverBaseUrl);
-      const controller = new AbortController();
-      abortControllers.push(controller);
-
-      axios
-        .get(endpoint, {
-          headers: getRequestHeaders(accessToken),
-          params: {
-            includeCollections: 1,
-            includeExternalMedia: 1,
-            includeAdvanced: 1,
-            includeMeta: 1,
-            type: '8,9,10,15', // artists, albums, tracks, playlists
-          },
-          signal: controller.signal,
-        })
-        .then((response) => {
-          resolve(response.data.MediaContainer.Metadata);
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.getSharedMedia.1',
-            message: 'Failed to get shared media: ' + error?.message,
-            error: error,
-          });
-        })
-        .finally(() => {
-          abortControllers = abortControllers.filter((ctrl) => ctrl !== controller);
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.getSharedMedia.2',
-        message: 'Failed to get shared media: ' + error?.message,
-        error: error,
-      });
-    }
+export const getSharedMedia = ({ accessToken, serverBaseUrl }) =>
+  plexRequest({
+    url: endpointConfig.shared.getSharedMedia(serverBaseUrl),
+    accessToken,
+    params: {
+      includeCollections: 1,
+      includeExternalMedia: 1,
+      includeAdvanced: 1,
+      includeMeta: 1,
+      type: '8,9,10,15',
+    },
+    code: 'plex.getSharedMedia.1',
+    label: 'Failed to get shared media',
+    transform: (res) => res.data.MediaContainer.Metadata,
   });
-};
 
-// ======================================================================
-// GET ALL COLLECTIONS
-// ======================================================================
-
-export const getAllCollections = ({ accessToken, libraryId, serverBaseUrl }) => {
-  return new Promise((resolve, reject) => {
-    try {
-      const endpoint = endpointConfig.collection.getAllCollections(serverBaseUrl, libraryId);
-      const controller = new AbortController();
-      abortControllers.push(controller);
-
-      axios
-        .get(endpoint, {
-          headers: getRequestHeaders(accessToken),
-          signal: controller.signal,
-        })
-        .then((response) => {
-          resolve(plexTranspose.transposeCollectionArray(response, libraryId, serverBaseUrl, accessToken));
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.getAllCollections.1',
-            message: 'Failed to get all collections: ' + error?.message,
-            error: error,
-          });
-        })
-        .finally(() => {
-          abortControllers = abortControllers.filter((ctrl) => ctrl !== controller);
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.getAllCollections.2',
-        message: 'Failed to get all collections: ' + error?.message,
-        error: error,
-      });
-    }
+export const getAllCollections = ({ accessToken, libraryId, serverBaseUrl }) =>
+  plexRequest({
+    url: endpointConfig.collection.getAllCollections(serverBaseUrl, libraryId),
+    accessToken,
+    code: 'plex.getAllCollections.1',
+    label: 'Failed to get all collections',
+    transform: (res) => plexTranspose.transposeCollectionArray(res, libraryId, serverBaseUrl, accessToken),
   });
-};
 
-// ======================================================================
-// GET COLLECTION ITEMS
-// ======================================================================
-
-export const getCollectionItems = ({ accessToken, collectionId, libraryId, serverBaseUrl, typeKey }) => {
-  return new Promise((resolve, reject) => {
-    try {
-      const endpoint = endpointConfig.collection.getCollectionItems(serverBaseUrl, collectionId);
-      const controller = new AbortController();
-      abortControllers.push(controller);
-
-      axios
-        .get(endpoint, {
-          headers: getRequestHeaders(accessToken),
-          params: {
-            excludeFields: artistAndAlbumExcludeFields,
-            excludeElements: excludeElements,
-          },
-          signal: controller.signal,
-        })
-        .then((response) => {
-          resolve(plexTranspose.transposeCollectionItemArray(response, libraryId, serverBaseUrl, accessToken, typeKey));
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.getCollectionItems.1',
-            message: 'Failed to get all collection items: ' + error?.message,
-            error: error,
-          });
-        })
-        .finally(() => {
-          abortControllers = abortControllers.filter((ctrl) => ctrl !== controller);
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.getCollectionItems.2',
-        message: 'Failed to get all collection items: ' + error?.message,
-        error: error,
-      });
-    }
+export const getCollectionItems = ({ accessToken, collectionId, libraryId, serverBaseUrl, typeKey }) =>
+  plexRequest({
+    url: endpointConfig.collection.getCollectionItems(serverBaseUrl, collectionId),
+    accessToken,
+    params: { excludeFields: artistAndAlbumExcludeFields, excludeElements },
+    code: 'plex.getCollectionItems.1',
+    label: 'Failed to get all collection items',
+    transform: (res) => plexTranspose.transposeCollectionItemArray(res, libraryId, serverBaseUrl, accessToken, typeKey),
   });
-};
-
-// ======================================================================
-// CREATE COLLECTION
-// ======================================================================
 
 export const createCollection = ({ accessToken, libraryId, serverId, serverBaseUrl, title, type, itemIds }) => {
-  return new Promise((resolve, reject) => {
-    try {
-      if (!itemIds?.length) {
-        throw new Error('At least one item is required to create a collection');
-      }
-      const endpoint = endpointConfig.collection.createCollection(serverBaseUrl);
-      axios
-        .post(endpoint, null, {
-          headers: getRequestHeaders(accessToken),
-          params: {
-            title,
-            type: type === 'artist' ? 8 : 9,
-            smart: 0,
-            sectionId: libraryId,
-            uri: `server://${serverId}/com.plexapp.plugins.library/library/metadata/${itemIds.join(',')}`,
-          },
-        })
-        .then((response) => {
-          resolve(response.data?.MediaContainer?.Metadata?.[0]);
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.createCollection.1',
-            message: 'Failed to create collection: ' + error?.message,
-            error: error,
-          });
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.createCollection.2',
-        message: 'Failed to create collection: ' + error?.message,
-        error: error,
-      });
-    }
+  if (!itemIds?.length) {
+    const error = new Error('At least one item is required to create a collection');
+    return Promise.reject({
+      code: 'plex.createCollection.2',
+      message: 'Failed to create collection: ' + error.message,
+      error,
+    });
+  }
+  return plexRequest({
+    method: 'post',
+    url: endpointConfig.collection.createCollection(serverBaseUrl),
+    accessToken,
+    trackAbort: false,
+    params: {
+      title,
+      type: type === 'artist' ? 8 : 9,
+      smart: 0,
+      sectionId: libraryId,
+      uri: `server://${serverId}/com.plexapp.plugins.library/library/metadata/${itemIds.join(',')}`,
+    },
+    code: 'plex.createCollection.1',
+    label: 'Failed to create collection',
+    transform: (res) => res.data?.MediaContainer?.Metadata?.[0],
   });
 };
-
-// ======================================================================
-// EDIT COLLECTION
-// ======================================================================
 
 export const editCollection = ({ accessToken, serverBaseUrl, collectionId, title, sortTitle }) => {
-  return new Promise((resolve, reject) => {
-    try {
-      const endpoint = endpointConfig.collection.editCollection(serverBaseUrl, collectionId);
-      // [NOTE] a plain titleSort param is silently ignored. A set sort title is locked so Plex keeps it,
-      // and an empty one is unlocked so Plex generates its own again
-      const trimmedSortTitle = sortTitle?.trim();
-      axios
-        .put(endpoint, null, {
-          headers: getRequestHeaders(accessToken),
-          params: {
-            ...(title !== undefined && { title }),
-            ...(sortTitle !== undefined && {
-              'titleSort.value': trimmedSortTitle,
-              'titleSort.locked': trimmedSortTitle ? 1 : 0,
-            }),
-          },
-        })
-        .then(() => {
-          resolve();
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.editCollection.1',
-            message: 'Failed to edit collection: ' + error?.message,
-            error: error,
-          });
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.editCollection.2',
-        message: 'Failed to edit collection: ' + error?.message,
-        error: error,
-      });
-    }
+  // A plain titleSort param is silently ignored; locked=1 sets it, locked=0 clears it
+  const trimmedSortTitle = sortTitle?.trim();
+  return plexRequest({
+    method: 'put',
+    url: endpointConfig.collection.editCollection(serverBaseUrl, collectionId),
+    accessToken,
+    trackAbort: false,
+    params: {
+      ...(title !== undefined && { title }),
+      ...(sortTitle !== undefined && {
+        'titleSort.value': trimmedSortTitle,
+        'titleSort.locked': trimmedSortTitle ? 1 : 0,
+      }),
+    },
+    code: 'plex.editCollection.1',
+    label: 'Failed to edit collection',
   });
 };
 
-// ======================================================================
-// DELETE COLLECTION
-// ======================================================================
-
-export const deleteCollection = ({ accessToken, serverBaseUrl, collectionId }) => {
-  return new Promise((resolve, reject) => {
-    try {
-      const endpoint = endpointConfig.collection.deleteCollection(serverBaseUrl, collectionId);
-      axios
-        .delete(endpoint, {
-          headers: getRequestHeaders(accessToken),
-        })
-        .then(() => {
-          resolve();
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.deleteCollection.1',
-            message: 'Failed to delete collection: ' + error?.message,
-            error: error,
-          });
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.deleteCollection.2',
-        message: 'Failed to delete collection: ' + error?.message,
-        error: error,
-      });
-    }
+export const deleteCollection = ({ accessToken, serverBaseUrl, collectionId }) =>
+  plexRequest({
+    method: 'delete',
+    url: endpointConfig.collection.deleteCollection(serverBaseUrl, collectionId),
+    accessToken,
+    trackAbort: false,
+    code: 'plex.deleteCollection.1',
+    label: 'Failed to delete collection',
   });
-};
 
-// ======================================================================
-// ADD ITEMS TO COLLECTION
-// ======================================================================
-
-export const addItemsToCollection = ({ accessToken, serverBaseUrl, collectionId, serverId, itemIds }) => {
-  return new Promise((resolve, reject) => {
-    try {
-      const endpoint = endpointConfig.collection.addItemsToCollection(serverBaseUrl, collectionId);
-      axios
-        .put(endpoint, null, {
-          headers: getRequestHeaders(accessToken),
-          params: {
-            uri: `server://${serverId}/com.plexapp.plugins.library/library/metadata/${itemIds.join(',')}`,
-          },
-        })
-        .then(() => {
-          resolve();
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.addItemsToCollection.1',
-            message: 'Failed to add items to collection: ' + error?.message,
-            error: error,
-          });
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.addItemsToCollection.2',
-        message: 'Failed to add items to collection: ' + error?.message,
-        error: error,
-      });
-    }
+export const addItemsToCollection = ({ accessToken, serverBaseUrl, collectionId, serverId, itemIds }) =>
+  plexRequest({
+    method: 'put',
+    url: endpointConfig.collection.addItemsToCollection(serverBaseUrl, collectionId),
+    accessToken,
+    trackAbort: false,
+    params: { uri: `server://${serverId}/com.plexapp.plugins.library/library/metadata/${itemIds.join(',')}` },
+    code: 'plex.addItemsToCollection.1',
+    label: 'Failed to add items to collection',
   });
-};
 
-// ======================================================================
-// REMOVE ITEM FROM COLLECTION
-// ======================================================================
-
-export const removeItemFromCollection = ({ accessToken, serverBaseUrl, collectionId, itemId }) => {
-  return new Promise((resolve, reject) => {
-    try {
-      const endpoint = endpointConfig.collection.removeItemFromCollection(serverBaseUrl, collectionId, itemId);
-      axios
-        .delete(endpoint, {
-          headers: getRequestHeaders(accessToken),
-        })
-        .then(() => {
-          resolve();
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.removeItemFromCollection.1',
-            message: 'Failed to remove item from collection: ' + error?.message,
-            error: error,
-          });
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.removeItemFromCollection.2',
-        message: 'Failed to remove item from collection: ' + error?.message,
-        error: error,
-      });
-    }
+export const removeItemFromCollection = ({ accessToken, serverBaseUrl, collectionId, itemId }) =>
+  plexRequest({
+    method: 'delete',
+    url: endpointConfig.collection.removeItemFromCollection(serverBaseUrl, collectionId, itemId),
+    accessToken,
+    trackAbort: false,
+    code: 'plex.removeItemFromCollection.1',
+    label: 'Failed to remove item from collection',
   });
-};
-
-// ======================================================================
-// GET ALL TAGS
-// ======================================================================
 
 export const getAllTags = ({ accessToken, libraryId, serverBaseUrl, typeKey }) => {
-  return new Promise((resolve, reject) => {
-    try {
-      // Validate typeKey is one of the expected values for Plex
-      if (!['Genre', 'Mood', 'Style'].some((value) => typeKey.includes(value))) {
-        resolve([]);
-        return;
-      }
-
-      const endpoint = endpointConfig.tags[`getAll${typeKey}`](serverBaseUrl, libraryId);
-      const controller = new AbortController();
-      abortControllers.push(controller);
-
-      axios
-        .get(endpoint, {
-          headers: getRequestHeaders(accessToken),
-          params: {
-            type: typeKey.toLowerCase().includes('artist') ? 8 : 9,
-          },
-          signal: controller.signal,
-        })
-        .then((response) => {
-          resolve(plexTranspose.transposeTagArray(response, libraryId, typeKey));
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.getAllTags.1',
-            message: 'Failed to get all tags: ' + error?.message,
-            error: error,
-          });
-        })
-        .finally(() => {
-          abortControllers = abortControllers.filter((ctrl) => ctrl !== controller);
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.getAllTags.2',
-        message: 'Failed to get all tags: ' + error?.message,
-        error: error,
-      });
-    }
+  if (!['Genre', 'Mood', 'Style'].some((value) => typeKey.includes(value))) {
+    return Promise.resolve([]);
+  }
+  return plexRequest({
+    url: endpointConfig.tags[`getAll${typeKey}`](serverBaseUrl, libraryId),
+    accessToken,
+    params: { type: typeKey.toLowerCase().includes('artist') ? 8 : 9 },
+    code: 'plex.getAllTags.1',
+    label: 'Failed to get all tags',
+    transform: (res) => plexTranspose.transposeTagArray(res, libraryId, typeKey),
   });
 };
 
-// ======================================================================
-// GET TAG ITEMS
-// ======================================================================
+const TAG_ITEM_PARAMS = {
+  ArtistGenreItems: ['genre', 8, artistExcludeFields],
+  ArtistMoodItems: ['mood', 8, artistExcludeFields],
+  ArtistStyleItems: ['style', 8, artistExcludeFields],
+  AlbumGenreItems: ['genre', 9, albumExcludeFields],
+  AlbumMoodItems: ['mood', 9, albumExcludeFields],
+  AlbumStyleItems: ['style', 9, albumExcludeFields],
+};
 
 export const getTagItems = ({ accessToken, libraryId, serverBaseUrl, tagId, typeKey }) => {
-  return new Promise((resolve, reject) => {
-    try {
-      // Validate typeKey is one of the expected values for Plex
-      if (!['Genre', 'Mood', 'Style'].some((value) => typeKey.includes(value))) {
-        const error = new Error('Invalid tag ID');
-        error.status = 404;
-        reject({
-          code: 'plex.getTagItems.1',
-          message: 'Failed to get all tag items: ' + error?.message,
-          error: error,
-        });
-        return;
-      }
-
-      const endpoint = endpointConfig.tags[`get${typeKey}`](serverBaseUrl, libraryId);
-      const controller = new AbortController();
-      abortControllers.push(controller);
-
-      axios
-        .get(endpoint, {
-          headers: getRequestHeaders(accessToken),
-          params: {
-            ...(typeKey === 'ArtistGenreItems' && {
-              type: 8,
-              genre: tagId,
-              excludeFields: artistExcludeFields,
-              excludeElements: excludeElements,
-            }),
-            ...(typeKey === 'ArtistMoodItems' && {
-              type: 8,
-              mood: tagId,
-              excludeFields: artistExcludeFields,
-              excludeElements: excludeElements,
-            }),
-            ...(typeKey === 'ArtistStyleItems' && {
-              type: 8,
-              style: tagId,
-              excludeFields: artistExcludeFields,
-              excludeElements: excludeElements,
-            }),
-
-            ...(typeKey === 'AlbumGenreItems' && {
-              type: 9,
-              genre: tagId,
-              excludeFields: albumExcludeFields,
-              excludeElements: excludeElements,
-            }),
-            ...(typeKey === 'AlbumMoodItems' && {
-              type: 9,
-              mood: tagId,
-              excludeFields: albumExcludeFields,
-              excludeElements: excludeElements,
-            }),
-            ...(typeKey === 'AlbumStyleItems' && {
-              type: 9,
-              style: tagId,
-              excludeFields: albumExcludeFields,
-              excludeElements: excludeElements,
-            }),
-          },
-          signal: controller.signal,
-        })
-        .then((response) => {
-          const tagItems = plexTranspose.transposeTagItemArray(
-            response,
-            libraryId,
-            serverBaseUrl,
-            accessToken,
-            typeKey
-          );
-          if (tagItems.length > 0) {
-            resolve(tagItems);
-          } else {
-            const error = new Error('Invalid tag ID');
-            error.status = 404;
-            reject({
-              code: 'plex.getTagItems.2',
-              message: 'Failed to get all tag items: ' + error?.message,
-              error: error,
-            });
-          }
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.getTagItems.3',
-            message: 'Failed to get all tag items: ' + error?.message,
-            error: error,
-          });
-        })
-        .finally(() => {
-          abortControllers = abortControllers.filter((ctrl) => ctrl !== controller);
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.getTagItems.4',
-        message: 'Failed to get all tag items: ' + error?.message,
-        error: error,
-      });
-    }
+  const spec = TAG_ITEM_PARAMS[typeKey];
+  if (!spec) {
+    const error = new Error('Invalid tag ID');
+    error.status = 404;
+    return Promise.reject({
+      code: 'plex.getTagItems.1',
+      message: 'Failed to get all tag items: ' + error.message,
+      error,
+    });
+  }
+  const [paramKey, type, excludeFields] = spec;
+  return plexRequest({
+    url: endpointConfig.tags[`get${typeKey}`](serverBaseUrl, libraryId),
+    accessToken,
+    params: { type, [paramKey]: tagId, excludeFields, excludeElements },
+    code: 'plex.getTagItems.3',
+    label: 'Failed to get all tag items',
+    transform: (res) => {
+      const tagItems = plexTranspose.transposeTagItemArray(res, libraryId, serverBaseUrl, accessToken, typeKey);
+      if (tagItems.length > 0) return tagItems;
+      const error = new Error('Invalid tag ID');
+      error.status = 404;
+      throw error;
+    },
   });
 };
 
-// ======================================================================
-// SEARCH
-// ======================================================================
-
-export const searchLibrary = ({
-  accessToken,
-  includeCollections = 1,
-  libraryId,
-  limit = 25,
-  query,
-  serverBaseUrl,
-  userId,
-}) => {
-  return new Promise((resolve, reject) => {
-    try {
-      const endpoint = endpointConfig.search.searchLibrary(serverBaseUrl);
-      const controller = new AbortController();
-      abortControllers.push(controller);
-
-      axios
-        .get(endpoint, {
-          headers: getRequestHeaders(accessToken),
-          params: {
-            query,
-            limit,
-            includeCollections,
-            contentDirectoryID: libraryId,
-            excludeFields: searchExcludeFields,
-          },
-          signal: controller.signal,
-        })
-        .then((response) => {
-          resolve(plexTranspose.transposeSearchResultsArray(response, libraryId, serverBaseUrl, accessToken));
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.searchLibrary.1',
-            message: 'Error searching library: ' + error?.message,
-            error: error,
-          });
-        })
-        .finally(() => {
-          abortControllers = abortControllers.filter((ctrl) => ctrl !== controller);
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.searchLibrary.2',
-        message: 'Error searching library: ' + error?.message,
-        error: error,
-      });
-    }
+export const searchLibrary = ({ accessToken, includeCollections = 1, libraryId, limit = 25, query, serverBaseUrl }) =>
+  plexRequest({
+    url: endpointConfig.search.searchLibrary(serverBaseUrl),
+    accessToken,
+    params: { query, limit, includeCollections, contentDirectoryID: libraryId, excludeFields: searchExcludeFields },
+    code: 'plex.searchLibrary.1',
+    label: 'Error searching library',
+    transform: (res) => plexTranspose.transposeSearchResultsArray(res, libraryId, serverBaseUrl, accessToken),
   });
-};
 
-// ======================================================================
-// SET STAR RATING
-// ======================================================================
-
-export const setStarRating = ({ accessToken, rating, ratingKey, serverBaseUrl, sessionId }) => {
-  return new Promise((resolve, reject) => {
-    try {
-      const endpoint = endpointConfig.rating.setStarRating(serverBaseUrl, ratingKey, rating);
-      const params = {
-        identifier: 'com.plexapp.plugins.library',
-        key: ratingKey,
-        rating: rating,
-      };
-
-      axios
-        .get(endpoint, {
-          params: params,
-          headers: {
-            Accept: 'application/json',
-            ...getPlaybackHeaders(accessToken, sessionId),
-          },
-        })
-        .then((_response) => {
-          resolve();
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.setStarRating.1',
-            message: `Failed to set star rating for ${ratingKey}: ${error?.message}`,
-            error: error,
-          });
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.setStarRating.2',
-        message: `Failed to set star rating for ${ratingKey}: ${error?.message}`,
-        error: error,
-      });
-    }
+export const setStarRating = ({ accessToken, rating, ratingKey, serverBaseUrl, sessionId }) =>
+  plexRequest({
+    url: endpointConfig.rating.setStarRating(serverBaseUrl, ratingKey, rating),
+    headers: { Accept: 'application/json', ...getPlaybackHeaders(accessToken, sessionId) },
+    params: { identifier: 'com.plexapp.plugins.library', key: ratingKey, rating },
+    trackAbort: false,
+    code: 'plex.setStarRating.1',
+    label: `Failed to set star rating for ${ratingKey}`,
   });
-};
-
-// ======================================================================
-// LOG PLAYBACK STATUS
-// ======================================================================
 
 export const logPlaybackStatus = ({
   accessToken,
@@ -2327,80 +1297,25 @@ export const logPlaybackStatus = ({
   state,
   trackId,
   type,
-  userId,
-}) => {
-  return new Promise((resolve, reject) => {
-    try {
-      const endpoint = endpointConfig.status.logPlaybackStatus(serverBaseUrl);
-      const params = {
-        type: type,
-        key: trackId,
-        ratingKey: itemId,
-        state: state, // playing, paused, stopped
-        time: Math.floor(currentTime) || 0, // time in milliseconds
-        playbackTime: Math.floor(currentTime) || 0, // time in milliseconds
-        duration: Math.floor(duration) || 0, // duration of the media in milliseconds
-        context: 'source:content.library',
-        hasMDE: 1,
-
-        // key: /library/metadata/163447
-        // ratingKey: 163447
-        // state: paused
-        // time: 12000
-        // playbackTime: 13028
-        // duration: 312000
-
-        // playQueueItemID: 72308
-        // hasMDE: 1
-        // context: source:content.library
-        // row: 0
-        // col: 3
-
-        // X-Plex-Token: AgZbxPCWXyXf9W_ZYsxS
-        // X-Plex-Client-Identifier: 255eyov5|k265zbpmyp7ivrp
-        // X-Plex-Session-Identifier: anmOezmv3vaq3roxwgz3h67f
-        // X-Plex-Product: Plex Web
-        // X-Plex-Version: 4.146.0
-        // X-Plex-Device-Name: Microsoft Edge
-        // X-Plex-Platform: Microsoft Edge
-        // X-Plex-Platform-Version: 138.0
-
-        // X-Plex-Features: external-media, indirect-media, hub-style-list
-        // X-Plex-Model: bundled
-        // X-Plex-Device: OSX
-        // X-Plex-Device-Screen-Resolution: 2433x1240,2560×1440
-        // X-Plex-Language: en-GB
-        // X-Plex-Session-Id: def04ee4-856-48de-81ab-0b027587b985
-        // X-Plex-Playback-Session-Id: a682497b-6201-4152-8df4-a988097e5757
-        // X-Plex-Playback-Id: 132f2f13-6d95-45b8-808c-d562779e0dcO
-        // X-Plex-Drm: none
-        // X-Plex-Text-Format: plain
-        // X-Plex-Provider-Version: 7.2
-      };
-      axios
-        .get(endpoint, {
-          params: params,
-          headers: getPlaybackHeaders(accessToken, sessionId),
-        })
-        .then((_response) => {
-          resolve();
-        })
-        .catch((error) => {
-          reject({
-            code: 'plex.logPlaybackStatus.1',
-            message: 'Failed to update playback status',
-            error,
-          });
-        });
-    } catch (error) {
-      reject({
-        code: 'plex.logPlaybackStatus.2',
-        message: 'Failed to update playback status',
-        error,
-      });
-    }
+}) =>
+  plexRequest({
+    url: endpointConfig.status.logPlaybackStatus(serverBaseUrl),
+    headers: getPlaybackHeaders(accessToken, sessionId),
+    params: {
+      type,
+      key: trackId,
+      ratingKey: itemId,
+      state,
+      time: Math.floor(currentTime) || 0,
+      playbackTime: Math.floor(currentTime) || 0,
+      duration: Math.floor(duration) || 0,
+      context: 'source:content.library',
+      hasMDE: 1,
+    },
+    trackAbort: false,
+    code: 'plex.logPlaybackStatus.1',
+    label: 'Failed to update playback status',
   });
-};
 
 // The below variation is used on window unload in order to log playback as stopped.
 // The fetch method is used instead of axios, with keepalive set to true.

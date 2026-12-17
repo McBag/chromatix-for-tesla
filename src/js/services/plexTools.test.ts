@@ -1,6 +1,6 @@
 // Tests generated using AI
 
-import axios from 'axios';
+import axios from 'js/services/http';
 
 import { getBestConnection } from './plexTools';
 import { clearLastConnection, getLastConnection, saveLastConnection } from './plexConnectionCache';
@@ -11,7 +11,7 @@ import { clearLastConnection, getLastConnection, saveLastConnection } from './pl
 
 const env = vi.hoisted(() => ({ isRealElectron: true }));
 
-vi.mock('axios', () => ({ default: { head: vi.fn() } }));
+vi.mock('js/services/http', () => ({ default: { head: vi.fn() } }));
 
 vi.mock('js/utils', async (importOriginal) => ({
   ...(await importOriginal<typeof import('js/utils')>()),
@@ -68,7 +68,10 @@ const resolveWith = async (
 ) => {
   headMock.mockImplementation((uri: string) => {
     requestTimes[uri] = Date.now() - startTime;
-    const respond = () => (workingUris.includes(uri) ? Promise.resolve({}) : Promise.reject(new Error('Unreachable')));
+    const respond = () =>
+      workingUris.includes(uri)
+        ? Promise.resolve({ data: '', status: 200, statusText: 'OK', headers: new Headers() })
+        : Promise.reject(new Error('Unreachable'));
     if (!responseDelays[uri]) return respond();
     return new Promise((resolve) => setTimeout(resolve, responseDelays[uri])).then(respond);
   });

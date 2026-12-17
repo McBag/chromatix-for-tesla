@@ -2,11 +2,11 @@
 // IMPORTS
 // ======================================================================
 
-import sha3 from 'crypto-js/sha3';
+import { keccak224 } from 'js/utils/crypto';
 
 import config from 'js/_config/config';
 import * as bridge from 'js/services/bridge';
-import { analyticsEvent, migrateSessionState } from 'js/utils';
+import { migrateSessionState } from 'js/utils';
 
 // ======================================================================
 // STATE
@@ -538,7 +538,6 @@ const reducers = {
 
   queueVisibleToggle(rootState, payload) {
     // console.log('%c--- queueVisibleToggle ---', 'color:#439c08');
-    analyticsEvent('Queue / ' + (rootState.queueIsVisible ? 'Hide' : 'Show'));
     return {
       ...rootState,
       queueIsVisible: !rootState.queueIsVisible,
@@ -641,7 +640,7 @@ const effects = (dispatch) => ({
     const loggedIn = rootState.appModel.loggedIn;
     if (loggedIn) {
       const userId = rootState.appModel.currentAccount.userId;
-      const userHash = sha3('music' + userId, { outputLength: 224 }).toString();
+      const userHash = keccak224('music' + userId);
       const sessionKey = config.storageSessionKey + '-' + userHash;
       try {
         localStorageState = localStorage.getItem(sessionKey) ? JSON.parse(localStorage.getItem(sessionKey)) : {};
