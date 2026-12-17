@@ -6,6 +6,7 @@ import * as jellyTools from 'js/services/jellyTools';
 import * as plexTools from 'js/services/plexTools';
 import { analyticsEvent, getLocalStorage } from 'js/utils';
 import { dlog } from 'js/debug/audioDebug';
+import { bootLog, resetBootClock } from 'js/debug/bootTiming';
 import {
   readAuthValue,
   readCachedAccount,
@@ -13,6 +14,12 @@ import {
   writeAuthValue,
   writeCachedAccount,
 } from 'js/services/authStorage';
+import {
+  clearLastConnection,
+  describeConnectionKind,
+  getLastConnection,
+  saveLastConnection,
+} from 'js/services/plexConnectionCache';
 import config from 'js/_config/config';
 import store from 'js/store/store';
 
@@ -34,6 +41,59 @@ const isLocal = import.meta.env.VITE_ENV === 'local';
 // causes any issues and needs to be reverted
 const refetchData = true;
 
+const fastLocalTimeoutMs = 1200;
+const fastRemoteTimeoutMs = 3000;
+const startupPrefetchFreshMs = 5000;
+
+let bootGeneration = 0;
+let fastBootActive = false;
+let fastBootServerReady = false;
+let allServersSeeded = false;
+let allUsersSeeded = false;
+let bootSwitchUserUuid = null;
+let bootServersSettled = false;
+let retryLibrariesAfterServerRefresh = false;
+let lastStartupPrefetch = { kind: null, libraryId: null, at: 0 };
+
+const resetBootState = () => {
+  bootGeneration += 1;
+  fastBootActive = false;
+  fastBootServerReady = false;
+  allServersSeeded = false;
+  allUsersSeeded = false;
+  bootSwitchUserUuid = null;
+  bootServersSettled = false;
+  retryLibrariesAfterServerRefresh = false;
+  lastStartupPrefetch = { kind: null, libraryId: null, at: 0 };
+  if (userInfoRetryTimer) {
+    clearTimeout(userInfoRetryTimer);
+    userInfoRetryTimer = null;
+  }
+  userInfoRetryCount = 0;
+  userInfoUsingCache = false;
+};
+
+/** Reset in-memory boot/retry flags (for unit tests). */
+export const resetBridgeBootStateForTest = () => {
+  resetBootState();
+  getUserServersRunning = false;
+  getUserLibrariesRunning = false;
+  getAllArtistsRunning = false;
+  getAllAlbumsRunning = false;
+};
+
+const detectStartupPrefetchKind = () => {
+  if (typeof window === 'undefined') return 'artists';
+  const path = window.location.pathname.replace(/^\/debug(?=\/|$)/, '') || '/';
+  if (path === '/' || path === '/login-jellyfin' || /^\/libraries\/[^/]+(?:\/artists)?\/?$/.test(path)) {
+    return 'artists';
+  }
+  if (/^\/libraries\/[^/]+\/(?:albums|recently-added|random-albums)\/?$/.test(path)) {
+    return 'albums';
+  }
+  return null;
+};
+
 // ======================================================================
 // ABORT HANDLING
 // ======================================================================
@@ -45,6 +105,7 @@ export const abortAllRequests = () => {
   for (const i in tagItemsTimeouts) {
     clearTimeout(tagItemsTimeouts[i]);
   }
+  lastStartupPrefetch = { kind: null, libraryId: null, at: 0 };
   jellyTools.abortAllRequests();
   plexTools.abortAllRequests();
 };
@@ -55,10 +116,14 @@ export const abortAllRequests = () => {
 
 export const init = () => {
   console.log('%c--- bridge - init ---', 'color:#f9743b;');
+  resetBootClock();
+  resetBootState();
+  bootLog('init');
   // Repair missing login data from the cookie / IndexedDB copies before checking it.
   restoreAuthStorage()
-    .catch(() => undefined)
-    .then(() => {
+    .catch(() => 'fast')
+    .then((mode) => {
+      bootLog('authStorage', mode || 'fast');
       plexTools
         // Check for a Plex login PIN
         .checkPinStatus()
@@ -71,6 +136,7 @@ export const init = () => {
           getUserInfo(response.service);
         })
         .catch((error) => {
+          bootLog('loggedOut', error?.code || 'unknown');
           dlog(`AUTH init: not logged in (${error?.code || 'unknown'})`);
           store.dispatch.appModel.setLoggedOut();
           if (error?.code) {
@@ -192,6 +258,9 @@ const mirrorJellyfinToken = () => {
 export const logout = () => {
   console.log('%c--- bridge - logout ---', 'color:#f9743b;');
   const currentService = store.getState().appModel.currentService;
+  abortAllRequests();
+  resetBootState();
+  clearLastConnection();
   jellyTools.logout();
   plexTools.logout();
   store.dispatch.appModel.setLoggedOut();
@@ -203,7 +272,7 @@ export const logout = () => {
 };
 
 // ======================================================================
-// GET USER INFO
+// GET USER INFO & PLEX PARALLEL FAST-BOOT
 // ======================================================================
 
 const userInfoRetryDelaysMs = [3000, 6000, 12000, 30000, 60000];
@@ -232,8 +301,237 @@ const enterWithCachedAccount = (service) => {
 };
 
 /**
+ * Commit a verified Plex serverBaseUrl + fresh libraries list during fast-boot, seeding
+ * allUsers / allServers from the cached session if plex.tv revalidation is still in flight
+ * so the full-screen loading spinner can clear immediately.
+ */
+const commitFastBootLibraries = (serverBaseUrl, libraries, cachedUser, cachedServer) => {
+  const state = store.getState().appModel;
+  const patch = { serverBaseUrl };
+  if (state.allUsers === null && cachedUser) {
+    patch.allUsers = [cachedUser];
+    allUsersSeeded = true;
+  }
+  if (state.allServers === null && cachedServer) {
+    patch.allServers = [cachedServer];
+    allServersSeeded = true;
+  }
+  fastBootServerReady = true;
+  store.dispatch.appModel.setAppState(patch);
+  store.dispatch.appModel.storeAllLibraries(libraries);
+};
+
+/**
+ * Speculatively prefetch the landing view (Artists or Albums) in parallel with the
+ * fast-path `/library/sections` check on the last known working HTTPS connection.
+ */
+const startFastBootViewPrefetch = (gen, cachedServer, cachedLibrary, serverBaseUrl, signal, readyPromise) => {
+  const kind = detectStartupPrefetchKind();
+  if (!kind) return;
+
+  const { accessToken } = cachedServer;
+  const { libraryId } = cachedLibrary;
+
+  if (kind === 'artists' && !getAllArtistsRunning) {
+    getAllArtistsRunning = true;
+    plexTools
+      .getAllArtists({ accessToken, libraryId, serverBaseUrl, signal })
+      .then(async (response) => {
+        const confirmed = await readyPromise;
+        if (!confirmed || bootGeneration !== gen) return;
+        const { appModel, sessionModel } = store.getState();
+        if (!appModel.loggedIn || sessionModel.currentLibrary?.libraryId !== libraryId) return;
+        lastStartupPrefetch = { kind: 'artists', libraryId, at: Date.now() };
+        bootLog('artists', `prefetch (${response?.length ?? 0})`);
+        store.dispatch.appModel.setAppState({
+          haveGotAllArtists: true,
+          allArtists: response,
+        });
+      })
+      .catch(() => {
+        // Ignored: if fast-path failed or aborted, the normal view mount will fetch after fallback.
+      })
+      .finally(() => {
+        getAllArtistsRunning = false;
+      });
+  } else if (kind === 'albums' && !getAllAlbumsRunning) {
+    getAllAlbumsRunning = true;
+    plexTools
+      .getAllAlbums({ accessToken, libraryId, serverBaseUrl, signal })
+      .then(async (response) => {
+        const confirmed = await readyPromise;
+        if (!confirmed || bootGeneration !== gen) return;
+        const { appModel, sessionModel } = store.getState();
+        if (!appModel.loggedIn || sessionModel.currentLibrary?.libraryId !== libraryId) return;
+        lastStartupPrefetch = { kind: 'albums', libraryId, at: Date.now() };
+        bootLog('albums', `prefetch (${response?.length ?? 0})`);
+        store.dispatch.appModel.setAppState({
+          haveGotAllAlbums: true,
+          allAlbums: response,
+        });
+      })
+      .catch(() => {
+        // Ignored: view mount will fetch after fallback.
+      })
+      .finally(() => {
+        getAllAlbumsRunning = false;
+      });
+  }
+};
+
+/**
+ * Track 1 of Plex parallel fast-boot: talk directly to the cached Plex server at t=0
+ * instead of waiting for 4 serial plex.tv requests first.
+ */
+const startPlexFastServerConnect = async (gen, cachedUser, cachedServer, cachedLibrary) => {
+  if (getUserLibrariesRunning) return;
+  getUserLibrariesRunning = true;
+
+  const cachedConn = getLastConnection(cachedServer.serverId, cachedServer.connections);
+  let failedCachedUri = null;
+
+  if (cachedConn) {
+    const connKind = describeConnectionKind(cachedConn);
+    bootLog('fastConn', `try ${connKind}`);
+    const prefetchController = new AbortController();
+    let resolveReady;
+    const readyPromise = new Promise((resolve) => {
+      resolveReady = resolve;
+    });
+
+    startFastBootViewPrefetch(
+      gen,
+      cachedServer,
+      cachedLibrary,
+      cachedConn.uri,
+      prefetchController.signal,
+      readyPromise
+    );
+
+    try {
+      const libraries = await plexTools.getAllLibraries({
+        accessToken: cachedServer.accessToken,
+        serverBaseUrl: cachedConn.uri,
+        timeout: cachedConn.local ? fastLocalTimeoutMs : fastRemoteTimeoutMs,
+      });
+      if (bootGeneration !== gen || !store.getState().appModel.loggedIn) {
+        prefetchController.abort();
+        resolveReady(false);
+        getUserLibrariesRunning = false;
+        return;
+      }
+      bootLog('fastConn', `ok ${connKind}`);
+      saveLastConnection(cachedServer.serverId, cachedConn.uri, {
+        local: cachedConn.local,
+        relay: cachedConn.relay,
+      });
+      getUserLibrariesRunning = false;
+      commitFastBootLibraries(cachedConn.uri, libraries, cachedUser, cachedServer);
+      resolveReady(true);
+      return;
+    } catch {
+      prefetchController.abort();
+      resolveReady(false);
+      failedCachedUri = cachedConn.uri;
+      if (bootGeneration !== gen || !store.getState().appModel.loggedIn) {
+        getUserLibrariesRunning = false;
+        return;
+      }
+      bootLog('fastConn', `fail ${connKind} -> probe`);
+    }
+  }
+
+  // Fallback: probe the remaining connections of cachedServer in parallel with plex.tv revalidation.
+  let serverBaseUrl;
+  let failedStage = 'connection';
+  try {
+    serverBaseUrl = await plexTools.getBestConnection({
+      server: cachedServer,
+      skipUris: failedCachedUri ? [failedCachedUri] : [],
+    });
+    if (bootGeneration !== gen || !store.getState().appModel.loggedIn) {
+      getUserLibrariesRunning = false;
+      return;
+    }
+    bootLog('connection', 'probe ok');
+    failedStage = 'libraries';
+    const libraries = await plexTools.getAllLibraries({
+      accessToken: cachedServer.accessToken,
+      serverBaseUrl,
+    });
+    if (bootGeneration !== gen || !store.getState().appModel.loggedIn) {
+      getUserLibrariesRunning = false;
+      return;
+    }
+    bootLog('libraries', 'ok (probe)');
+    getUserLibrariesRunning = false;
+    commitFastBootLibraries(serverBaseUrl, libraries, cachedUser, cachedServer);
+  } catch (error) {
+    getUserLibrariesRunning = false;
+    if (bootGeneration !== gen || !store.getState().appModel.loggedIn) return;
+    bootLog('fastServer', `fail (${failedStage})`);
+
+    // If plex.tv delivered a refreshed server while we were probing the stale cached one,
+    // retry cleanly with the fresh server credentials/connections before showing an error.
+    if (retryLibrariesAfterServerRefresh) {
+      retryLibrariesAfterServerRefresh = false;
+      getAllLibraries();
+      return;
+    }
+    // If plex.tv getAllServers is still in flight, let validateCurrentServer retry once it arrives.
+    if (!bootServersSettled) {
+      return;
+    }
+    console.error(error);
+    if (failedStage === 'connection') {
+      store.dispatch.appModel.setAppState({ errorFastestConnection: true });
+      analyticsEvent('Plex / Error / Get Fastest Server Connection');
+    } else {
+      store.dispatch.appModel.setAppState({ errorLibraries: true });
+      analyticsEvent('Plex / Error / Get All Libraries');
+    }
+  }
+};
+
+/**
+ * Kick off both Plex startup tracks in parallel right after cached session rehydration:
+ * - Track 1: direct connection + libraries (+ view prefetch) to the cached Plex server
+ * - Track 2: plex.tv background revalidation (getAllUsers + switchUser -> getAllServers)
+ */
+const startPlexParallelBoot = (gen) => {
+  const { currentUser, currentServer, currentLibrary, optionKeepHomeUsersLoggedIn } = store.getState().sessionModel;
+  const keepUser = optionKeepHomeUsersLoggedIn !== false;
+
+  // Track 2a: always refresh home users from plex.tv in parallel with getUserInfo.
+  getAllUsers('plex');
+
+  // Track 2b: when the cached home user stays logged in, start switchUser in parallel too.
+  if (keepUser && currentUser?.uuid) {
+    bootSwitchUserUuid = currentUser.uuid;
+    runSwitchUser({ uuid: currentUser.uuid, pin: '' });
+  }
+
+  // Track 1: direct server connection when user + server + library are already known.
+  if (
+    keepUser &&
+    currentUser &&
+    currentServer?.serverId &&
+    currentServer?.accessToken &&
+    Array.isArray(currentServer.connections) &&
+    currentServer.connections.length > 0 &&
+    currentLibrary?.libraryId
+  ) {
+    bootLog('fastBoot', 'cached server+library');
+    void startPlexFastServerConnect(gen, currentUser, currentServer, currentLibrary);
+  }
+};
+
+/**
  * Load the account for a stored token.
- * - Success: cache the account and log in.
+ * - Returning Plex user with cached account: Stale-While-Revalidate fast-boot — enters
+ *   immediately with the cached account and runs plex.tv revalidation + direct server
+ *   connection in parallel, while still honouring 401/403 counter-check logout.
+ * - Success: cache the account and log in (or refresh the cached account in place).
  * - Network error / timeout / 5xx: never log out. Retry with backoff; if a cached
  *   account exists, start with it right away.
  * - 401/403: counter-check the token against plex.tv/api/v2/user. Only log out when
@@ -241,18 +539,47 @@ const enterWithCachedAccount = (service) => {
  */
 export const getUserInfo = (service) => {
   console.log('%c--- bridge - getUserInfo ---', 'color:#f9743b;');
+  const alreadyLoggedIn = store.getState().appModel.loggedIn;
+  if (!alreadyLoggedIn) {
+    fastBootActive = false;
+    fastBootServerReady = false;
+    allServersSeeded = false;
+    allUsersSeeded = false;
+    bootSwitchUserUuid = null;
+    bootServersSettled = false;
+    retryLibrariesAfterServerRefresh = false;
+  }
+
+  const cachedAccount = service === 'plex' ? readCachedAccount('plex') : null;
+  const canSwrStart = service === 'plex' && Boolean(cachedAccount?.userId) && !alreadyLoggedIn;
+  const gen = bootGeneration;
+
+  if (canSwrStart) {
+    userInfoUsingCache = true;
+    fastBootActive = true;
+    bootLog('fastBoot', 'cached account');
+    store.dispatch.appModel.setLoggedIn({
+      currentService: 'plex',
+      currentAccount: cachedAccount,
+      skipGetAllUsers: true,
+    });
+    startPlexParallelBoot(gen);
+  }
+
   serviceTools[service]
     .getUserInfo()
     .then((response) => {
+      if (bootGeneration !== gen) return;
       userInfoRetryCount = 0;
       if (userInfoRetryTimer) {
         clearTimeout(userInfoRetryTimer);
         userInfoRetryTimer = null;
       }
       writeCachedAccount(service, response);
+      bootLog('userInfo', 'ok');
       if (userInfoUsingCache && store.getState().appModel.loggedIn) {
         userInfoUsingCache = false;
-        dlog('AUTH user info refreshed after offline start');
+        dlog('AUTH user info refreshed in background');
         store.dispatch.appModel.setAppState({ currentAccount: response });
         return;
       }
@@ -263,6 +590,7 @@ export const getUserInfo = (service) => {
       });
     })
     .catch(async (error) => {
+      if (bootGeneration !== gen) return;
       console.error(error);
       analyticsEvent(toUpperFirst(service) + ' / Error / Get User Info');
       if (service !== 'plex') {
@@ -273,6 +601,7 @@ export const getUserInfo = (service) => {
       dlog(`AUTH user info failed status=${status ?? '-'} net=${error?.networkCode ?? error?.error?.code ?? '-'}`);
       if (status === 401 || status === 403) {
         const verdict = await plexTools.verifyToken();
+        if (bootGeneration !== gen) return;
         dlog(`AUTH counter-check plex.tv/api/v2/user -> ${verdict}`);
         if (verdict === 'invalid') {
           logout();
@@ -297,18 +626,27 @@ export const getUserInfo = (service) => {
 
 export const getAllUsers = (service) => {
   console.log('%c--- bridge - getAllUsers ---', 'color:#f9743b;');
+  const gen = bootGeneration;
   if (service === 'jellyfin') {
     store.dispatch.appModel.storeAllUsers([]);
   } else {
     serviceTools[service]
       .getAllUsers()
       .then((response) => {
+        if (bootGeneration !== gen) return;
+        allUsersSeeded = false;
+        bootLog('allUsers', `ok (${response?.length ?? 0})`);
         store.dispatch.appModel.storeAllUsers(response);
       })
       .catch((error) => {
+        if (bootGeneration !== gen) return;
         console.error(error);
-        store.dispatch.appModel.setAppState({ errorAllUsers: true });
         analyticsEvent(toUpperFirst(service) + ' / Error / Get All Users');
+        if (fastBootServerReady) {
+          dlog('BOOT allUsers bg failed (ignored; server ready)');
+          return;
+        }
+        store.dispatch.appModel.setAppState({ errorAllUsers: true });
       });
   }
 };
@@ -317,9 +655,10 @@ export const getAllUsers = (service) => {
 // SWITCH USER
 // ======================================================================
 
-export const switchUser = ({ uuid, pin }) => {
+const runSwitchUser = ({ uuid, pin }) => {
   console.log('%c--- bridge - switchUser ---', 'color:#f9743b;');
   const currentService = store.getState().appModel.currentService;
+  const gen = bootGeneration;
 
   serviceTools[currentService]
     .switchUser({
@@ -327,13 +666,30 @@ export const switchUser = ({ uuid, pin }) => {
       pin,
     })
     .then((response) => {
+      if (bootGeneration !== gen) return;
+      bootLog('switchUser', 'ok');
       store.dispatch.appModel.storeUserToken(response);
     })
     .catch((error) => {
+      if (bootGeneration !== gen) return;
+      bootSwitchUserUuid = null;
       console.error(error);
-      store.dispatch.appModel.setAppState({ errorSwitchUser: true });
       analyticsEvent(toUpperFirst(currentService) + ' / Error / Switch User');
+      if (fastBootServerReady) {
+        dlog('BOOT switchUser bg failed (ignored; server ready)');
+        return;
+      }
+      store.dispatch.appModel.setAppState({ errorSwitchUser: true });
     });
+};
+
+export const switchUser = ({ uuid, pin }) => {
+  // Consume the one-shot speculative boot switchUser so validateCurrentUser doesn't call it twice.
+  if (fastBootActive && uuid && !pin && bootSwitchUserUuid === uuid) {
+    bootSwitchUserUuid = null;
+    return;
+  }
+  runSwitchUser({ uuid, pin });
 };
 
 // ======================================================================
@@ -345,9 +701,10 @@ let getUserServersRunning;
 export const getAllServers = () => {
   if (!getUserServersRunning) {
     const prevAllResources = store.getState().appModel.allServers;
-    if (!prevAllResources) {
+    if (!prevAllResources || allServersSeeded) {
       console.log('%c--- bridge - getAllServers ---', 'color:#f9743b;');
       getUserServersRunning = true;
+      const gen = bootGeneration;
 
       const currentService = store.getState().appModel.currentService;
       const serverBaseUrl =
@@ -360,13 +717,25 @@ export const getAllServers = () => {
           userToken,
         })
         .then((response) => {
-          // console.log(response);
+          if (bootGeneration !== gen) return;
+          allServersSeeded = false;
+          bootServersSettled = true;
+          bootLog('allServers', `ok (${response?.length ?? 0})`);
+          if (getUserLibrariesRunning && !store.getState().appModel.allLibraries) {
+            retryLibrariesAfterServerRefresh = true;
+          }
           store.dispatch.appModel.storeAllServers(response);
         })
         .catch((error) => {
+          if (bootGeneration !== gen) return;
+          bootServersSettled = true;
           console.error(error);
-          store.dispatch.appModel.setAppState({ errorServers: true });
           analyticsEvent(toUpperFirst(currentService) + ' / Error / Get All Servers');
+          if (fastBootServerReady) {
+            dlog('BOOT allServers bg failed (ignored; server ready)');
+            return;
+          }
+          store.dispatch.appModel.setAppState({ errorServers: true });
         })
         .finally(() => {
           getUserServersRunning = false;
@@ -389,6 +758,7 @@ const getBestConnection = async (currentServer, currentService, currentAccount) 
       console.log('%c--- bridge - getBestConnection ---', 'color:#f9743b;');
       await plexTools.getBestConnection({ server: currentServer }).then((response) => {
         console.log('Established connection', response);
+        bootLog('connection', 'ok');
         serverBaseUrl = response;
         store.dispatch.appModel.setAppState({ serverBaseUrl });
       });
@@ -416,6 +786,7 @@ export const getAllLibraries = async () => {
       if (currentServer) {
         console.log('%c--- bridge - getAllLibraries ---', 'color:#f9743b;');
         getUserLibrariesRunning = true;
+        const gen = bootGeneration;
 
         const currentService = store.getState().appModel.currentService;
         const currentAccount = currentService === 'jellyfin' ? store.getState().appModel.currentAccount : null;
@@ -425,6 +796,10 @@ export const getAllLibraries = async () => {
         try {
           serverBaseUrl = await getBestConnection(currentServer, currentService, currentAccount);
         } catch (error) {
+          getUserLibrariesRunning = false;
+          return;
+        }
+        if (bootGeneration !== gen) {
           getUserLibrariesRunning = false;
           return;
         }
@@ -439,9 +814,12 @@ export const getAllLibraries = async () => {
             userId,
           })
           .then((response) => {
+            if (bootGeneration !== gen) return;
+            bootLog('libraries', `ok (${response?.length ?? 0})`);
             store.dispatch.appModel.storeAllLibraries(response);
           })
           .catch((error) => {
+            if (bootGeneration !== gen) return;
             console.error(error);
             store.dispatch.appModel.setAppState({ errorLibraries: true });
             analyticsEvent(toUpperFirst(currentService) + ' / Error / Get All Libraries');
@@ -464,13 +842,22 @@ export const getAllArtists = () => {
   if (!isStoreReady()) return;
   if (!getAllArtistsRunning) {
     const haveGotAllArtists = store.getState().appModel.haveGotAllArtists;
+    const serverBaseUrl = store.getState().appModel.serverBaseUrl;
+    const { libraryId } = store.getState().sessionModel.currentLibrary || {};
+    if (!serverBaseUrl || !libraryId) return;
+    if (
+      haveGotAllArtists &&
+      lastStartupPrefetch.kind === 'artists' &&
+      lastStartupPrefetch.libraryId === libraryId &&
+      Date.now() - lastStartupPrefetch.at < startupPrefetchFreshMs
+    ) {
+      return;
+    }
     if (refetchData || !haveGotAllArtists) {
       console.log('%c--- bridge - getAllArtists ---', 'color:#f9743b;');
       getAllArtistsRunning = true;
       const accessToken = store.getState().sessionModel.currentServer.accessToken;
       const currentService = store.getState().appModel.currentService;
-      const serverBaseUrl = store.getState().appModel.serverBaseUrl;
-      const { libraryId } = store.getState().sessionModel.currentLibrary;
 
       serviceTools[currentService]
         .getAllArtists({
@@ -480,6 +867,7 @@ export const getAllArtists = () => {
         })
         .then((response) => {
           // console.log(response);
+          bootLog('artists', `ok (${response?.length ?? 0})`);
           store.dispatch.appModel.setAppState({
             haveGotAllArtists: true,
             allArtists: response,
@@ -805,13 +1193,22 @@ export const getAllAlbums = () => {
   if (!isStoreReady()) return;
   if (!getAllAlbumsRunning) {
     const haveGotAllAlbums = store.getState().appModel.haveGotAllAlbums;
+    const serverBaseUrl = store.getState().appModel.serverBaseUrl;
+    const { libraryId } = store.getState().sessionModel.currentLibrary || {};
+    if (!serverBaseUrl || !libraryId) return;
+    if (
+      haveGotAllAlbums &&
+      lastStartupPrefetch.kind === 'albums' &&
+      lastStartupPrefetch.libraryId === libraryId &&
+      Date.now() - lastStartupPrefetch.at < startupPrefetchFreshMs
+    ) {
+      return;
+    }
     if (refetchData || !haveGotAllAlbums) {
       console.log('%c--- bridge - getAllAlbums ---', 'color:#f9743b;');
       getAllAlbumsRunning = true;
       const accessToken = store.getState().sessionModel.currentServer.accessToken;
       const currentService = store.getState().appModel.currentService;
-      const serverBaseUrl = store.getState().appModel.serverBaseUrl;
-      const { libraryId } = store.getState().sessionModel.currentLibrary;
 
       serviceTools[currentService]
         .getAllAlbums({
@@ -821,6 +1218,7 @@ export const getAllAlbums = () => {
         })
         .then((response) => {
           // console.log(response);
+          bootLog('albums', `ok (${response?.length ?? 0})`);
           store.dispatch.appModel.setAppState({
             haveGotAllAlbums: true,
             allAlbums: response,

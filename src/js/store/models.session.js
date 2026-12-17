@@ -699,6 +699,10 @@ const effects = (dispatch) => ({
     }
     // Select only available user
     else if (payload.length === 1) {
+      if (currentUserId && payload[0].userId !== currentUserId) {
+        bridge.abortAllRequests();
+        dispatch.appModel.clearUserState();
+      }
       dispatch.sessionModel.setSessionState({
         currentUser: payload[0],
       });
@@ -707,6 +711,10 @@ const effects = (dispatch) => ({
     }
     // Cached session user should not be kept logged in
     else if (refreshedUser) {
+      if (rootState.appModel.serverBaseUrl || rootState.appModel.allLibraries) {
+        bridge.abortAllRequests();
+        dispatch.appModel.clearUserState();
+      }
       dispatch.sessionModel.setSessionState({
         currentUser: null,
         ...(!optionRememberLastLibrary ? { currentServer: null } : {}),
@@ -714,8 +722,15 @@ const effects = (dispatch) => ({
       });
       console.log('A', 'User', false, 'cached user not kept logged in');
     }
-    // No user selected - no need to do anything here, selection screen will be shown
+    // No user selected - clear any speculative fast-boot state if cached user disappeared
     else {
+      if (currentUserId && (rootState.appModel.serverBaseUrl || rootState.appModel.allLibraries)) {
+        bridge.abortAllRequests();
+        dispatch.appModel.clearUserState();
+        dispatch.sessionModel.setSessionState({
+          currentUser: null,
+        });
+      }
       console.log('A', 'User', false, 'no user selected');
     }
   },
@@ -794,6 +809,10 @@ const effects = (dispatch) => ({
     }
     // Select only available server
     else if (payload.length === 1) {
+      if (rootState.appModel.allLibraries || rootState.appModel.serverBaseUrl) {
+        bridge.abortAllRequests();
+        dispatch.appModel.clearServerState();
+      }
       dispatch.sessionModel.setSessionState({
         currentServer: payload[0],
         currentLibrary: null,
@@ -804,6 +823,10 @@ const effects = (dispatch) => ({
     }
     // No server selected
     else {
+      if (rootState.appModel.allLibraries || rootState.appModel.serverBaseUrl) {
+        bridge.abortAllRequests();
+        dispatch.appModel.clearServerState();
+      }
       dispatch.sessionModel.setSessionState({
         currentServer: null,
         currentLibrary: null,

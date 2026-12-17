@@ -276,7 +276,7 @@ const effects = (dispatch) => {
 
     setLoggedIn(payload, rootState) {
       console.log('%c--- setLoggedIn ---', 'color:#07a098');
-      const { currentService, currentAccount } = payload;
+      const { currentService, currentAccount, skipGetAllUsers } = payload;
       dispatch.appModel.setAppState({
         inited: true,
         loggedIn: true,
@@ -285,7 +285,9 @@ const effects = (dispatch) => {
       });
       dispatch.sessionModel.loadLocalStorage();
       dispatch.playerModel.playerRefresh();
-      bridge.getAllUsers(currentService);
+      if (!skipGetAllUsers) {
+        bridge.getAllUsers(currentService);
+      }
     },
 
     setLoggedOut(payload, rootState) {

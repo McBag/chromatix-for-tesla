@@ -3,6 +3,7 @@
 import axios from 'axios';
 
 import { getBestConnection } from './plexTools';
+import { clearLastConnection, getLastConnection, saveLastConnection } from './plexConnectionCache';
 
 // ======================================================================
 // MOCKS
@@ -62,7 +63,8 @@ let requestTimes: Record<string, number> = {};
 const resolveWith = async (
   workingUris: string[],
   connections = [local, remote, relay],
-  responseDelays: Record<string, number> = {}
+  responseDelays: Record<string, number> = {},
+  options: { serverId?: string; skipUris?: string[] } = {}
 ) => {
   headMock.mockImplementation((uri: string) => {
     requestTimes[uri] = Date.now() - startTime;
@@ -71,7 +73,10 @@ const resolveWith = async (
     return new Promise((resolve) => setTimeout(resolve, responseDelays[uri])).then(respond);
   });
   startTime = Date.now();
-  const result = getBestConnection({ server: { accessToken: 'token', connections } });
+  const result = getBestConnection({
+    server: { serverId: options.serverId, accessToken: 'token', connections },
+    skipUris: options.skipUris,
+  });
   const settled = result.then(
     (value) => ({ value }),
     (error) => ({ error })
@@ -94,6 +99,8 @@ describe('Testing "getBestConnection" function', () => {
     vi.spyOn(console, 'log').mockImplementation(() => {});
     headMock.mockReset();
     requestTimes = {};
+    localStorage.clear();
+    clearLastConnection();
     env.isRealElectron = true;
   });
 
@@ -257,5 +264,81 @@ describe('Testing "getBestConnection" function', () => {
   test('Rejects when no connection responds', async () => {
     const { error } = (await resolveWith([])) as { error: Error };
     expect(error.message).toBe('No active connection found');
+  });
+
+  // CACHED CONNECTION FAST-PATH (TESLA CELLULAR)
+
+  test('Probes a cached remote HTTPS connection immediately at t=0 without waiting 2s on unreachable LAN', async () => {
+    env.isRealElectron = false;
+    saveLastConnection('srv-tesla', remote.uri, { local: false, relay: false });
+
+    const result = await resolveWith(
+      [remote.uri],
+      [local, remote, relay],
+      { [local.uri]: 6000, [remote.uri]: 200 },
+      { serverId: 'srv-tesla' }
+    );
+    expect(result).toEqual({ value: remote.uri });
+    expect(requestTimes[remote.uri]).toBe(0);
+    // Remote responded in 200ms (before the 400ms local fallback delay), so LAN was never even probed.
+    expect(requestedUris()).not.toContain(local.uri);
+    expect(requestedUris()).not.toContain(relay.uri);
+  });
+
+  test('Falls back from a cached local HTTPS URI to remote in 600ms (instead of 2000ms) when LAN is blackholed', async () => {
+    env.isRealElectron = false;
+    saveLastConnection('srv-tesla', local.uri, { local: true, relay: false });
+
+    const result = await resolveWith(
+      [remote.uri],
+      [local, remote, relay],
+      { [local.uri]: 6000, [remote.uri]: 200 },
+      { serverId: 'srv-tesla' }
+    );
+    expect(result).toEqual({ value: remote.uri });
+    expect(requestTimes[local.uri]).toBe(0);
+    expect(requestTimes[remote.uri]).toBe(600);
+    // Cache is automatically updated to the newly winning remote HTTPS URI.
+    expect(getLastConnection('srv-tesla')?.uri).toBe(remote.uri);
+  });
+
+  test('Starts a cached relay HTTPS connection at 800ms (instead of 4000ms) while still trying direct first', async () => {
+    env.isRealElectron = false;
+    saveLastConnection('srv-tesla', relay.uri, { local: false, relay: true });
+
+    const result = await resolveWith(
+      [relay.uri],
+      [local, remote, relay],
+      { [local.uri]: 6000, [remote.uri]: 6000, [relay.uri]: 150 },
+      { serverId: 'srv-tesla' }
+    );
+    expect(result).toEqual({ value: relay.uri });
+    expect(requestTimes[local.uri]).toBe(0);
+    expect(requestTimes[remote.uri]).toBe(400);
+    expect(requestTimes[relay.uri]).toBe(800);
+  });
+
+  test('Skips already-failed URIs passed via skipUris and starts the next HTTPS candidate immediately', async () => {
+    env.isRealElectron = false;
+    saveLastConnection('srv-tesla', local.uri, { local: true, relay: false });
+
+    const result = await resolveWith(
+      [remote.uri],
+      [local, remote, relay],
+      { [remote.uri]: 150 },
+      { serverId: 'srv-tesla', skipUris: [local.uri] }
+    );
+    expect(result).toEqual({ value: remote.uri });
+    expect(requestedUris()).not.toContain(local.uri);
+    expect(requestTimes[remote.uri]).toBe(0);
+  });
+
+  test('Persists a winning HTTPS URI to the connection cache, but never caches plain http://', async () => {
+    env.isRealElectron = false;
+    await resolveWith([remote.uri], [local, remote], {}, { serverId: 'srv-https' });
+    expect(getLastConnection('srv-https')?.uri).toBe(remote.uri);
+
+    await resolveWith([localHttp.uri], [local, localHttp], {}, { serverId: 'srv-http' });
+    expect(getLastConnection('srv-http')).toBeNull();
   });
 });

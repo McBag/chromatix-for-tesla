@@ -118,8 +118,15 @@ Local Playwright run (login page, 4× CPU throttle, 20 Mbit/s, 60 ms, no cache, 
 - Narrow selectors + `memo` in ControlBar, `usePlayerProgress`, Queue, SideBar, ViewGrid; memoised queue / playlist derivations (`useGetQueuedTracks`, `useGetGlobalData`).
 - `decoding="async"` on list/grid/queue covers (already `loading="lazy"`); ControlBar / FullPagePlayer covers and MediaSession artwork untouched.
 - `useNearTop`: rAF-throttled scroll handler; `useWindowSize`: passive listeners, no state update when the size is unchanged.
+- **Logged-in Plex startup fast-path (Tesla LTE):**
+  - `authStorage.ts`: `restoreAuthStorage()` checks `localStorage` and cookies synchronously first and returns immediately (`'fast'`) when a valid token is present, mirroring IndexedDB in the background instead of blocking boot on `indexedDB.open` (still awaits IDB when token is evicted from both `localStorage` and cookies).
+  - `plexConnectionCache.ts` + `plexTools.js`: persists the last working **HTTPS** connection per `serverId` (`chromatix-plex-last-conn-v1`, plain `http://` is never cached and still only tried after every HTTPS route fails). `getBestConnection` probes a cached direct HTTPS URI immediately at `t = 0 ms` (avoiding the 2 s wait on blackholed private LAN IPs on cellular) with tighter fallback delays (400/600 ms direct, 800 ms cached relay), and supports `skipUris`.
+  - `bridge.js` + `models.app.js` + `models.session.js`: Stale-While-Revalidate parallel boot for returning Plex users with a cached account (`optionKeepHomeUsersLoggedIn !== false`). Enters `loggedIn` immediately with the cached account and runs two tracks in parallel: (1) direct `GET /library/sections` (+ speculative landing view `Artists`/`Albums` prefetch) against the cached working HTTPS server URL, falling back to `getBestConnection` / refreshed `plex.tv` server credentials on failure without premature error screens; (2) parallel `plex.tv` revalidation (`getUserInfo`, `getAllUsers`, one-shot deduped `switchUser` → `getAllServers`). A 401/403 from `getUserInfo` still runs the `verifyToken()` counter-check and logs out cleanly on `'invalid'`.
+  - `useGetGlobalData.js`: defers non-critical `getAllCollections()` (context menus) by 300 ms so the initial view and sidebar playlists don't compete on boot.
+  - `bootTiming.ts`: emits short `BOOT <step> +<ms>ms` lines in the `?debug=1` overlay (no-op when debug is off, no hostnames/tokens).
+  - Simulated Tesla LTE benchmark (`bridgeStartup.test.ts`, 150 ms IDB, 400 ms `plex.tv` RTT, 2 s blackholed LAN wait, 250 ms remote Plex RTT, 450 ms artists): UI ready **4,250 → 250 ms** (−4,000 ms), Artists visible **4,700 → 450 ms** (−4,250 ms).
 - Not changed: server compression. Static files are served without gzip; enabling gzip/brotli for `/static` on the own server would cut the initial JS transfer from ~1.10 MB to ~0.32 MB.
-- Tests: `src/js/app/BrowserRouteSwitch.test.ts`, `src/js/utils/lazyWithPreload.test.ts`, lazy-loading cases in `src/js/services/player.dash.test.ts`.
+- Tests: `src/js/app/BrowserRouteSwitch.test.ts`, `src/js/utils/lazyWithPreload.test.ts`, lazy-loading cases in `src/js/services/player.dash.test.ts`, `src/js/services/plexConnectionCache.test.ts`, `src/js/services/bridgeStartup.test.ts`, fast-path cases in `src/js/services/plexTools.test.ts` and `src/js/services/authStorage.test.ts`.
 
 ---
 
@@ -379,6 +386,8 @@ On merge conflicts in `bridge.js`: **take upstream**, keep Tesla player/store co
 | `src/js/services/networkStall.ts`           | Dead-zone stall detection + resume backoff              |
 | `src/js/services/playbackWatchdog.ts`       | Mid-song hang watchdog + backoff recovery (native+DASH) |
 | `src/js/services/authStorage.ts`            | Durable login copies (localStorage/cookie/IndexedDB)    |
+| `src/js/services/plexConnectionCache.ts`    | Cached last working HTTPS Plex server connection        |
+| `src/js/debug/bootTiming.ts`                | `BOOT ... +ms` startup timing logs in `?debug=1`        |
 | `src/js/components/PlexLogin/*`             | Plex link-code + e-mail/password login                  |
 | `src/js/hooks/usePlaybackKeepAlive.ts`      | Background multi-song keep-alive                        |
 | `src/js/hooks/useTeslaOptimization.ts`      | MediaSession position poll                              |

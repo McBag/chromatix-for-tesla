@@ -34,7 +34,12 @@ const useGetGlobalData = () => {
 
   useEffect(() => {
     bridge.getAllPlaylists();
-    bridge.getAllCollections();
+    // Collections are only used by "Add to collection" context menus; defer slightly so
+    // the primary view (Artists / Albums) and sidebar playlists don't compete on boot.
+    const timer = setTimeout(() => {
+      bridge.getAllCollections();
+    }, 300);
+    return () => clearTimeout(timer);
   }, []);
 
   return {

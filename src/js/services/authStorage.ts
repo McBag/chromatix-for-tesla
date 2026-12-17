@@ -316,42 +316,81 @@ export const getPlexClientId = (): string => {
 /**
  * Startup repair (before the bridge checks the login): restore missing localStorage
  * copies from cookies (sync) or IndexedDB (async), and make sure cookies/IndexedDB hold
- * the current localStorage values. Never throws.
+ * the current localStorage values. When localStorage/cookies already hold the login data,
+ * IndexedDB mirroring runs in the background so boot never blocks waiting on IDB.
+ * Never throws.
  */
-export const restoreAuthStorage = async (): Promise<void> => {
+export const restoreAuthStorage = async (): Promise<'fast' | 'idb'> => {
   try {
-    const idb = await idbGetAll();
+    const syncValues: Record<string, string> = {};
+    const missingKeys: string[] = [];
     const report: string[] = [];
+    let tokenFromLs = false;
+
     for (const key of AUTH_KEYS) {
       const lsRaw = lsGet(key);
-      if (decrypt(lsRaw)) {
-        // Refresh backups so a later localStorage eviction can be repaired.
-        if (lsRaw) {
-          if (cookieGet(key) !== lsRaw) cookieSet(key, lsRaw);
-          if (idb[key] !== lsRaw) mirrorLater({ [key]: lsRaw });
-        }
+      if (decrypt(lsRaw) && lsRaw) {
+        if (key === config.storageTokenKey) tokenFromLs = true;
+        if (cookieGet(key) !== lsRaw) cookieSet(key, lsRaw);
+        syncValues[key] = lsRaw;
         report.push(`${key.replace('chromatix-', '')}=ls`);
         continue;
       }
       const cookieRaw = cookieGet(key);
       if (decrypt(cookieRaw) && cookieRaw) {
         lsSet(key, cookieRaw);
-        mirrorLater({ [key]: cookieRaw });
+        syncValues[key] = cookieRaw;
         report.push(`${key.replace('chromatix-', '')}=cookie`);
         continue;
       }
+      missingKeys.push(key);
+    }
+
+    // Fast-path: we already have a valid token synchronously (and either localStorage was
+    // intact or cookies also restored the cached account). Don't stall startup on IndexedDB;
+    // mirror any stale IDB entries asynchronously in the background.
+    const hasTokenSync = !missingKeys.includes(config.storageTokenKey);
+    const hasAccountSync = !missingKeys.includes(AUTH_ACCOUNT_CACHE_KEY);
+    if (hasTokenSync && (tokenFromLs || hasAccountSync)) {
+      missingKeys.forEach((key) => report.push(`${key.replace('chromatix-', '')}=-`));
+      dlog(`AUTH storage check (fast) ${report.join(' ')}`);
+      void idbGetAll().then((idb) => {
+        const toMirror: Record<string, string> = {};
+        for (const [key, raw] of Object.entries(syncValues)) {
+          if (idb[key] !== raw) toMirror[key] = raw;
+        }
+        if (Object.keys(toMirror).length > 0) {
+          mirrorLater(toMirror);
+        }
+      });
+      return 'fast';
+    }
+
+    // Slow-path: token is missing from localStorage & cookies (eviction or logged-out);
+    // await IndexedDB so an evicted login can still be recovered before showing the login page.
+    const idb = await idbGetAll();
+    const toMirror: Record<string, string> = {};
+    for (const [key, raw] of Object.entries(syncValues)) {
+      if (idb[key] !== raw) toMirror[key] = raw;
+    }
+    for (const key of missingKeys) {
       const idbRaw = idb[key];
       if (decrypt(idbRaw) && idbRaw) {
         lsSet(key, idbRaw);
         cookieSet(key, idbRaw);
         report.push(`${key.replace('chromatix-', '')}=idb`);
-        continue;
+      } else {
+        report.push(`${key.replace('chromatix-', '')}=-`);
       }
-      report.push(`${key.replace('chromatix-', '')}=-`);
     }
-    dlog(`AUTH storage check ${report.join(' ')}`);
+    if (Object.keys(toMirror).length > 0) {
+      mirrorLater(toMirror);
+    }
+    dlog(`AUTH storage check (idb) ${report.join(' ')}`);
+    return 'idb';
   } catch {
     // storage unavailable: continue with whatever is there
+    return 'fast';
   }
 };
 

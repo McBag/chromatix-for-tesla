@@ -88,4 +88,29 @@ describe('authStorage', () => {
     writeAuthValue(AUTH_CLIENT_ID_KEY, 'my-id');
     expect(getPlexClientId()).toBe('my-id');
   });
+
+  test('fast-path skips awaiting IndexedDB when localStorage already has the login token', async () => {
+    saveAuthToken('tok-fast', 'plex');
+    const openSpy = vi.fn(() => {
+      // Simulate a hanging IndexedDB open that never fires onsuccess/onerror
+      return {} as IDBOpenDBRequest;
+    });
+    const origIndexedDB = globalThis.indexedDB;
+    Object.defineProperty(globalThis, 'indexedDB', {
+      configurable: true,
+      value: { open: openSpy },
+    });
+    try {
+      const mode = await restoreAuthStorage();
+      expect(mode).toBe('fast');
+      expect(readAuthValue(config.storageTokenKey)).toBe('tok-fast');
+    } finally {
+      Object.defineProperty(globalThis, 'indexedDB', { configurable: true, value: origIndexedDB });
+    }
+  });
+
+  test('slow-path still checks IndexedDB when localStorage and cookies have no token', async () => {
+    const mode = await restoreAuthStorage();
+    expect(mode).toBe('idb');
+  });
 });

@@ -8,6 +8,7 @@ import config from 'js/_config/config';
 import { dlog } from 'js/debug/audioDebug';
 import { getEnvironment, getLocalStorage, raceStaggered, setLocalStorage } from 'js/utils';
 import { clearAuthStorage, getPlexClientId, readAuthValue, saveAuthToken } from 'js/services/authStorage';
+import { clearLastConnection, getLastConnection, saveLastConnection } from 'js/services/plexConnectionCache';
 import * as plexTranspose from 'js/services/plexTranspose';
 
 // ======================================================================
@@ -259,6 +260,7 @@ export const login = () => {
 export const logout = () => {
   // Remove every copy (localStorage, cookie, IndexedDB) so a backup cannot log back in.
   clearAuthStorage('logout');
+  clearLastConnection();
 };
 
 // ======================================================================
@@ -624,6 +626,10 @@ const connectionTimeout = 6000;
 const connectionStagger = 300;
 const remoteDelay = 2000;
 const relayDelay = 4000;
+const cachedFallbackLocalDelay = 400;
+const cachedFallbackRemoteDelay = 600;
+const cachedFallbackRelayDelay = 2500;
+const cachedRelayDelay = 800;
 
 /**
  * Finds the best way to reach the server and returns its URI. Plex lists several addresses per
@@ -633,34 +639,34 @@ const relayDelay = 4000;
  * 2. Remote - over the internet, straight to the server. Tried shortly after local.
  * 3. Relay - routed through Plex's own servers, so slow and bandwidth-limited. Tried last.
  *
- * Each group starts sooner if everything before it has already failed (or straight away if there's
- * nothing before it), and earlier attempts keep running when later ones start, so whichever
- * responds first wins and the rest are cancelled.
- *
- * In Electron, the server's local IP is also tried directly, in case the network blocks
- * plex.direct addresses (https only works this way with "Allow Insecure Connections" on, as
- * Plex's certificate doesn't cover the IP).
+ * When a last working HTTPS connection is cached for `server.serverId` (and still appears in
+ * `server.connections`), a direct cached URI is probed immediately at delay 0 while remaining
+ * HTTPS candidates follow on tighter fallback delays so mobile/Tesla starts do not sit idle for
+ * 2 seconds waiting on unreachable private LAN IPs.
  *
  * Plain http addresses are only tried once every https one has failed, so the token is never sent
  * unencrypted while a secure route might work.
  *
  * @returns A promise resolving with the winning URI, or rejecting if no address responds
  */
-export const getBestConnection = ({ server }) => {
-  const { accessToken, connections } = server;
+export const getBestConnection = ({ server, skipUris = /** @type {string[]} */ ([]) }) => {
+  const { serverId, accessToken, connections = [] } = server;
+  const skipSet = new Set(Array.isArray(skipUris) ? skipUris : []);
 
   // Get connections by type: local, remote, relay
   const local = connections.filter((connection) => connection.local && !connection.relay);
   const remote = connections.filter((connection) => !connection.local && !connection.relay);
   const relay = connections.filter((connection) => connection.relay);
 
-  // Helper to extract URIs from a list of connection objects
-  const getUris = (list) => list.map(({ uri }) => uri);
+  // Helper to extract URIs from a list of connection objects (excluding skipped URIs)
+  const getUris = (list) => list.map(({ uri }) => uri).filter((uri) => !skipSet.has(uri));
 
   // Helper to get direct URIs for Electron, bypassing plex.direct DNS, which DNS rebinding protection can block
   const getDirectUris = (scheme) =>
     envData.isRealElectron
-      ? local.map(({ address, port, IPv6 }) => `${scheme}://${IPv6 ? `[${address}]` : address}:${port}`)
+      ? local
+          .map(({ address, port, IPv6 }) => `${scheme}://${IPv6 ? `[${address}]` : address}:${port}`)
+          .filter((uri) => !skipSet.has(uri))
       : [];
 
   // Get URIs for each type of connection
@@ -712,9 +718,57 @@ export const getBestConnection = ({ server }) => {
   // Helper to check if a URI uses HTTPS
   const isSecure = (uri) => uri.startsWith('https://');
 
+  // Check if we have a cached working HTTPS connection for this server
+  const cached = getLastConnection(serverId, connections);
+  const cachedUri = cached && !skipSet.has(cached.uri) ? cached.uri : null;
+
+  const raceSecure = () => {
+    if (!cachedUri) {
+      return raceAll(isSecure);
+    }
+    const securePreferred = preferredUris.filter((uri) => isSecure(uri) && uri !== cachedUri);
+    const secureRemote = remoteUris.filter((uri) => isSecure(uri) && uri !== cachedUri);
+    const secureRelay = relayUris.filter((uri) => isSecure(uri) && uri !== cachedUri);
+
+    let tasks;
+    if (!cached.relay) {
+      // Cached direct HTTPS (local or remote): probe it immediately at t=0, with tighter fallback
+      // delays for remaining HTTPS candidates so a network switch (e.g. home Wi-Fi -> Tesla LTE)
+      // fails over quickly without waiting 2 seconds.
+      tasks = [
+        { delay: 0, run: (signal) => testConnection(cachedUri, signal) },
+        ...schedule(securePreferred, cached.local ? connectionStagger : cachedFallbackLocalDelay),
+        ...schedule(secureRemote, cachedFallbackRemoteDelay),
+        ...schedule(secureRelay, cachedFallbackRelayDelay),
+      ];
+    } else {
+      // Cached relay HTTPS: still give direct HTTPS first shot, but start the known-working relay
+      // much sooner (800ms instead of 4000ms) so relay-only servers connect quickly.
+      tasks = [
+        ...schedule(securePreferred, 0),
+        ...schedule(secureRemote, cachedFallbackLocalDelay),
+        { delay: cachedRelayDelay, run: (signal) => testConnection(cachedUri, signal) },
+        ...schedule(secureRelay, cachedRelayDelay + connectionStagger),
+      ];
+    }
+
+    const offset = tasks[0]?.delay ?? 0;
+    return raceStaggered(tasks.map((task) => ({ ...task, delay: task.delay - offset })));
+  };
+
   // Attempt to connect using HTTPS URIs first, then fall back to HTTP if none succeed
-  return raceAll(isSecure)
+  return raceSecure()
     .catch(() => raceAll((uri) => !isSecure(uri)))
+    .then((winningUri) => {
+      if (serverId && isSecure(winningUri)) {
+        const meta = connections.find((c) => c.uri === winningUri);
+        saveLastConnection(serverId, winningUri, {
+          local: Boolean(meta?.local),
+          relay: Boolean(meta?.relay),
+        });
+      }
+      return winningUri;
+    })
     .catch(() => {
       throw new Error('No active connection found');
     });
@@ -724,13 +778,15 @@ export const getBestConnection = ({ server }) => {
 // GET ALL LIBRARIES
 // ======================================================================
 
-export const getAllLibraries = ({ accessToken, serverBaseUrl, userId }) => {
+export const getAllLibraries = ({ accessToken, serverBaseUrl, userId, timeout = undefined, signal = undefined }) => {
   return new Promise((resolve, reject) => {
     try {
       const endpoint = endpointConfig.library.getAllLibraries(serverBaseUrl);
       axios
         .get(endpoint, {
           headers: getRequestHeaders(accessToken),
+          ...(timeout ? { timeout } : {}),
+          ...(signal ? { signal } : {}),
         })
         .then((response) => {
           resolve(plexTranspose.transposeLibraryArray(response));
@@ -756,12 +812,20 @@ export const getAllLibraries = ({ accessToken, serverBaseUrl, userId }) => {
 // GET ALL ARTISTS
 // ======================================================================
 
-export const getAllArtists = ({ accessToken, libraryId, serverBaseUrl }) => {
+export const getAllArtists = ({ accessToken, libraryId, serverBaseUrl, signal = undefined }) => {
   return new Promise((resolve, reject) => {
     try {
       const endpoint = endpointConfig.artist.getAllArtists(serverBaseUrl, libraryId);
       const controller = new AbortController();
       abortControllers.push(controller);
+      const onExternalAbort = () => controller.abort();
+      if (signal) {
+        if (signal.aborted) {
+          controller.abort();
+        } else {
+          signal.addEventListener('abort', onExternalAbort, { once: true });
+        }
+      }
 
       axios
         .get(endpoint, {
@@ -784,6 +848,7 @@ export const getAllArtists = ({ accessToken, libraryId, serverBaseUrl }) => {
           });
         })
         .finally(() => {
+          if (signal) signal.removeEventListener('abort', onExternalAbort);
           abortControllers = abortControllers.filter((ctrl) => ctrl !== controller);
         });
     } catch (error) {
@@ -1139,12 +1204,20 @@ export const getAllArtistTracks = ({ accessToken, artistId, artistName, libraryI
 // GET ALL ALBUMS
 // ======================================================================
 
-export const getAllAlbums = ({ accessToken, libraryId, serverBaseUrl }) => {
+export const getAllAlbums = ({ accessToken, libraryId, serverBaseUrl, signal = undefined }) => {
   return new Promise((resolve, reject) => {
     try {
       const endpoint = endpointConfig.album.getAllAlbums(serverBaseUrl, libraryId);
       const controller = new AbortController();
       abortControllers.push(controller);
+      const onExternalAbort = () => controller.abort();
+      if (signal) {
+        if (signal.aborted) {
+          controller.abort();
+        } else {
+          signal.addEventListener('abort', onExternalAbort, { once: true });
+        }
+      }
 
       axios
         .get(endpoint, {
@@ -1167,6 +1240,7 @@ export const getAllAlbums = ({ accessToken, libraryId, serverBaseUrl }) => {
           });
         })
         .finally(() => {
+          if (signal) signal.removeEventListener('abort', onExternalAbort);
           abortControllers = abortControllers.filter((ctrl) => ctrl !== controller);
         });
     } catch (error) {

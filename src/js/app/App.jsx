@@ -25,6 +25,7 @@ import { getEnvironment, sendToElectron } from 'js/utils';
 import { lazyWithPreload, schedulePreloadLazyComponents } from 'js/utils/lazyWithPreload';
 import BrowserRouteSwitch from 'js/app/BrowserRouteSwitch';
 import { DebugEventWatch } from 'js/debug/DebugEventWatch';
+import { bootLog } from 'js/debug/bootTiming';
 
 // ======================================================================
 // COMPONENT
@@ -92,11 +93,23 @@ const AppInner = () => {
   useScrollRestoration();
   useStyleOptions();
 
+  const uiReadyLoggedRef = useRef(false);
+
   useEffect(() => {
     if (inited) {
       document.getElementById('app-boot-loader')?.remove();
     }
   }, [inited]);
+
+  useEffect(() => {
+    const uiReady = inited && (!loggedIn || gotRequiredData);
+    if (uiReady && !uiReadyLoggedRef.current) {
+      uiReadyLoggedRef.current = true;
+      bootLog('uiReady', loggedIn ? 'loggedIn' : 'loggedOut');
+    } else if (!uiReady) {
+      uiReadyLoggedRef.current = false;
+    }
+  }, [inited, loggedIn, gotRequiredData]);
 
   // disable console logs in production
   useEffect(() => {
