@@ -487,6 +487,38 @@ export const loadGaplessEntry = async (
   return ok;
 };
 
+/**
+ * Auto-advance can call loadTrack for Track +1 while that track is already scheduled
+ * sample-accurately on the Web Audio clock (just before, or right after, the boundary
+ * but before `onended` promoted it). Restarting it from 0 would cancel the scheduled
+ * source and replay the track start -> audible glitch / lost gapless transition.
+ * Returns true if the scheduled (or just started) Track +1 was kept instead.
+ */
+export const adoptScheduledGaplessNext = (remoteSrc: string, offsetSec: number = 0): boolean => {
+  if (!enabled || !ctx || !scheduledNext || !active) return false;
+  if (offsetSec > 0) return false;
+  const canonical = getCanonicalSrc(remoteSrc);
+  if (!canonical || scheduledNext.remoteSrc !== canonical) return false;
+
+  const untilStartSec = scheduledNext.scheduledStartCtxTime - ctx.currentTime;
+  // Manual skip well before the boundary must still jump immediately.
+  if (untilStartSec > 0.35) return false;
+
+  if (untilStartSec <= 0.002) {
+    // Boundary already passed, promotion pending -> promote now.
+    handleActiveBoundaryReached('tick');
+    if (active && active.remoteSrc === canonical && active.playing && !active.ended) {
+      dlog('GAPLESS adopt scheduled next (promoted on load)');
+      return true;
+    }
+    return false;
+  }
+
+  // Boundary imminent: keep current track playing and let the scheduled start happen.
+  dlog(`GAPLESS adopt scheduled next (starts in ${(untilStartSec * 1000).toFixed(1)}ms)`);
+  return true;
+};
+
 /** Tell the gapless engine which canonical remote URL is next in queue. */
 export const setGaplessNextRemoteSrc = (remoteSrc: string | null): void => {
   const canonical = getCanonicalSrc(remoteSrc);

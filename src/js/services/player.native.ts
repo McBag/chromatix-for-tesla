@@ -54,6 +54,7 @@ import {
   isGaplessEnded,
   isGaplessPlaying,
   loadGaplessEntry,
+  adoptScheduledGaplessNext,
   pauseGapless,
   prepareGaplessNextEntry,
   resumeGapless,
@@ -2075,6 +2076,20 @@ export const loadTrack = (
       pauseGapless();
       stopTrackEndPolling();
     }
+    return;
+  }
+
+  // Fast-path 1b: Track +1 is already scheduled gapless on the Web Audio clock
+  // (auto-advance arrived before the boundary / before promotion) -> keep it, do not restart.
+  if (!forceReload && play && adoptScheduledGaplessNext(trackSrc, progress > 0 ? progress / 1000 : 0)) {
+    expectedDurationSec = getGaplessDurationSec() || expectedDurationSec;
+    pendingSeekSec = null;
+    endNetworkStall('gapless-scheduled-load');
+    onCanPlayCb();
+    if (!trackEndPollId) {
+      startTrackEndPolling();
+    }
+    maybePrepareNextGapless();
     return;
   }
 
