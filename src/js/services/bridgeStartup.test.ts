@@ -473,4 +473,66 @@ describe('Plex parallel SWR startup & fast-path', () => {
     await vi.advanceTimersByTimeAsync(100);
     expect(store.getState().appModel.allArtistAlbums['1-101']).toHaveLength(1);
   });
+
+  test('Never flashes errorSwitchUser when background switchUser fails BEFORE fast-boot server finishes', async () => {
+    seedSavedSession();
+    saveLastConnection(SERVER.serverId, REMOTE_URI, { local: false, relay: false });
+
+    // Background switchUser and getAllUsers fail fast (100ms) while Track 1 server takes 300ms
+    plex.getUserInfo.mockImplementation(() => delay(250, ACCOUNT));
+    plex.getAllUsers.mockImplementation(() => delay(100, new Error('ERR_NETWORK'), true));
+    plex.switchUser.mockImplementation(() => delay(100, { code: 'plex.switchUser.1', error: { status: 403 } }, true));
+    plex.getAllLibraries.mockImplementation(() => delay(300, [LIBRARY]));
+    plex.getAllArtists.mockImplementation(() => delay(350, ARTISTS));
+
+    init();
+
+    // At 150ms: switchUser has already rejected while fastBootServerReady is STILL false!
+    await vi.advanceTimersByTimeAsync(150);
+    expect(store.getState().appModel.errorSwitchUser).toBe(false);
+    expect(store.getState().appModel.errorAllUsers).toBe(false);
+
+    // At 350ms: Track 1 finishes and UI is ready with zero error screens
+    await vi.advanceTimersByTimeAsync(250);
+    expect(isUiReady()).toBe(true);
+    expect(store.getState().appModel.errorSwitchUser).toBe(false);
+    expect(store.getState().appModel.errorAllUsers).toBe(false);
+    expect(plex.switchUser).toHaveBeenCalledTimes(1);
+  });
+
+  test('Automatic boot switchUser failure falls back to account token without errorSwitchUser, while explicit switch still reports errors', async () => {
+    seedSavedSession();
+    // Simulate no cached server connection so cold boot runs validateCurrentUser -> background switchUser
+    const userHash = keccak224('music' + ACCOUNT.userId);
+    const sessionKey = config.storageSessionKey + '-' + userHash;
+    localStorage.setItem(
+      sessionKey,
+      JSON.stringify({
+        currentUser: USER,
+        currentServer: null,
+        currentLibrary: null,
+        optionKeepHomeUsersLoggedIn: true,
+      })
+    );
+
+    plex.switchUser.mockRejectedValueOnce({ code: 'plex.switchUser.1', error: { status: 500 } });
+    plex.getAllServers.mockResolvedValue([SERVER]);
+    plex.getBestConnection.mockResolvedValue(REMOTE_URI);
+    plex.getAllLibraries.mockResolvedValue([LIBRARY]);
+
+    init();
+    await vi.runAllTimersAsync();
+
+    // Background switchUser failure never shows the user-switch error screen and still loads servers/libraries
+    expect(store.getState().appModel.errorSwitchUser).toBe(false);
+    expect(plex.switchUser).toHaveBeenCalledTimes(1);
+    expect(plex.getAllServers).toHaveBeenCalledTimes(1);
+    expect(isUiReady()).toBe(true);
+
+    // Explicit manual switch (e.g. wrong PIN on user picker) DOES still report errorSwitchUser
+    plex.switchUser.mockRejectedValueOnce({ code: 'plex.switchUser.1', error: { status: 403 } });
+    store.dispatch.sessionModel.setCurrentUser({ user: USER, pin: '0000' });
+    await vi.runAllTimersAsync();
+    expect(store.getState().appModel.errorSwitchUser).toBe(true);
+  });
 });

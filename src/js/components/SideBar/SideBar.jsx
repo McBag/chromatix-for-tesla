@@ -540,7 +540,12 @@ const SearchField = () => {
     const updatePos = () => {
       const rect = searchWrapRef.current?.getBoundingClientRect();
       if (rect) {
-        setPopoverPos({ left: Math.round(rect.right + 26), top: Math.max(42, Math.round(rect.top)) });
+        const pad = 8;
+        const popoverWidth = Math.min(searchResultsRef.current?.offsetWidth || 360, window.innerWidth - pad * 2);
+        const maxLeft = Math.max(pad, window.innerWidth - popoverWidth - pad);
+        const left = Math.max(pad, Math.min(Math.round(rect.right + 26), maxLeft));
+        const top = Math.max(42, Math.min(Math.round(rect.top), Math.max(42, window.innerHeight - 140)));
+        setPopoverPos({ left, top });
       }
     };
     updatePos();

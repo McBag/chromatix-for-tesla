@@ -565,14 +565,14 @@ export const switchUser = ({ uuid, pin }) => {
             includeProviders: 1,
             includeSettings: 1,
             includeSharedSettings: 1,
-            pin: pin,
+            ...(pin ? { pin } : {}),
           },
           {
             headers: getRequestHeaders(accessToken),
           }
         )
         .then((response) => {
-          resolve(response?.data?.authToken);
+          resolve(response?.data?.authToken || null);
         })
         .catch((error) => {
           reject({

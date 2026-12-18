@@ -81,9 +81,11 @@ const isAbortError = (error) =>
 let bootGeneration = 0;
 let fastBootActive = false;
 let fastBootServerReady = false;
+let fastBootServerInFlight = false;
 let allServersSeeded = false;
 let allUsersSeeded = false;
 let bootSwitchUserUuid = null;
+let bootSwitchUserFailed = false;
 let bootServersSettled = false;
 let retryLibrariesAfterServerRefresh = false;
 let lastStartupPrefetch = { kind: null, libraryId: null, at: 0 };
@@ -92,9 +94,11 @@ const resetBootState = () => {
   bootGeneration += 1;
   fastBootActive = false;
   fastBootServerReady = false;
+  fastBootServerInFlight = false;
   allServersSeeded = false;
   allUsersSeeded = false;
   bootSwitchUserUuid = null;
+  bootSwitchUserFailed = false;
   bootServersSettled = false;
   retryLibrariesAfterServerRefresh = false;
   lastStartupPrefetch = { kind: null, libraryId: null, at: 0 };
@@ -299,7 +303,9 @@ export const logout = () => {
   clearLastConnection();
   serviceTools.jellyfin?.logout();
   plexTools.logout();
+  const history = store.getState().appModel.history;
   store.dispatch.appModel.setLoggedOut();
+  history?.replace('/');
 };
 
 // ======================================================================
@@ -465,8 +471,12 @@ const startFastBootViewPrefetch = (gen, cachedServer, cachedLibrary, serverBaseU
  * instead of waiting for 4 serial plex.tv requests first.
  */
 const startPlexFastServerConnect = async (gen, cachedUser, cachedServer, cachedLibrary) => {
-  if (getUserLibrariesRunning) return;
+  if (getUserLibrariesRunning) {
+    fastBootServerInFlight = false;
+    return;
+  }
   getUserLibrariesRunning = true;
+  fastBootServerInFlight = true;
 
   const cachedConn = getLastConnection(cachedServer.serverId, cachedServer.connections);
   let failedCachedUri = null;
@@ -499,6 +509,7 @@ const startPlexFastServerConnect = async (gen, cachedUser, cachedServer, cachedL
         prefetchController.abort();
         resolveReady(false);
         getUserLibrariesRunning = false;
+        fastBootServerInFlight = false;
         return;
       }
       bootLog('fastConn', `ok ${connKind}`);
@@ -507,6 +518,7 @@ const startPlexFastServerConnect = async (gen, cachedUser, cachedServer, cachedL
         relay: cachedConn.relay,
       });
       getUserLibrariesRunning = false;
+      fastBootServerInFlight = false;
       commitFastBootLibraries(cachedConn.uri, libraries, cachedUser, cachedServer);
       resolveReady(true);
       return;
@@ -516,6 +528,7 @@ const startPlexFastServerConnect = async (gen, cachedUser, cachedServer, cachedL
       failedCachedUri = cachedConn.uri;
       if (bootGeneration !== gen || !store.getState().appModel.loggedIn) {
         getUserLibrariesRunning = false;
+        fastBootServerInFlight = false;
         return;
       }
       bootLog('fastConn', `fail ${connKind} -> probe`);
@@ -532,6 +545,7 @@ const startPlexFastServerConnect = async (gen, cachedUser, cachedServer, cachedL
     });
     if (bootGeneration !== gen || !store.getState().appModel.loggedIn) {
       getUserLibrariesRunning = false;
+      fastBootServerInFlight = false;
       return;
     }
     bootLog('connection', 'probe ok');
@@ -542,13 +556,16 @@ const startPlexFastServerConnect = async (gen, cachedUser, cachedServer, cachedL
     });
     if (bootGeneration !== gen || !store.getState().appModel.loggedIn) {
       getUserLibrariesRunning = false;
+      fastBootServerInFlight = false;
       return;
     }
     bootLog('libraries', 'ok (probe)');
     getUserLibrariesRunning = false;
+    fastBootServerInFlight = false;
     commitFastBootLibraries(serverBaseUrl, libraries, cachedUser, cachedServer);
   } catch (error) {
     getUserLibrariesRunning = false;
+    fastBootServerInFlight = false;
     if (bootGeneration !== gen || !store.getState().appModel.loggedIn) return;
     bootLog('fastServer', `fail (${failedStage})`);
 
@@ -557,6 +574,16 @@ const startPlexFastServerConnect = async (gen, cachedUser, cachedServer, cachedL
     if (retryLibrariesAfterServerRefresh) {
       retryLibrariesAfterServerRefresh = false;
       getAllLibraries();
+      return;
+    }
+    // If background switchUser failed earlier, recover via main account token (or PIN picker if protected).
+    if (bootSwitchUserFailed && !bootServersSettled) {
+      bootSwitchUserFailed = false;
+      if (cachedUser?.pinProtected) {
+        store.dispatch.sessionModel.unsetCurrentUser();
+      } else {
+        store.dispatch.appModel.storeUserToken(null);
+      }
       return;
     }
     // If plex.tv getAllServers is still in flight, let validateCurrentServer retry once it arrives.
@@ -580,18 +607,7 @@ const startPlexFastServerConnect = async (gen, cachedUser, cachedServer, cachedL
 const startPlexParallelBoot = (gen) => {
   const { currentUser, currentServer, currentLibrary, optionKeepHomeUsersLoggedIn } = store.getState().sessionModel;
   const keepUser = optionKeepHomeUsersLoggedIn !== false;
-
-  // Track 2a: always refresh home users from plex.tv in parallel with getUserInfo.
-  getAllUsers('plex');
-
-  // Track 2b: when the cached home user stays logged in, start switchUser in parallel too.
-  if (keepUser && currentUser?.uuid) {
-    bootSwitchUserUuid = currentUser.uuid;
-    runSwitchUser({ uuid: currentUser.uuid, pin: '' });
-  }
-
-  // Track 1: direct server connection when user + server + library are already known.
-  if (
+  const willFastConnect = Boolean(
     keepUser &&
     currentUser &&
     currentServer?.serverId &&
@@ -599,7 +615,24 @@ const startPlexParallelBoot = (gen) => {
     Array.isArray(currentServer.connections) &&
     currentServer.connections.length > 0 &&
     currentLibrary?.libraryId
-  ) {
+  );
+
+  // Set in-flight flag before starting Track 2 so a fast Track 2 failure never flashes a premature error screen.
+  if (willFastConnect) {
+    fastBootServerInFlight = true;
+  }
+
+  // Track 2a: always refresh home users from plex.tv in parallel with getUserInfo.
+  getAllUsers('plex');
+
+  // Track 2b: when the cached home user stays logged in, start switchUser in parallel too.
+  if (keepUser && currentUser?.uuid) {
+    bootSwitchUserUuid = currentUser.uuid;
+    runSwitchUser({ uuid: currentUser.uuid, pin: '', background: true });
+  }
+
+  // Track 1: direct server connection when user + server + library are already known.
+  if (willFastConnect) {
     bootLog('fastBoot', 'cached server+library');
     void startPlexFastServerConnect(gen, currentUser, currentServer, currentLibrary);
   }
@@ -622,9 +655,11 @@ export const getUserInfo = (service) => {
   if (!alreadyLoggedIn) {
     fastBootActive = false;
     fastBootServerReady = false;
+    fastBootServerInFlight = false;
     allServersSeeded = false;
     allUsersSeeded = false;
     bootSwitchUserUuid = null;
+    bootSwitchUserFailed = false;
     bootServersSettled = false;
     retryLibrariesAfterServerRefresh = false;
   }
@@ -717,10 +752,10 @@ export const getAllUsers = (service) => {
         store.dispatch.appModel.storeAllUsers(response);
       })
       .catch((error) => {
-        if (bootGeneration !== gen) return;
+        if (bootGeneration !== gen || isAbortError(error)) return;
         console.error(error);
-        if (fastBootServerReady) {
-          dlog('BOOT allUsers bg failed (ignored; server ready)');
+        if (fastBootServerReady || fastBootServerInFlight) {
+          dlog('BOOT allUsers bg failed (ignored; fast-boot active)');
           return;
         }
         store.dispatch.appModel.setAppState({ errorAllUsers: true });
@@ -732,7 +767,7 @@ export const getAllUsers = (service) => {
 // SWITCH USER
 // ======================================================================
 
-const runSwitchUser = ({ uuid, pin }) => {
+const runSwitchUser = ({ uuid, pin, background = false }) => {
   console.log('%c--- bridge - switchUser ---', 'color:#f9743b;');
   const currentService = store.getState().appModel.currentService;
   const gen = bootGeneration;
@@ -744,28 +779,43 @@ const runSwitchUser = ({ uuid, pin }) => {
     })
     .then((response) => {
       if (bootGeneration !== gen) return;
+      bootSwitchUserFailed = false;
       bootLog('switchUser', 'ok');
       store.dispatch.appModel.storeUserToken(response);
     })
     .catch((error) => {
-      if (bootGeneration !== gen) return;
-      bootSwitchUserUuid = null;
+      if (bootGeneration !== gen || isAbortError(error)) return;
       console.error(error);
-      if (fastBootServerReady) {
-        dlog('BOOT switchUser bg failed (ignored; server ready)');
+      if (background) {
+        bootSwitchUserFailed = true;
+        if (fastBootServerReady || fastBootServerInFlight) {
+          dlog('BOOT switchUser bg failed (ignored; fast-boot active)');
+          return;
+        }
+        const currentUser = store.getState().sessionModel.currentUser;
+        const status = error?.error?.status ?? error?.error?.response?.status;
+        if (currentUser?.pinProtected && !pin && (status === 401 || status === 403 || status === 404)) {
+          dlog('BOOT switchUser needs PIN -> user picker');
+          store.dispatch.sessionModel.unsetCurrentUser();
+          return;
+        }
+        // Automatic boot revalidation failed: fall back to main account token for server discovery
+        // instead of blocking the user with an unexpected "error switching your user" screen.
+        dlog('BOOT switchUser bg failed -> fallback to account token');
+        store.dispatch.appModel.storeUserToken(null);
         return;
       }
       store.dispatch.appModel.setAppState({ errorSwitchUser: true });
     });
 };
 
-export const switchUser = ({ uuid, pin }) => {
+export const switchUser = ({ uuid, pin, background = false }) => {
   // Consume the one-shot speculative boot switchUser so validateCurrentUser doesn't call it twice.
-  if (fastBootActive && uuid && !pin && bootSwitchUserUuid === uuid) {
+  if (fastBootActive && background && uuid && !pin && bootSwitchUserUuid === uuid) {
     bootSwitchUserUuid = null;
     return;
   }
-  runSwitchUser({ uuid, pin });
+  runSwitchUser({ uuid, pin, background });
 };
 
 // ======================================================================
@@ -803,11 +853,11 @@ export const getAllServers = () => {
           store.dispatch.appModel.storeAllServers(response);
         })
         .catch((error) => {
-          if (bootGeneration !== gen) return;
+          if (bootGeneration !== gen || isAbortError(error)) return;
           bootServersSettled = true;
           console.error(error);
-          if (fastBootServerReady) {
-            dlog('BOOT allServers bg failed (ignored; server ready)');
+          if (fastBootServerReady || fastBootServerInFlight) {
+            dlog('BOOT allServers bg failed (ignored; fast-boot active)');
             return;
           }
           store.dispatch.appModel.setAppState({ errorServers: true });

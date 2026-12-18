@@ -679,7 +679,7 @@ const effects = (dispatch) => ({
     dispatch.sessionModel.setSessionState({
       currentUser: payload.user,
     });
-    dispatch.sessionModel.switchUser({ user: payload.user, pin: payload.pin });
+    dispatch.sessionModel.switchUser({ user: payload.user, pin: payload.pin, background: false });
   },
 
   validateCurrentUser(payload, rootState) {
@@ -693,7 +693,7 @@ const effects = (dispatch) => ({
       dispatch.sessionModel.setSessionState({
         currentUser: refreshedUser,
       });
-      dispatch.sessionModel.switchUser({ user: refreshedUser, pin: '' });
+      dispatch.sessionModel.switchUser({ user: refreshedUser, pin: '', background: true });
       console.log('A', 'User', true, 'refreshed cached user');
     }
     // Select only available user
@@ -705,7 +705,7 @@ const effects = (dispatch) => ({
       dispatch.sessionModel.setSessionState({
         currentUser: payload[0],
       });
-      dispatch.sessionModel.switchUser({ user: payload[0], pin: '' });
+      dispatch.sessionModel.switchUser({ user: payload[0], pin: '', background: true });
       console.log('A', 'User', true, 'auto loaded the only user');
     }
     // Cached session user should not be kept logged in
@@ -737,11 +737,12 @@ const effects = (dispatch) => ({
   switchUser(payload, rootState) {
     console.log('%c--- switchUser ---', 'color:#439c08');
     const currentService = rootState.appModel.currentService;
-    const { user, pin } = payload;
+    const { user, pin, background = false } = payload;
     if (currentService === 'plex' && user?.uuid) {
       bridge.switchUser({
         uuid: user.uuid,
         pin: pin,
+        background,
       });
     } else {
       dispatch.appModel.storeUserToken(null);

@@ -2,7 +2,7 @@
 
 import axios from 'js/services/http';
 
-import { getBestConnection } from './plexTools';
+import { getBestConnection, switchUser } from './plexTools';
 import { clearLastConnection, getLastConnection, saveLastConnection } from './plexConnectionCache';
 
 // ======================================================================
@@ -11,7 +11,7 @@ import { clearLastConnection, getLastConnection, saveLastConnection } from './pl
 
 const env = vi.hoisted(() => ({ isRealElectron: true }));
 
-vi.mock('js/services/http', () => ({ default: { head: vi.fn() } }));
+vi.mock('js/services/http', () => ({ default: { head: vi.fn(), post: vi.fn() } }));
 
 vi.mock('js/utils', async (importOriginal) => ({
   ...(await importOriginal<typeof import('js/utils')>()),
@@ -343,5 +343,52 @@ describe('Testing "getBestConnection" function', () => {
 
     await resolveWith([localHttp.uri], [local, localHttp], {}, { serverId: 'srv-http' });
     expect(getLastConnection('srv-http')).toBeNull();
+  });
+});
+
+describe('Testing "plexTools.switchUser"', () => {
+  const postMock = vi.mocked(axios.post);
+
+  beforeEach(() => {
+    postMock.mockReset();
+  });
+
+  test('Omits empty pin from POST payload and resolves authToken', async () => {
+    postMock.mockResolvedValueOnce({
+      data: { authToken: 'switched-token-1' },
+      status: 201,
+      statusText: 'Created',
+      headers: new Headers(),
+    });
+
+    const token = await switchUser({ uuid: 'user-uuid-1', pin: '' });
+    expect(token).toBe('switched-token-1');
+    expect(postMock).toHaveBeenCalledWith(
+      'https://plex.tv/api/v2/home/users/user-uuid-1/switch',
+      {
+        includeSubscriptions: 1,
+        includeProviders: 1,
+        includeSettings: 1,
+        includeSharedSettings: 1,
+      },
+      expect.objectContaining({ headers: expect.any(Object) })
+    );
+  });
+
+  test('Includes pin when provided for PIN-protected home users', async () => {
+    postMock.mockResolvedValueOnce({
+      data: { authToken: 'switched-token-pin' },
+      status: 201,
+      statusText: 'Created',
+      headers: new Headers(),
+    });
+
+    const token = await switchUser({ uuid: 'user-uuid-2', pin: '1234' });
+    expect(token).toBe('switched-token-pin');
+    expect(postMock).toHaveBeenCalledWith(
+      'https://plex.tv/api/v2/home/users/user-uuid-2/switch',
+      expect.objectContaining({ pin: '1234' }),
+      expect.any(Object)
+    );
   });
 });

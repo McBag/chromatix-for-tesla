@@ -5,10 +5,11 @@
  */
 
 interface HttpConfig {
-  headers?: Record<string, string | undefined>;
+  headers?: Record<string, string | null | undefined>;
   params?: Record<string, unknown>;
   timeout?: number;
   signal?: AbortSignal;
+  responseType?: 'json' | 'text' | 'blob' | 'arraybuffer';
 }
 
 interface HttpResponse<T = any> {
@@ -42,12 +43,20 @@ const buildUrl = (url: string, params?: Record<string, unknown>): string => {
   return url + (url.includes('?') ? '&' : '?') + qs;
 };
 
-const parseResponseBody = async (res: Response, method: string): Promise<any> => {
-  if (method === 'HEAD' || res.status === 204) return '';
+const parseResponseBody = async (
+  res: Response,
+  method: string,
+  responseType?: HttpConfig['responseType']
+): Promise<any> => {
+  if (method === 'HEAD' || res.status === 204 || res.status === 205 || res.status === 304) return '';
+  if (responseType === 'blob') return res.blob();
+  if (responseType === 'arraybuffer') return res.arrayBuffer();
   const text = await res.text();
   if (!text) return '';
+  if (responseType === 'text') return text;
   const ct = res.headers.get('content-type') || '';
-  if (ct.includes('json') || text.startsWith('{') || text.startsWith('[')) {
+  const trimmed = text.trimStart();
+  if (responseType === 'json' || ct.includes('json') || trimmed.startsWith('{') || trimmed.startsWith('[')) {
     try {
       return JSON.parse(text);
     } catch {
@@ -67,7 +76,7 @@ const request = async <T = any>(
   const headers: Record<string, string> = {};
   if (config.headers) {
     for (const [k, v] of Object.entries(config.headers)) {
-      if (v !== undefined) headers[k] = v;
+      if (v !== undefined && v !== null) headers[k] = String(v);
     }
   }
 
@@ -84,6 +93,11 @@ const request = async <T = any>(
       body = JSON.stringify(data);
       const hasContentType = Object.keys(headers).some((k) => k.toLowerCase() === 'content-type');
       if (!hasContentType) headers['Content-Type'] = 'application/json';
+    }
+  } else {
+    // Match axios: drop Content-Type when there is no request body (e.g. GET/HEAD/empty POST/PUT).
+    for (const k of Object.keys(headers)) {
+      if (k.toLowerCase() === 'content-type') delete headers[k];
     }
   }
 
@@ -111,7 +125,7 @@ const request = async <T = any>(
 
   try {
     const res = await fetch(fullUrl, { method, headers, body, signal });
-    const parsed = await parseResponseBody(res, method);
+    const parsed = await parseResponseBody(res, method, config.responseType);
     const response: HttpResponse<T> = {
       data: parsed,
       status: res.status,
@@ -139,6 +153,9 @@ const request = async <T = any>(
       cancelErr.name = 'CanceledError';
       cancelErr.code = 'ERR_CANCELED';
       throw cancelErr;
+    }
+    if (err && !err.code && !err.response) {
+      err.code = 'ERR_NETWORK';
     }
     throw err;
   } finally {

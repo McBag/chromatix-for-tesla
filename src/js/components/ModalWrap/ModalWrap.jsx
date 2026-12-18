@@ -12,11 +12,11 @@ export const ModalWrap = ({ children, close, open = true }) => {
   const [hasOverflow, setHasOverflow] = useState(false);
 
   useLayoutEffect(() => {
-    if (modalRef.current) {
+    if (open && modalRef.current) {
       setHasOverflow(modalRef.current.scrollHeight > modalRef.current.clientHeight);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [windowWidth, windowHeight]);
+  }, [open, windowWidth, windowHeight]);
 
   useEffect(() => {
     if (!open) return;

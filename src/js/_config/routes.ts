@@ -18,6 +18,12 @@ export const defaultRoutes = [
     component: 'LoginJelly',
   },
 
+  // Redirect deep authenticated app links to the login page instead of showing a 404 on reload
+  {
+    path: ['/users', '/servers', '/libraries', '/settings'],
+    redirect: '/',
+  },
+
   // error
   {
     component: 'Error404Default',
@@ -300,6 +306,12 @@ export const authRoutes = [
     path: '/settings/sidebar',
     exact: true,
     component: 'SettingsSidebar',
+  },
+  // Removed settings sub-pages — redirect cleanly to /settings instead of 404
+  {
+    path: ['/settings/changelog', '/settings/downloads', '/settings/tag-images'],
+    exact: true,
+    redirect: '/settings',
   },
 
   // legacy path redirects — handled by BrowserRouteSwitch

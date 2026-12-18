@@ -165,8 +165,8 @@
 .searchPopover {
   overflow: auto;
   z-index: 777;
-  min-width: 360px;
-  max-width: 500px;
+  min-width: min(360px, calc(100vw - 16px));
+  max-width: min(500px, calc(100vw - 16px));
   max-height: calc(100vh - 42px - 24px - 100px);
   max-height: calc(100svh - 42px - 24px - 100px);
   padding: 6px;

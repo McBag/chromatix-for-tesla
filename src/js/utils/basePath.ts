@@ -19,10 +19,17 @@ export const getRouterBasename = (
 ): string | undefined => {
   const base = normalizeBasePath(baseUrl);
   if (base !== '/') {
-    return base.slice(0, -1);
+    const trimmed = base.slice(0, -1);
+    if (pathname === trimmed || pathname.startsWith(trimmed + '/')) {
+      return trimmed;
+    }
+    return undefined;
   }
   if (pathname === '/debug' || pathname.startsWith('/debug/')) {
     return '/debug';
+  }
+  if (pathname === '/slim' || pathname.startsWith('/slim/')) {
+    return '/slim';
   }
   return undefined;
 };

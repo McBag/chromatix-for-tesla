@@ -27,7 +27,7 @@ const FormOTP = ({ value = '', onChange, length = 4, autoFocus }) => {
         className={style.hiddenInput}
         onFocus={() => setFocused(true)}
         onBlur={() => setFocused(false)}
-        onChange={(e) => onChange(e.target.value.slice(0, length))}
+        onChange={(e) => onChange(e.target.value.replace(/\D/g, '').slice(0, length))}
         aria-label="PIN code"
       />
       <div className={style.container}>

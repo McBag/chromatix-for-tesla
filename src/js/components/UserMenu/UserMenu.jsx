@@ -141,7 +141,13 @@ const UserMenu = ({ variant = 'default', withoutLibrary = false }) => {
                 <>
                   <RadixMenu.Group className={style.group}>
                     <RadixMenu.Item asChild>
-                      <button type="button" className={style.button} onClick={dispatch.sessionModel.unsetCurrentUser}>
+                      <button
+                        type="button"
+                        className={style.button}
+                        onClick={() => {
+                          dispatch.sessionModel.unsetCurrentUser();
+                        }}
+                      >
                         <span className={style.iconBefore}>
                           <Icon icon="PeopleIcon" cover stroke />
                         </span>

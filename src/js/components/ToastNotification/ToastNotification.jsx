@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import clsx from 'clsx';
 
@@ -36,6 +36,13 @@ const ToastNotification = () => {
   const [isHovering, setIsHovering] = useState(false);
   const notifications = useSelector(({ appModel }) => appModel.notifications);
 
+  const handleDismiss = useCallback(
+    (id) => {
+      dispatch.appModel.removeNotification(id);
+    },
+    [dispatch]
+  );
+
   const visibleList = (notifications || []).filter((n) => !n.debug || !isProduction).slice(-(isHovering ? 30 : 3));
 
   if (visibleList.length === 0) return null;
@@ -43,7 +50,7 @@ const ToastNotification = () => {
   return (
     <div className={style.wrap} onMouseEnter={() => setIsHovering(true)} onMouseLeave={() => setIsHovering(false)}>
       {visibleList.map((item) => (
-        <ToastItem key={item.id} item={item} onDismiss={(id) => dispatch.appModel.removeNotification(id)} />
+        <ToastItem key={item.id} item={item} onDismiss={handleDismiss} />
       ))}
     </div>
   );

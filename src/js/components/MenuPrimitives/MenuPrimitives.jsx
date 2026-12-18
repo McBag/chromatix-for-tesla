@@ -19,19 +19,22 @@ import { createPortal } from 'react-dom';
 
 const clamp = (val, min, max) => Math.max(min, Math.min(val, max));
 
-const computeAnchoredPosition = ({
-  anchorRect,
-  point,
+/**
+ * @param {{ anchorRect?: any; point?: { x: number; y: number } | null; contentRect: { width: number; height: number }; side?: string; align?: string; sideOffset?: number; pad?: number }} opts
+ */
+export const computeAnchoredPosition = ({
+  anchorRect = null,
+  point = null,
   contentRect,
   side = 'bottom',
   align = 'start',
-  sideOffset = 4,
+  sideOffset = 0,
   pad = 8,
 }) => {
   const vw = window.innerWidth;
   const vh = window.innerHeight;
-  const cw = contentRect.width;
-  const ch = contentRect.height;
+  const cw = Math.min(contentRect.width, Math.max(0, vw - pad * 2));
+  const ch = Math.min(contentRect.height, Math.max(0, vh - pad * 2));
 
   if (point) {
     const left = clamp(point.x + cw + pad > vw ? point.x - cw : point.x, pad, Math.max(pad, vw - cw - pad));
@@ -39,23 +42,39 @@ const computeAnchoredPosition = ({
     return { left, top, availableHeight: Math.max(160, vh - pad * 2) };
   }
 
+  const alignHorizontal = () => {
+    if (align === 'end') return anchorRect.right - cw;
+    if (align === 'center') return anchorRect.left + (anchorRect.width - cw) / 2;
+    return anchorRect.left;
+  };
+
+  const alignVertical = () => {
+    if (align === 'end') return anchorRect.bottom - ch;
+    if (align === 'center') return anchorRect.top + (anchorRect.height - ch) / 2;
+    return anchorRect.top;
+  };
+
   let left = anchorRect.left;
   let top = anchorRect.bottom + sideOffset;
 
   if (side === 'right') {
     left = anchorRect.right + sideOffset;
     if (left + cw + pad > vw) left = anchorRect.left - cw - sideOffset;
-    top = align === 'end' ? anchorRect.bottom - ch : anchorRect.top;
+    top = alignVertical();
+  } else if (side === 'left') {
+    left = anchorRect.left - cw - sideOffset;
+    if (left < pad) left = anchorRect.right + sideOffset;
+    top = alignVertical();
   } else if (side === 'top') {
     top = anchorRect.top - ch - sideOffset;
     if (top < pad) top = anchorRect.bottom + sideOffset;
-    left = align === 'end' ? anchorRect.right - cw : anchorRect.left;
+    left = alignHorizontal();
   } else {
     // bottom
     if (top + ch + pad > vh && anchorRect.top - ch - sideOffset >= pad) {
       top = anchorRect.top - ch - sideOffset;
     }
-    left = align === 'end' ? anchorRect.right - cw : anchorRect.left;
+    left = alignHorizontal();
   }
 
   left = clamp(left, pad, Math.max(pad, vw - cw - pad));
@@ -123,12 +142,13 @@ const createMenuPrimitives = (mode) => {
 
     if (asChild && isValidElement(children)) {
       const child = Children.only(children);
+      const childRef = child.props?.ref;
       return cloneElement(child, {
         ...rest,
         ref: (node) => {
           ctx.triggerRef.current = node;
-          if (typeof child.ref === 'function') child.ref(node);
-          else if (child.ref) child.ref.current = node;
+          if (typeof childRef === 'function') childRef(node);
+          else if (childRef) childRef.current = node;
         },
         'data-state': ctx.open ? 'open' : 'closed',
         onClick: composeHandlers(child.props.onClick, onTriggerClick),
@@ -165,76 +185,86 @@ const createMenuPrimitives = (mode) => {
     style: inlineStyle,
     side = 'bottom',
     align = 'start',
+    sideOffset = 0,
     collisionPadding = 8,
     onEscapeKeyDown,
   }) => {
     const ctx = useContext(MenuCtx);
+    const { open, mode: menuMode, setOpen, point, triggerRef, contentRef } = ctx;
+    const popperRef = useRef(null);
     const localRef = useRef(null);
     const [pos, setPos] = useState(null);
+    const pad = typeof collisionPadding === 'number' ? collisionPadding : 8;
 
     useLayoutEffect(() => {
-      if (!ctx.open || !localRef.current) return;
-      const contentRect = localRef.current.getBoundingClientRect();
-      const anchorRect = ctx.triggerRef.current?.getBoundingClientRect();
-      if (!anchorRect && !ctx.point) return;
-      const pad = typeof collisionPadding === 'number' ? collisionPadding : 8;
+      if (!open || !popperRef.current) return;
+      const contentRect = popperRef.current.getBoundingClientRect();
+      const anchorRect = triggerRef.current?.getBoundingClientRect();
+      if (!anchorRect && !point) return;
       const next = computeAnchoredPosition({
         anchorRect,
-        point: ctx.point,
+        point,
         contentRect,
         side,
         align,
+        sideOffset,
         pad,
       });
       setPos({ left: next.left, top: next.top });
-    }, [ctx.open, ctx.point, ctx.triggerRef, side, align, collisionPadding]);
+    }, [open, point, triggerRef, side, align, sideOffset, pad]);
 
     useEffect(() => {
-      if (!ctx.open) return;
+      if (!open) return;
       const onPointerDown = (event) => {
         const target = event.target;
         if (localRef.current?.contains(target)) return;
         if (target?.closest?.('[data-menu-subcontent="true"]')) return;
-        if (ctx.mode === 'dropdown' && ctx.triggerRef.current?.contains(target)) return;
-        ctx.setOpen(false);
+        if (menuMode === 'dropdown' && triggerRef.current?.contains(target)) return;
+        setOpen(false);
       };
       const onKeyDown = (event) => {
         if (event.key === 'Escape') {
+          event.stopPropagation();
           onEscapeKeyDown?.(event);
-          ctx.setOpen(false);
+          setOpen(false);
         }
       };
-      const onScroll = () => ctx.setOpen(false);
+      const onResize = () => setOpen(false);
       document.addEventListener('pointerdown', onPointerDown, true);
       document.addEventListener('keydown', onKeyDown, true);
-      window.addEventListener('resize', onScroll);
+      window.addEventListener('resize', onResize);
       return () => {
         document.removeEventListener('pointerdown', onPointerDown, true);
         document.removeEventListener('keydown', onKeyDown, true);
-        window.removeEventListener('resize', onScroll);
+        window.removeEventListener('resize', onResize);
       };
-    }, [ctx, onEscapeKeyDown]);
-
-    const offsetLeft = parseFloat(inlineStyle?.left) || 0;
-    const offsetTop = parseFloat(inlineStyle?.top) || 0;
+    }, [open, menuMode, setOpen, triggerRef, onEscapeKeyDown]);
 
     return (
       <div
-        ref={(node) => {
-          localRef.current = node;
-          ctx.contentRef.current = node;
-        }}
-        role="menu"
-        className={className}
+        ref={popperRef}
+        data-menu-popper="true"
         style={{
-          ...inlineStyle,
           position: 'fixed',
-          left: pos ? pos.left + offsetLeft : -9999,
-          top: pos ? pos.top + offsetTop : -9999,
+          left: pos ? pos.left : -9999,
+          top: pos ? pos.top : -9999,
+          zIndex: 999,
+          width: 'max-content',
+          maxWidth: `calc(100vw - ${pad * 2}px)`,
           visibility: pos ? 'visible' : 'hidden',
         }}
       >
-        {children}
+        <div
+          ref={(node) => {
+            localRef.current = node;
+            contentRef.current = node;
+          }}
+          role="menu"
+          className={className}
+          style={inlineStyle}
+        >
+          {children}
+        </div>
       </div>
     );
   };
@@ -405,40 +435,45 @@ const createMenuPrimitives = (mode) => {
 
   const SubContent = ({ children, className, collisionPadding = 8 }) => {
     const sub = useContext(SubCtx);
-    const localRef = useRef(null);
+    const popperRef = useRef(null);
     const [pos, setPos] = useState(null);
+    const pad = typeof collisionPadding === 'number' ? collisionPadding : 8;
 
     useLayoutEffect(() => {
-      if (!sub.open || !localRef.current || !sub.triggerRef.current) return;
+      if (!sub.open || !popperRef.current || !sub.triggerRef.current) return;
       const anchorRect = sub.triggerRef.current.getBoundingClientRect();
-      const contentRect = localRef.current.getBoundingClientRect();
+      const contentRect = popperRef.current.getBoundingClientRect();
       const next = computeAnchoredPosition({
         anchorRect,
         contentRect,
         side: 'right',
         align: 'start',
         sideOffset: 2,
-        pad: typeof collisionPadding === 'number' ? collisionPadding : 8,
+        pad,
       });
       setPos({ left: next.left, top: next.top });
-    }, [sub.open, sub.triggerRef, collisionPadding]);
+    }, [sub.open, sub.triggerRef, pad]);
 
     return (
       <div
-        ref={localRef}
-        role="menu"
+        ref={popperRef}
+        data-menu-popper="true"
         data-menu-subcontent="true"
-        className={className}
         style={{
           position: 'fixed',
           left: pos ? pos.left : -9999,
           top: pos ? pos.top : -9999,
+          zIndex: 1000,
+          width: 'max-content',
+          maxWidth: `calc(100vw - ${pad * 2}px)`,
           visibility: pos ? 'visible' : 'hidden',
         }}
         onMouseEnter={sub.cancelClose}
         onMouseLeave={sub.scheduleClose}
       >
-        <SubCtx.Provider value={null}>{children}</SubCtx.Provider>
+        <div role="menu" className={className}>
+          <SubCtx.Provider value={null}>{children}</SubCtx.Provider>
+        </div>
       </div>
     );
   };
@@ -527,22 +562,34 @@ const SelectPortal = ({ children }) => {
   return createPortal(children, document.body);
 };
 
-const SelectContent = ({ children, className, sideOffset = 4 }) => {
+const SelectContent = ({ children, className, sideOffset = 0 }) => {
   const ctx = useContext(SelectCtx);
+  const { open, setOpen, triggerRef } = ctx;
+  const popperRef = useRef(null);
   const localRef = useRef(null);
   const [layout, setLayout] = useState(null);
 
   useLayoutEffect(() => {
-    if (!ctx.open || !localRef.current || !ctx.triggerRef.current) return;
-    const anchorRect = ctx.triggerRef.current.getBoundingClientRect();
-    const contentRect = localRef.current.getBoundingClientRect();
+    if (!open || !popperRef.current || !triggerRef.current) return;
+    const pad = 8;
+    const anchorRect = triggerRef.current.getBoundingClientRect();
+    const vh = window.innerHeight;
+    const spaceBelow = vh - anchorRect.bottom - sideOffset - pad;
+    const spaceAbove = anchorRect.top - sideOffset - pad;
+    const availableHeight = Math.max(200, Math.max(spaceBelow, spaceAbove));
+
+    // Apply sizing CSS variables before measuring so min-width / max-height are reflected in contentRect.
+    popperRef.current.style.setProperty('--radix-select-trigger-width', `${anchorRect.width}px`);
+    popperRef.current.style.setProperty('--radix-select-content-available-height', `${availableHeight}px`);
+
+    const contentRect = popperRef.current.getBoundingClientRect();
     const next = computeAnchoredPosition({
       anchorRect,
       contentRect,
       side: 'bottom',
       align: 'start',
       sideOffset,
-      pad: 8,
+      pad,
     });
     setLayout({
       left: next.left,
@@ -550,44 +597,52 @@ const SelectContent = ({ children, className, sideOffset = 4 }) => {
       triggerWidth: anchorRect.width,
       availableHeight: next.availableHeight,
     });
-  }, [ctx.open, ctx.triggerRef, sideOffset]);
+  }, [open, triggerRef, sideOffset]);
 
   useEffect(() => {
-    if (!ctx.open) return;
+    if (!open) return;
     const onPointerDown = (event) => {
-      if (localRef.current?.contains(event.target) || ctx.triggerRef.current?.contains(event.target)) return;
-      ctx.setOpen(false);
+      if (localRef.current?.contains(event.target) || triggerRef.current?.contains(event.target)) return;
+      setOpen(false);
     };
     const onKeyDown = (event) => {
       if (event.key === 'Escape') {
         event.preventDefault();
-        ctx.setOpen(false);
-        ctx.triggerRef.current?.focus();
+        event.stopPropagation();
+        setOpen(false);
+        triggerRef.current?.focus();
       }
     };
+    const onResize = () => setOpen(false);
     document.addEventListener('pointerdown', onPointerDown, true);
     document.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('resize', onResize);
     return () => {
       document.removeEventListener('pointerdown', onPointerDown, true);
       document.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('resize', onResize);
     };
-  }, [ctx]);
+  }, [open, setOpen, triggerRef]);
 
   return (
     <div
-      ref={localRef}
-      role="listbox"
-      className={className}
+      ref={popperRef}
+      data-menu-popper="true"
       style={{
         position: 'fixed',
         left: layout ? layout.left : -9999,
         top: layout ? layout.top : -9999,
+        zIndex: 999,
+        width: 'max-content',
+        maxWidth: 'calc(100vw - 16px)',
         visibility: layout ? 'visible' : 'hidden',
         '--radix-select-trigger-width': layout ? `${layout.triggerWidth}px` : undefined,
         '--radix-select-content-available-height': layout ? `${layout.availableHeight}px` : undefined,
       }}
     >
-      {children}
+      <div ref={localRef} role="listbox" className={className}>
+        {children}
+      </div>
     </div>
   );
 };
