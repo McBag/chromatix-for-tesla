@@ -11,12 +11,13 @@ import BrowserRouteValidate from 'js/app/BrowserRouteValidate';
 import { lazyWithPreload } from 'js/utils/lazyWithPreload';
 import { Loading } from 'js/components';
 import ArtistArray from 'js/pages/ArtistArray';
+import ArtistDetail from 'js/pages/ArtistDetail';
 import Home from 'js/pages/Home';
 
-// Keep the default logged-out (Home) and logged-in (ArtistArray) landing pages eager for
-// immediate first paint (avoids React 19's 300ms Suspense throttle); lazy-load all other
-// route pages so rarely-visited views (settings, changelog, login, tag/collection pages,
-// detail views) don't bloat the initial entry bundle.
+// Keep the default logged-out (Home), logged-in (ArtistArray), and core artist detail
+// (ArtistDetail, ~3 KB gzip) pages eager for immediate first paint without React 19's 300ms
+// Suspense throttle; lazy-load all other route pages so rarely-visited views don't bloat
+// the initial entry bundle.
 const pages = {
   Home,
   LoginJelly: lazyWithPreload(() => import('js/pages/LoginJelly')),
@@ -26,7 +27,7 @@ const pages = {
   LibraryArray: lazyWithPreload(() => import('js/pages/LibraryArray')),
 
   ArtistArray,
-  ArtistDetail: lazyWithPreload(() => import('js/pages/ArtistDetail')),
+  ArtistDetail,
   ArtistCollectionArray: lazyWithPreload(() => import('js/pages/ArtistCollectionArray')),
   ArtistCollectionItems: lazyWithPreload(() => import('js/pages/ArtistCollectionItems')),
   ArtistGenreArray: lazyWithPreload(() => import('js/pages/ArtistGenreArray')),

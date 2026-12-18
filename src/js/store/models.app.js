@@ -3,12 +3,59 @@
 // ======================================================================
 
 import * as bridge from 'js/services/bridge';
+import { sameEntityId } from 'js/utils';
 
 // ======================================================================
 // OPTIONS
 // ======================================================================
 
 const maxDataLength = 5;
+const maxArtistCacheLength = 25;
+
+const shallowEqualObject = (a, b) => {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i++) {
+    const key = keysA[i];
+    if (a[key] !== b[key]) return false;
+  }
+  return true;
+};
+
+const sameEntryList = (a, b, idKey) => {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i]?.[idKey] !== b[i]?.[idKey] || !shallowEqualObject(a[i], b[i])) return false;
+  }
+  return true;
+};
+
+const sameRelatedList = (a, b) => {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i]?.title !== b[i]?.title || !sameEntryList(a[i]?.related, b[i]?.related, 'albumId')) return false;
+  }
+  return true;
+};
+
+const putLruEntry = (prevMap, key, value, maxLen) => {
+  const next = { ...prevMap };
+  if (key in next) {
+    delete next[key];
+  } else {
+    const keys = Object.keys(next);
+    if (keys.length >= maxLen) {
+      delete next[keys[0]];
+    }
+  }
+  next[key] = value;
+  return next;
+};
 
 // ======================================================================
 // STATE
@@ -423,6 +470,7 @@ const effects = (dispatch) => {
 
     clearUserState(payload, rootState) {
       console.log('%c--- clearUserState ---', 'color:#07a098');
+      bridge.clearArtistCache();
       dispatch.appModel.setAppState({
         ...Object.assign({}, userState),
         ...Object.assign({}, serverState),
@@ -445,6 +493,7 @@ const effects = (dispatch) => {
 
     clearServerState(payload, rootState) {
       console.log('%c--- clearServerState ---', 'color:#07a098');
+      bridge.clearArtistCache();
       dispatch.appModel.setAppState({
         ...Object.assign({}, serverState),
         ...Object.assign({}, libraryState),
@@ -466,6 +515,7 @@ const effects = (dispatch) => {
 
     clearLibraryState(payload, rootState) {
       console.log('%c--- clearLibraryState ---', 'color:#07a098');
+      bridge.clearArtistCache();
       dispatch.appModel.setAppState({
         ...Object.assign({}, libraryState),
         fullPageMode: false,
@@ -480,21 +530,24 @@ const effects = (dispatch) => {
 
     storeArtistDetails(payload, rootState) {
       console.log('%c--- storeArtistDetails ---', 'color:#07a098');
-      const allArtists = [...(rootState.appModel.allArtists || [])];
-      const artistIndex = allArtists.findIndex((artist) => artist.artistId === payload.artistId);
-      if (artistIndex === -1) {
-        // // limit recent entries
-        // if (allArtists.length >= maxDataLength) {
-        //   allArtists.shift();
-        // }
-        // add the new entry and save
-        payload.isExtra = true;
-        allArtists.push(payload);
-      } else {
-        if (allArtists[artistIndex].isExtra) {
-          payload.isExtra = true;
+      const prevArtists = rootState.appModel.allArtists || [];
+      const artistIndex = prevArtists.findIndex((artist) => sameEntityId(artist.artistId, payload.artistId));
+      const nextPayload = { ...payload };
+      if (artistIndex !== -1) {
+        if (prevArtists[artistIndex].isExtra) {
+          nextPayload.isExtra = true;
         }
-        allArtists[artistIndex] = payload;
+        if (shallowEqualObject(prevArtists[artistIndex], nextPayload)) {
+          return;
+        }
+      } else {
+        nextPayload.isExtra = true;
+      }
+      const allArtists = [...prevArtists];
+      if (artistIndex === -1) {
+        allArtists.push(nextPayload);
+      } else {
+        allArtists[artistIndex] = nextPayload;
       }
       dispatch.appModel.setAppState({
         allArtists,
@@ -503,21 +556,24 @@ const effects = (dispatch) => {
 
     storeAlbumArtistDetails(payload, rootState) {
       console.log('%c--- storeAlbumArtistDetails ---', 'color:#07a098');
-      const allAlbumArtists = [...(rootState.appModel.allAlbumArtists || [])];
-      const artistIndex = allAlbumArtists.findIndex((artist) => artist.artistId === payload.artistId);
-      if (artistIndex === -1) {
-        // // limit recent entries
-        // if (allAlbumArtists.length >= maxDataLength) {
-        //   allAlbumArtists.shift();
-        // }
-        // add the new entry and save
-        payload.isExtra = true;
-        allAlbumArtists.push(payload);
-      } else {
-        if (allAlbumArtists[artistIndex].isExtra) {
-          payload.isExtra = true;
+      const prevArtists = rootState.appModel.allAlbumArtists || [];
+      const artistIndex = prevArtists.findIndex((artist) => sameEntityId(artist.artistId, payload.artistId));
+      const nextPayload = { ...payload };
+      if (artistIndex !== -1) {
+        if (prevArtists[artistIndex].isExtra) {
+          nextPayload.isExtra = true;
         }
-        allAlbumArtists[artistIndex] = payload;
+        if (shallowEqualObject(prevArtists[artistIndex], nextPayload)) {
+          return;
+        }
+      } else {
+        nextPayload.isExtra = true;
+      }
+      const allAlbumArtists = [...prevArtists];
+      if (artistIndex === -1) {
+        allAlbumArtists.push(nextPayload);
+      } else {
+        allAlbumArtists[artistIndex] = nextPayload;
       }
       dispatch.appModel.setAppState({
         allAlbumArtists,
@@ -567,14 +623,11 @@ const effects = (dispatch) => {
     storeArtistAlbums(payload, rootState) {
       console.log('%c--- storeArtistAlbums ---', 'color:#07a098');
       const { libraryId, artistId, artistAlbums } = payload;
-      const allArtistAlbums = { ...rootState.appModel.allArtistAlbums };
-      // limit recent entries
-      const keys = Object.keys(allArtistAlbums);
-      if (keys.length >= maxDataLength) {
-        delete allArtistAlbums[keys[0]];
+      const key = libraryId + '-' + artistId;
+      if (sameEntryList(rootState.appModel.allArtistAlbums[key], artistAlbums, 'albumId')) {
+        return;
       }
-      // add the new entry and save
-      allArtistAlbums[libraryId + '-' + artistId] = artistAlbums;
+      const allArtistAlbums = putLruEntry(rootState.appModel.allArtistAlbums, key, artistAlbums, maxArtistCacheLength);
       dispatch.appModel.setAppState({
         allArtistAlbums,
       });
@@ -583,14 +636,16 @@ const effects = (dispatch) => {
     storeArtistRelated(payload, rootState) {
       console.log('%c--- storeArtistRelated ---', 'color:#07a098');
       const { libraryId, artistId, artistRelated } = payload;
-      const allArtistRelatedAlbums = { ...rootState.appModel.allArtistRelatedAlbums };
-      // limit recent entries
-      const keys = Object.keys(allArtistRelatedAlbums);
-      if (keys.length >= maxDataLength) {
-        delete allArtistRelatedAlbums[keys[0]];
+      const key = libraryId + '-' + artistId;
+      if (sameRelatedList(rootState.appModel.allArtistRelatedAlbums[key], artistRelated)) {
+        return;
       }
-      // add the new entry and save
-      allArtistRelatedAlbums[libraryId + '-' + artistId] = artistRelated;
+      const allArtistRelatedAlbums = putLruEntry(
+        rootState.appModel.allArtistRelatedAlbums,
+        key,
+        artistRelated,
+        maxArtistCacheLength
+      );
       dispatch.appModel.setAppState({
         allArtistRelatedAlbums,
       });
@@ -599,14 +654,16 @@ const effects = (dispatch) => {
     storeArtistAppearanceAlbums(payload, rootState) {
       console.log('%c--- storeArtistAppearanceAlbums ---', 'color:#07a098');
       const { libraryId, artistId, artistAppearanceAlbums } = payload;
-      const allArtistAppearanceAlbums = { ...rootState.appModel.allArtistAppearanceAlbums };
-      // limit recent entries
-      const keys = Object.keys(allArtistAppearanceAlbums);
-      if (keys.length >= maxDataLength) {
-        delete allArtistAppearanceAlbums[keys[0]];
+      const key = libraryId + '-' + artistId;
+      if (sameEntryList(rootState.appModel.allArtistAppearanceAlbums[key], artistAppearanceAlbums, 'albumId')) {
+        return;
       }
-      // add the new entry and save
-      allArtistAppearanceAlbums[libraryId + '-' + artistId] = artistAppearanceAlbums;
+      const allArtistAppearanceAlbums = putLruEntry(
+        rootState.appModel.allArtistAppearanceAlbums,
+        key,
+        artistAppearanceAlbums,
+        maxArtistCacheLength
+      );
       dispatch.appModel.setAppState({
         allArtistAppearanceAlbums,
       });
@@ -615,14 +672,11 @@ const effects = (dispatch) => {
     storeArtistTracks(payload, rootState) {
       console.log('%c--- storeArtistTracks ---', 'color:#07a098');
       const { libraryId, artistId, artistTracks } = payload;
-      const allArtistTracks = { ...rootState.appModel.allArtistTracks };
-      // limit recent entries
-      const keys = Object.keys(allArtistTracks);
-      if (keys.length >= maxDataLength) {
-        delete allArtistTracks[keys[0]];
+      const key = libraryId + '-' + artistId;
+      if (sameEntryList(rootState.appModel.allArtistTracks[key], artistTracks, 'trackId')) {
+        return;
       }
-      // add the new entry and save
-      allArtistTracks[libraryId + '-' + artistId] = artistTracks;
+      const allArtistTracks = putLruEntry(rootState.appModel.allArtistTracks, key, artistTracks, maxArtistCacheLength);
       dispatch.appModel.setAppState({
         allArtistTracks,
       });

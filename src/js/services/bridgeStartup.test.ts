@@ -4,7 +4,7 @@ import { keccak224 } from 'js/utils/crypto';
 
 import config from 'js/_config/config';
 import store from 'js/store/store';
-import { getAllArtists, init, resetBridgeBootStateForTest } from './bridge';
+import { getAllArtistAlbums, getAllArtists, getArtistDetails, init, resetBridgeBootStateForTest } from './bridge';
 import { resetAuthStorageMemory, saveAuthToken, writeCachedAccount } from './authStorage';
 import { clearLastConnection, getLastConnection, saveLastConnection } from './plexConnectionCache';
 import * as plexTools from './plexTools';
@@ -25,6 +25,8 @@ vi.mock('./plexTools', async (importOriginal) => ({
   getAllLibraries: vi.fn(),
   getAllArtists: vi.fn(),
   getAllAlbums: vi.fn(),
+  getArtistDetails: vi.fn(),
+  getAllArtistAlbums: vi.fn(),
   abortAllRequests: vi.fn(),
   logout: vi.fn(),
 }));
@@ -46,6 +48,8 @@ const plex = plexTools as unknown as {
   getAllLibraries: ReturnType<typeof vi.fn>;
   getAllArtists: ReturnType<typeof vi.fn>;
   getAllAlbums: ReturnType<typeof vi.fn>;
+  getArtistDetails: ReturnType<typeof vi.fn>;
+  getAllArtistAlbums: ReturnType<typeof vi.fn>;
   abortAllRequests: ReturnType<typeof vi.fn>;
   logout: ReturnType<typeof vi.fn>;
 };
@@ -113,6 +117,7 @@ const resetStore = () => {
     serverBaseUrl: null,
     allLibraries: null,
     allArtists: null,
+    allArtistAlbums: {},
     haveGotAllArtists: false,
     allAlbums: null,
     haveGotAllAlbums: false,
@@ -172,6 +177,8 @@ describe('Plex parallel SWR startup & fast-path', () => {
     plex.getAllLibraries.mockResolvedValue([LIBRARY]);
     plex.getAllArtists.mockResolvedValue(ARTISTS);
     plex.getAllAlbums.mockResolvedValue([]);
+    plex.getArtistDetails.mockResolvedValue(ARTISTS[0]);
+    plex.getAllArtistAlbums.mockResolvedValue([{ albumId: '201', title: 'Album One', artistId: '101' }]);
     plex.verifyToken.mockResolvedValue('valid');
   });
 
@@ -433,5 +440,37 @@ describe('Plex parallel SWR startup & fast-path', () => {
     expect(store.getState().sessionModel.currentServer).toBeNull();
     expect(store.getState().appModel.serverBaseUrl).toBeNull();
     expect(store.getState().appModel.allLibraries).toBeNull();
+  });
+
+  test('Speculatively prefetches artist details and albums in parallel with libraries on direct Artist URL reload', async () => {
+    seedSavedSession();
+    saveLastConnection(SERVER.serverId, REMOTE_URI, { local: false, relay: false });
+    window.history.replaceState({}, '', '/libraries/1/artists/101');
+
+    plex.getAllLibraries.mockImplementation(() => delay(250, [LIBRARY]));
+    plex.getArtistDetails.mockImplementation(() => delay(250, ARTISTS[0]));
+    plex.getAllArtistAlbums.mockImplementation(() =>
+      delay(300, [{ albumId: '201', title: 'Album One', artistId: '101' }])
+    );
+
+    init();
+
+    // At 260ms: libraries and artistDetails have both settled in parallel; albums is almost done
+    await vi.advanceTimersByTimeAsync(260);
+    expect(isUiReady()).toBe(true);
+    expect(store.getState().appModel.allArtists?.find((a: { artistId: string }) => a.artistId === '101')?.title).toBe(
+      'Alpha'
+    );
+    expect(plex.getArtistDetails).toHaveBeenCalledTimes(1);
+    expect(plex.getAllArtistAlbums).toHaveBeenCalledTimes(1);
+
+    // Calling bridge getters on ArtistDetail mount does not duplicate the in-flight/fresh fetches
+    getArtistDetails('1', '101');
+    getAllArtistAlbums('1', '101');
+    expect(plex.getArtistDetails).toHaveBeenCalledTimes(1);
+    expect(plex.getAllArtistAlbums).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(100);
+    expect(store.getState().appModel.allArtistAlbums['1-101']).toHaveLength(1);
   });
 });

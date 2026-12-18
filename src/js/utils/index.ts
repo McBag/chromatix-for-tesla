@@ -22,6 +22,7 @@ export { default as safeEncodeURIComponent } from './safeEncodeURIComponent';
 export { default as setLocalStorage } from './setLocalStorage';
 export { default as sortList, getAlphabetLetter, findAlphabetEntryIndex } from './sortList';
 export { teslaSetMetadataFromTrack, formatMediaSessionTitle, formatMediaSessionArtist } from './teslaArtworkFix';
-export { findCachedAlbum } from './findCachedAlbum';
+export { findCachedAlbum, sameEntityId } from './findCachedAlbum';
+export { findCachedArtist } from './findCachedArtist';
 export { default as resolveTrustedDurationSec, resolveTrustedDurationMs } from './trustedDuration';
 export { default as validateEntityName } from './validateEntityName';

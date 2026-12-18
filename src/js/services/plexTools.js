@@ -6,7 +6,7 @@ import axios from 'js/services/http';
 
 import config from 'js/_config/config';
 import { dlog } from 'js/debug/audioDebug';
-import { getEnvironment, getLocalStorage, raceStaggered, setLocalStorage } from 'js/utils';
+import { findCachedAlbum, getEnvironment, getLocalStorage, raceStaggered, setLocalStorage } from 'js/utils';
 import { getAppBaseUrl } from 'js/utils/basePath';
 import { clearAuthStorage, getPlexClientId, readAuthValue, saveAuthToken } from 'js/services/authStorage';
 import { clearLastConnection, getLastConnection, saveLastConnection } from 'js/services/plexConnectionCache';
@@ -186,7 +186,18 @@ const getPlaybackHeaders = (accessToken, sessionId) => {
 
 let abortControllers = [];
 
+const APPEARANCE_TRACKS_TTL_MS = 60000;
+const APPEARANCE_TRACKS_MAX_ENTRIES = 20;
+const appearanceTracksCache = new Map();
+const appearanceTracksInFlight = new Map();
+
+export const clearArtistAppearanceTrackCache = () => {
+  appearanceTracksCache.clear();
+  appearanceTracksInFlight.clear();
+};
+
 export const abortAllRequests = () => {
+  appearanceTracksInFlight.clear();
   if (abortControllers.length > 0) {
     console.log('%c### plexTools - abortAllRequests ###', 'color:#f00;');
     abortControllers.forEach((controller) => {
@@ -258,6 +269,7 @@ export const login = () => {
 
 export const logout = () => {
   // Remove every copy (localStorage, cookie, IndexedDB) so a backup cannot log back in.
+  clearArtistAppearanceTrackCache();
   clearAuthStorage('logout');
   clearLastConnection();
 };
@@ -856,19 +868,22 @@ export const getAllArtists = ({ accessToken, libraryId, serverBaseUrl, signal = 
 // Not supported by Plex API; kept for cross-service compatibility
 export const getAllAlbumArtists = () => Promise.resolve([]);
 
-export const getArtistDetails = ({ accessToken, artistId, libraryId, serverBaseUrl }) =>
+export const getArtistDetails = ({ accessToken, artistId, libraryId, serverBaseUrl, signal = undefined }) =>
   plexRequest({
     url: endpointConfig.artist.getArtistDetails(serverBaseUrl, artistId),
     accessToken,
+    signal,
+    params: { excludeFields: artistExcludeFields, excludeElements },
     code: 'plex.getArtistDetails.1',
     label: 'Failed to get artist details',
     transform: (res) => plexTranspose.transposeArtistDetails(res, libraryId, serverBaseUrl, accessToken),
   });
 
-export const getAllArtistAlbums = ({ accessToken, artistId, libraryId, serverBaseUrl }) =>
+export const getAllArtistAlbums = ({ accessToken, artistId, libraryId, serverBaseUrl, signal = undefined }) =>
   plexRequest({
     url: endpointConfig.artist.getAllArtistAlbums(serverBaseUrl, artistId),
     accessToken,
+    signal,
     params: { excludeFields: albumExcludeFields, excludeElements },
     code: 'plex.getAllArtistAlbums.1',
     label: 'Failed to get all artist albums',
@@ -890,17 +905,104 @@ export const getAllArtistRelatedAlbums = ({ accessToken, artistId, libraryId, se
     transform: (res) => plexTranspose.transposeArtistRelatedArray(res, libraryId, serverBaseUrl, accessToken),
   });
 
+// Shared appearance-track query used by both getAllArtistAppearanceAlbums and getAllArtistTracks.
+// Deduplicates concurrent calls and caches transposed tracks briefly so switching to Track view
+// or pressing Play never repeats the expensive full-library track scan.
+const fetchArtistAppearanceTracks = ({ accessToken, artistName, libraryId, serverBaseUrl }) => {
+  const cacheKey = `${serverBaseUrl}|${libraryId}|${artistName}`;
+  const cached = appearanceTracksCache.get(cacheKey);
+  if (cached && Date.now() - cached.fetchedAt < APPEARANCE_TRACKS_TTL_MS) {
+    return Promise.resolve(cached.tracks);
+  }
+  const inFlight = appearanceTracksInFlight.get(cacheKey);
+  if (inFlight) {
+    return inFlight;
+  }
+
+  const endpoint = endpointConfig.artist.getAllArtistAppearanceTracks(serverBaseUrl, libraryId);
+  // Query string required because of the != operator
+  const queryString = `?type=10&track.originalTitle=${encodeURIComponent(
+    artistName
+  )}&artist.title!=${encodeURIComponent(artistName)}&excludeFields=${trackExcludeFields}&excludeElements=${excludeElements}`;
+
+  const promise = plexRequest({
+    url: endpoint + queryString,
+    accessToken,
+    code: 'plex.getAllArtistAppearanceAlbumIds.1',
+    label: 'Failed to get all artist appearance tracks',
+    transform: (res) => plexTranspose.transposeTrackArray(res, libraryId, serverBaseUrl, accessToken),
+  })
+    .then((tracks) => {
+      if (appearanceTracksCache.has(cacheKey)) {
+        appearanceTracksCache.delete(cacheKey);
+      } else if (appearanceTracksCache.size >= APPEARANCE_TRACKS_MAX_ENTRIES) {
+        const oldestKey = appearanceTracksCache.keys().next().value;
+        if (oldestKey !== undefined) appearanceTracksCache.delete(oldestKey);
+      }
+      appearanceTracksCache.set(cacheKey, { tracks, fetchedAt: Date.now() });
+      return tracks;
+    })
+    .finally(() => {
+      appearanceTracksInFlight.delete(cacheKey);
+    });
+
+  appearanceTracksInFlight.set(cacheKey, promise);
+  return promise;
+};
+
+const APPEARANCE_ALBUM_BATCH_SIZE = 50;
+
+const getAlbumDetailsBatch = ({ accessToken, albumIds, libraryId, serverBaseUrl }) =>
+  plexRequest({
+    url: endpointConfig.album.getAlbumDetails(serverBaseUrl, albumIds.join(',')),
+    accessToken,
+    params: { excludeFields: albumExcludeFields, excludeElements },
+    code: 'plex.getAlbumDetailsBatch.1',
+    label: 'Failed to get batch album details',
+    transform: (res) => plexTranspose.transposeAlbumArray(res, libraryId, serverBaseUrl, accessToken),
+  });
+
 export const getAllArtistAppearanceAlbums = async ({ accessToken, artistName, libraryId, serverBaseUrl, store }) => {
   try {
     const albumIds = await getAllArtistAppearanceAlbumIds({ accessToken, artistName, serverBaseUrl, libraryId });
     if (albumIds.length <= 0) return [];
-    const allAlbums = store.getState().appModel.allAlbums;
-    return await Promise.all(
-      albumIds.map((albumId) => {
-        const cached = allAlbums?.find((album) => album.albumId === albumId);
-        return cached || getAlbumDetails({ accessToken, albumId, libraryId, serverBaseUrl });
-      })
-    );
+
+    const appModel = store.getState().appModel;
+    const resolvedById = new Map();
+    const missingIds = [];
+
+    for (const albumId of albumIds) {
+      const cached = findCachedAlbum(appModel, albumId);
+      if (cached && !cached.error404) {
+        resolvedById.set(String(albumId), cached);
+      } else {
+        missingIds.push(albumId);
+      }
+    }
+
+    if (missingIds.length === 1) {
+      const album = await getAlbumDetails({ accessToken, albumId: missingIds[0], libraryId, serverBaseUrl });
+      if (album) resolvedById.set(String(album.albumId), album);
+    } else if (missingIds.length > 1) {
+      const chunks = [];
+      for (let i = 0; i < missingIds.length; i += APPEARANCE_ALBUM_BATCH_SIZE) {
+        chunks.push(missingIds.slice(i, i + APPEARANCE_ALBUM_BATCH_SIZE));
+      }
+      const chunkResults = await Promise.all(
+        chunks.map((chunk) =>
+          getAlbumDetailsBatch({ accessToken, albumIds: chunk, libraryId, serverBaseUrl }).catch(() =>
+            Promise.all(chunk.map((albumId) => getAlbumDetails({ accessToken, albumId, libraryId, serverBaseUrl })))
+          )
+        )
+      );
+      for (const list of chunkResults) {
+        for (const album of list) {
+          if (album) resolvedById.set(String(album.albumId), album);
+        }
+      }
+    }
+
+    return albumIds.map((albumId) => resolvedById.get(String(albumId))).filter(Boolean);
   } catch (error) {
     throw {
       code: 'plex.getAllArtistAppearanceAlbums.3',
@@ -910,44 +1012,26 @@ export const getAllArtistAppearanceAlbums = async ({ accessToken, artistName, li
   }
 };
 
-export const getAllArtistAppearanceAlbumIds = ({ accessToken, artistName, libraryId, serverBaseUrl }) => {
-  const endpoint = endpointConfig.artist.getAllArtistAppearanceTracks(serverBaseUrl, libraryId);
-  // Query string required because of the != operator
-  const queryString = `?type=10&track.originalTitle=${encodeURIComponent(
-    artistName
-  )}&artist.title!=${encodeURIComponent(artistName)}&excludeFields=${albumExcludeFields}`;
-  return plexRequest({
-    url: endpoint + queryString,
-    accessToken,
-    code: 'plex.getAllArtistAppearanceAlbumIds.1',
-    label: 'Failed to get all artist appearance album IDs',
-    transform: (res) =>
-      plexTranspose.transposeArtistAppearanceAlbumIdsArray(res, libraryId, serverBaseUrl, accessToken),
-  });
-};
+export const getAllArtistAppearanceAlbumIds = ({ accessToken, artistName, libraryId, serverBaseUrl }) =>
+  fetchArtistAppearanceTracks({ accessToken, artistName, libraryId, serverBaseUrl }).then((tracks) => [
+    ...new Set(tracks.map((track) => track.albumId).filter(Boolean)),
+  ]);
 
 export const getAllArtistTracks = ({ accessToken, artistId, artistName, libraryId, serverBaseUrl }) => {
   const endpoint = endpointConfig.artist.getAllArtistTracks(serverBaseUrl, libraryId);
-  const queryString = `?type=10&track.originalTitle=${encodeURIComponent(
-    artistName
-  )}&artist.title!=${encodeURIComponent(artistName)}&excludeFields=${albumExcludeFields}`;
 
   return Promise.all([
     plexRequest({
       url: endpoint,
       accessToken,
-      params: { type: 10, 'artist.id': artistId, excludeFields: albumExcludeFields },
+      params: { type: 10, 'artist.id': artistId, excludeFields: trackExcludeFields, excludeElements },
       code: 'plex.getAllArtistTracks.1',
       label: 'Failed to get all artist tracks',
       transform: (res) => plexTranspose.transposeTrackArray(res, libraryId, serverBaseUrl, accessToken),
     }),
-    plexRequest({
-      url: endpoint + queryString,
-      accessToken,
-      code: 'plex.getAllArtistTracks.1',
-      label: 'Failed to get all artist tracks',
-      transform: (res) => plexTranspose.transposeTrackArray(res, libraryId, serverBaseUrl, accessToken),
-    }),
+    artistName
+      ? fetchArtistAppearanceTracks({ accessToken, artistName, libraryId, serverBaseUrl })
+      : Promise.resolve([]),
   ]).then(([artistTracks, appearanceTracks]) => [...artistTracks, ...appearanceTracks]);
 };
 

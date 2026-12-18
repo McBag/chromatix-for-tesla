@@ -17,6 +17,7 @@ import {
 } from 'js/components';
 import ActionSelect from 'js/components/ActionSelect/ActionSelect';
 import { useContextMenuArtists, useGetArtistDetail } from 'js/hooks';
+import { sameEntityId } from 'js/utils';
 import platformFeatures from 'js/_config/platformFeatures';
 
 // ======================================================================
@@ -33,9 +34,16 @@ const ArtistDetail = ({ pageVariant = 'Artists' }) => {
 
   const switchToTrackViewOnArtistPlay = useSelector(({ sessionModel }) => sessionModel.switchToTrackViewOnArtistPlay);
 
-  const playerPlaying = useSelector(({ playerModel }) => playerModel.playerPlaying);
-  const playingVariant = useSelector(({ sessionModel }) => sessionModel.playingVariant);
-  const playingArtistId = useSelector(({ sessionModel }) => sessionModel.playingArtistId);
+  const isLoaded = useSelector(
+    ({ sessionModel }) =>
+      sessionModel.playingVariant === 'artists' && sameEntityId(sessionModel.playingArtistId, artistId)
+  );
+  const isPlaying = useSelector(
+    ({ playerModel, sessionModel }) =>
+      sessionModel.playingVariant === 'artists' &&
+      sameEntityId(sessionModel.playingArtistId, artistId) &&
+      playerModel.playerPlaying
+  );
 
   const {
     artistInfo,
@@ -110,28 +118,26 @@ const ArtistDetail = ({ pageVariant = 'Artists' }) => {
     // }
   };
 
-  // Check everything is loaded for album views
-  const isLoading1 = !artistInfo || !sortedArtistAlbums || !sortedArtistRelated || !sortedArtistAppearances;
+  // Render primary albums immediately without blocking on slow secondary sections (related/appearances).
+  // Only keep the inline loader while no releases have arrived yet and at least one release section is still in flight.
+  const hasAnyReleases = sortedAllReleasesAndAppearances.length > 0;
+  const allReleaseSectionsSettled = Boolean(sortedArtistAlbums && sortedArtistRelated && sortedArtistAppearances);
+  const isLoadingReleases = !artistInfo || (!hasAnyReleases && !allReleaseSectionsSettled);
 
-  // Check if everything is loaded for track views
-  const isLoading2 = isLoading1 || (viewArtistAlbums === 'track' && !sortedArtistTracks);
+  // Track view only depends on artistInfo + tracks; never block it on album/related/appearance requests.
+  const isLoadingTracks = !artistInfo || !sortedArtistTracks;
+  const isLoading = viewArtistAlbums === 'track' ? isLoadingTracks : isLoadingReleases;
 
-  // Check if album view is empty
-  const isEmptyList1 =
-    !isLoading2 &&
-    sortedArtistAlbums?.length === 0 &&
-    sortedArtistRelated?.length === 0 &&
-    sortedArtistAppearances?.length === 0;
+  // Check if views are genuinely empty once their required data has settled
+  const isEmptyReleases = !isLoadingReleases && !hasAnyReleases;
+  const isEmptyTracks = !isLoadingTracks && sortedArtistTracks?.length === 0;
 
-  // Check if track view is empty
-  const isEmptyList2 = !isLoading2 && viewArtistAlbums === 'track' && sortedArtistTracks?.length === 0;
+  const isGridView = !isLoadingReleases && !isEmptyReleases && viewArtistAlbums === 'grid';
+  const isListView = !isLoadingReleases && !isEmptyReleases && viewArtistAlbums === 'list';
+  const isTrackView = !isLoadingTracks && !isEmptyTracks && viewArtistAlbums === 'track';
 
-  const isGridView = !isLoading2 && !isEmptyList1 && viewArtistAlbums === 'grid';
-  const isListView = !isLoading2 && !isEmptyList1 && viewArtistAlbums === 'list';
-  const isTrackView = !isLoading2 && !isEmptyList1 && viewArtistAlbums === 'track';
-
-  const isLoaded = playingVariant === 'artists' && playingArtistId === artistId;
-  const isPlaying = isLoaded && playerPlaying;
+  // Play/Shuffle works immediately once releases are present (playerLoadArtist fetches tracks on demand if needed).
+  const canPlayArtist = Boolean(sortedArtistTracks ? sortedArtistTracks.length > 0 : hasAnyReleases);
 
   const titleBlock = (
     <Title
@@ -146,13 +152,14 @@ const ArtistDetail = ({ pageVariant = 'Artists' }) => {
       artistThumb={artistThumb}
       artistThumbMedium={artistThumbMedium}
       artistTracksTotal={artistTracksTotal}
+      canPlayArtist={canPlayArtist}
       colOptions={isTrackView ? colTrackOptions : colOptions}
       doPlay={doPlay}
       gridOptions={gridOptions}
       isGridView={isGridView}
       isListView={isListView}
       isLoaded={isLoaded}
-      isLoading1={isLoading1}
+      isLoadingReleases={isLoadingReleases}
       isPlaying={isPlaying}
       isTrackView={isTrackView}
       libraryId={libraryId}
@@ -163,15 +170,17 @@ const ArtistDetail = ({ pageVariant = 'Artists' }) => {
       setSortArtistAlbums={setSortArtistAlbums}
       setViewArtistAlbums={setViewArtistAlbums}
       sortArtistAlbums={sortArtistAlbums}
-      sortedArtistTracks={sortedArtistTracks}
       viewArtistAlbums={viewArtistAlbums}
     />
   );
 
   return (
     <>
-      {(isLoading2 || isEmptyList1 || isEmptyList2) && titleBlock}
-      {isLoading2 && <Loading forceVisible inline showOffline />}
+      {(isLoading ||
+        (viewArtistAlbums !== 'track' && isEmptyReleases) ||
+        (viewArtistAlbums === 'track' && isEmptyTracks)) &&
+        titleBlock}
+      {isLoading && <Loading forceVisible inline showOffline />}
 
       {isGridView && (
         <ViewGrid
@@ -231,13 +240,14 @@ const Title = ({
   artistThumb,
   artistThumbMedium,
   artistTracksTotal,
+  canPlayArtist,
   colOptions,
   doPlay,
   gridOptions,
   isGridView,
   isListView,
   isLoaded,
-  isLoading1,
+  isLoadingReleases,
   isPlaying,
   isTrackView,
   libraryId,
@@ -248,7 +258,6 @@ const Title = ({
   setSortArtistAlbums,
   setViewArtistAlbums,
   sortArtistAlbums,
-  sortedArtistTracks,
   viewArtistAlbums,
 }) => {
   const optionCircularArtistImages = useSelector(({ sessionModel }) => sessionModel.optionCircularArtistImages);
@@ -261,8 +270,8 @@ const Title = ({
     subtitle = artistTracksTotal + ' Track' + (artistTracksTotal > 1 ? 's' : '');
   }
   // Album view count
-  else if (!isLoading1) {
-    subtitle = artistReleasesTotal + ' Release' + (artistReleasesTotal > 1 ? 's' : '');
+  else if (!isLoadingReleases) {
+    subtitle = artistReleasesTotal + ' Release' + (artistReleasesTotal !== 1 ? 's' : '');
   }
 
   return (
@@ -610,7 +619,7 @@ const Title = ({
       showPlay={true}
       isLoaded={isLoaded}
       isPlaying={isPlaying}
-      handlePlay={sortedArtistTracks && sortedArtistTracks.length > 0 ? doPlay : null}
+      handlePlay={canPlayArtist ? doPlay : null}
     />
   );
 };

@@ -3,7 +3,7 @@
 // ======================================================================
 
 import * as plexTools from 'js/services/plexTools';
-import { getLocalStorage } from 'js/utils';
+import { getLocalStorage, sameEntityId } from 'js/utils';
 import { stripBasePath } from 'js/utils/basePath';
 import { dlog } from 'js/debug/audioDebug';
 import { bootLog, resetBootClock } from 'js/debug/bootTiming';
@@ -56,6 +56,27 @@ const refetchData = true;
 const fastLocalTimeoutMs = 1200;
 const fastRemoteTimeoutMs = 3000;
 const startupPrefetchFreshMs = 5000;
+const artistCacheFreshMs = 60000;
+
+const artistCacheTimestamps = new Map();
+
+const isArtistCacheFresh = (key) => {
+  const ts = artistCacheTimestamps.get(key);
+  return ts !== undefined && Date.now() - ts < artistCacheFreshMs;
+};
+
+const markArtistCacheFresh = (key) => {
+  artistCacheTimestamps.set(key, Date.now());
+};
+
+/** Clear artist detail SWR freshness timestamps (on logout, library switch, or tests). */
+export const clearArtistCache = () => {
+  artistCacheTimestamps.clear();
+  plexTools.clearArtistAppearanceTrackCache?.();
+};
+
+const isAbortError = (error) =>
+  Boolean(error?.error?.name === 'AbortError' || error?.name === 'AbortError' || error?.error?.code === 'ERR_CANCELED');
 
 let bootGeneration = 0;
 let fastBootActive = false;
@@ -83,25 +104,36 @@ const resetBootState = () => {
   }
   userInfoRetryCount = 0;
   userInfoUsingCache = false;
+  clearArtistCache();
 };
 
 /** Reset in-memory boot/retry flags (for unit tests). */
 export const resetBridgeBootStateForTest = () => {
   resetBootState();
+  runningRequests.clear();
   getUserServersRunning = false;
   getUserLibrariesRunning = false;
   getAllArtistsRunning = false;
   getAllAlbumsRunning = false;
 };
 
-const detectStartupPrefetchKind = () => {
-  if (typeof window === 'undefined') return 'artists';
+const detectStartupPrefetchTarget = () => {
+  if (typeof window === 'undefined') return { kind: 'artists' };
   const path = stripBasePath(window.location.pathname);
   if (path === '/' || path === '/login-jellyfin' || /^\/libraries\/[^/]+(?:\/artists)?\/?$/.test(path)) {
-    return 'artists';
+    return { kind: 'artists' };
   }
   if (/^\/libraries\/[^/]+\/(?:albums|recently-added|random-albums)\/?$/.test(path)) {
-    return 'albums';
+    return { kind: 'albums' };
+  }
+  const artistMatch = path.match(/^\/libraries\/([^/]+)\/(artists|album-artists)\/([^/]+)\/?$/);
+  if (artistMatch) {
+    return {
+      kind: 'artistDetail',
+      libraryId: artistMatch[1],
+      variant: artistMatch[2] === 'album-artists' ? 'AlbumArtists' : 'Artists',
+      artistId: artistMatch[3],
+    };
   }
   return null;
 };
@@ -321,17 +353,17 @@ const commitFastBootLibraries = (serverBaseUrl, libraries, cachedUser, cachedSer
 };
 
 /**
- * Speculatively prefetch the landing view (Artists or Albums) in parallel with the
- * fast-path `/library/sections` check on the last known working HTTPS connection.
+ * Speculatively prefetch the landing view (Artists, Albums, or a direct ArtistDetail URL)
+ * in parallel with the fast-path `/library/sections` check on the last known working HTTPS connection.
  */
 const startFastBootViewPrefetch = (gen, cachedServer, cachedLibrary, serverBaseUrl, signal, readyPromise) => {
-  const kind = detectStartupPrefetchKind();
-  if (!kind) return;
+  const target = detectStartupPrefetchTarget();
+  if (!target) return;
 
   const { accessToken } = cachedServer;
   const { libraryId } = cachedLibrary;
 
-  if (kind === 'artists' && !getAllArtistsRunning) {
+  if (target.kind === 'artists' && !getAllArtistsRunning) {
     getAllArtistsRunning = true;
     plexTools
       .getAllArtists({ accessToken, libraryId, serverBaseUrl, signal })
@@ -341,6 +373,7 @@ const startFastBootViewPrefetch = (gen, cachedServer, cachedLibrary, serverBaseU
         const { appModel, sessionModel } = store.getState();
         if (!appModel.loggedIn || sessionModel.currentLibrary?.libraryId !== libraryId) return;
         lastStartupPrefetch = { kind: 'artists', libraryId, at: Date.now() };
+        markArtistCacheFresh(`allArtists-${libraryId}`);
         bootLog('artists', `prefetch (${response?.length ?? 0})`);
         store.dispatch.appModel.setAppState({
           haveGotAllArtists: true,
@@ -353,7 +386,7 @@ const startFastBootViewPrefetch = (gen, cachedServer, cachedLibrary, serverBaseU
       .finally(() => {
         getAllArtistsRunning = false;
       });
-  } else if (kind === 'albums' && !getAllAlbumsRunning) {
+  } else if (target.kind === 'albums' && !getAllAlbumsRunning) {
     getAllAlbumsRunning = true;
     plexTools
       .getAllAlbums({ accessToken, libraryId, serverBaseUrl, signal })
@@ -375,6 +408,55 @@ const startFastBootViewPrefetch = (gen, cachedServer, cachedLibrary, serverBaseU
       .finally(() => {
         getAllAlbumsRunning = false;
       });
+  } else if (target.kind === 'artistDetail' && String(target.libraryId) === String(libraryId)) {
+    const artistId = target.artistId;
+    const detailsKey =
+      target.variant === 'AlbumArtists'
+        ? `getAlbumArtistDetails-${libraryId}-${artistId}`
+        : `getArtistDetails-${libraryId}-${artistId}`;
+    const albumsKey = `getAllArtistAlbums-${libraryId}-${artistId}`;
+
+    if (!getRunningFetch(detailsKey)) {
+      runFetch(detailsKey, () =>
+        plexTools
+          .getArtistDetails({ accessToken, artistId, libraryId, serverBaseUrl, signal })
+          .then(async (response) => {
+            const confirmed = await readyPromise;
+            if (!confirmed || bootGeneration !== gen) return;
+            const { appModel, sessionModel } = store.getState();
+            if (!appModel.loggedIn || String(sessionModel.currentLibrary?.libraryId) !== String(libraryId)) return;
+            markArtistCacheFresh(detailsKey);
+            bootLog('artistDetails', `prefetch (${artistId})`);
+            if (target.variant === 'AlbumArtists') {
+              store.dispatch.appModel.storeAlbumArtistDetails(response);
+            } else {
+              store.dispatch.appModel.storeArtistDetails(response);
+            }
+          })
+          .catch(() => {
+            // Ignored: view mount will fetch after fallback.
+          })
+      );
+    }
+
+    if (!getRunningFetch(albumsKey)) {
+      runFetch(albumsKey, () =>
+        plexTools
+          .getAllArtistAlbums({ accessToken, artistId, libraryId, serverBaseUrl, signal })
+          .then(async (response) => {
+            const confirmed = await readyPromise;
+            if (!confirmed || bootGeneration !== gen) return;
+            const { appModel, sessionModel } = store.getState();
+            if (!appModel.loggedIn || String(sessionModel.currentLibrary?.libraryId) !== String(libraryId)) return;
+            markArtistCacheFresh(albumsKey);
+            bootLog('artistAlbums', `prefetch (${response?.length ?? 0})`);
+            store.dispatch.appModel.storeArtistAlbums({ libraryId, artistId, artistAlbums: response });
+          })
+          .catch(() => {
+            // Ignored: view mount will fetch after fallback.
+          })
+      );
+    }
   }
 };
 
@@ -858,6 +940,7 @@ export const getAllArtists = () => {
         })
         .then((response) => {
           // console.log(response);
+          markArtistCacheFresh(`allArtists-${libraryId}`);
           bootLog('artists', `ok (${response?.length ?? 0})`);
           store.dispatch.appModel.setAppState({
             haveGotAllArtists: true,
@@ -900,6 +983,7 @@ export const getAllAlbumArtists = () => {
         })
         .then((response) => {
           // console.log(response);
+          markArtistCacheFresh(`allAlbumArtists-${libraryId}`);
           store.dispatch.appModel.setAppState({
             haveGotAllAlbumArtists: true,
             allAlbumArtists: response,
@@ -926,8 +1010,13 @@ export const getArtistDetails = (libraryId, artistId) => {
   if (runningFetch) {
     return runningFetch;
   }
-  const prevArtistDetails = store.getState().appModel.allArtists?.find((artist) => artist.artistId === artistId);
-  if (refetchData || !prevArtistDetails) {
+  const { appModel } = store.getState();
+  const prevArtistDetails = appModel.allArtists?.find((artist) => sameEntityId(artist.artistId, artistId));
+  const hasFullCached = Boolean(prevArtistDetails && !prevArtistDetails._isShell && !prevArtistDetails.error404);
+  if (hasFullCached && (isArtistCacheFresh(runningKey) || isArtistCacheFresh(`allArtists-${libraryId}`))) {
+    return Promise.resolve();
+  }
+  if (refetchData || !hasFullCached) {
     return runFetch(runningKey, () => {
       console.log('%c--- bridge - getArtistDetails ---', 'color:#f9743b;');
       const accessToken = store.getState().sessionModel.currentServer.accessToken;
@@ -945,6 +1034,7 @@ export const getArtistDetails = (libraryId, artistId) => {
         })
         .then((response) => {
           // console.log(response);
+          markArtistCacheFresh(runningKey);
           store.dispatch.appModel.storeArtistDetails(response);
         })
         .catch((error) => {
@@ -968,10 +1058,15 @@ export const getAlbumArtistDetails = (libraryId, artistId) => {
   if (runningFetch) {
     return runningFetch;
   }
-  const prevAlbumArtistDetails = store
-    .getState()
-    .appModel.allAlbumArtists?.find((artist) => artist.artistId === artistId);
-  if (refetchData || !prevAlbumArtistDetails) {
+  const { appModel } = store.getState();
+  const prevAlbumArtistDetails = appModel.allAlbumArtists?.find((artist) => sameEntityId(artist.artistId, artistId));
+  const hasFullCached = Boolean(
+    prevAlbumArtistDetails && !prevAlbumArtistDetails._isShell && !prevAlbumArtistDetails.error404
+  );
+  if (hasFullCached && (isArtistCacheFresh(runningKey) || isArtistCacheFresh(`allAlbumArtists-${libraryId}`))) {
+    return Promise.resolve();
+  }
+  if (refetchData || !hasFullCached) {
     return runFetch(runningKey, () => {
       console.log('%c--- bridge - getAlbumArtistDetails ---', 'color:#f9743b;');
       const accessToken = store.getState().sessionModel.currentServer.accessToken;
@@ -989,6 +1084,7 @@ export const getAlbumArtistDetails = (libraryId, artistId) => {
         })
         .then((response) => {
           // console.log(response);
+          markArtistCacheFresh(runningKey);
           store.dispatch.appModel.storeAlbumArtistDetails(response);
         })
         .catch((error) => {
@@ -1013,6 +1109,9 @@ export const getAllArtistAlbums = (libraryId, artistId) => {
     return runningFetch;
   }
   const prevAllAlbums = store.getState().appModel.allArtistAlbums[libraryId + '-' + artistId];
+  if (prevAllAlbums && isArtistCacheFresh(runningKey)) {
+    return Promise.resolve();
+  }
   if (refetchData || !prevAllAlbums) {
     return runFetch(runningKey, () => {
       console.log('%c--- bridge - getAllArtistAlbums ---', 'color:#f9743b;');
@@ -1031,6 +1130,7 @@ export const getAllArtistAlbums = (libraryId, artistId) => {
         })
         .then((response) => {
           // console.log(response);
+          markArtistCacheFresh(runningKey);
           store.dispatch.appModel.storeArtistAlbums({ libraryId, artistId, artistAlbums: response });
         })
         .catch((error) => {
@@ -1052,6 +1152,9 @@ export const getAllArtistRelatedAlbums = (libraryId, artistId) => {
     return runningFetch;
   }
   const prevAllRelated = store.getState().appModel.allArtistRelatedAlbums[libraryId + '-' + artistId];
+  if (prevAllRelated && isArtistCacheFresh(runningKey)) {
+    return Promise.resolve();
+  }
   if (refetchData || !prevAllRelated) {
     return runFetch(runningKey, () => {
       console.log('%c--- bridge - getAllArtistRelatedAlbums ---', 'color:#f9743b;');
@@ -1068,10 +1171,16 @@ export const getAllArtistRelatedAlbums = (libraryId, artistId) => {
         })
         .then((response) => {
           // console.log(response);
+          markArtistCacheFresh(runningKey);
           store.dispatch.appModel.storeArtistRelated({ libraryId, artistId, artistRelated: response });
         })
         .catch((error) => {
           console.error(error);
+          // Avoid trapping an artist with 0 primary albums in an endless loader if related fails;
+          // leave freshness unset so the next visit retries.
+          if (!prevAllRelated && !isAbortError(error)) {
+            store.dispatch.appModel.storeArtistRelated({ libraryId, artistId, artistRelated: [] });
+          }
         });
     });
   }
@@ -1089,6 +1198,9 @@ export const getAllArtistAppearanceAlbums = (libraryId, artistId, artistName) =>
     return runningFetch;
   }
   const prevAllAppearanceAlbums = store.getState().appModel.allArtistAppearanceAlbums[libraryId + '-' + artistId];
+  if (prevAllAppearanceAlbums && isArtistCacheFresh(runningKey)) {
+    return Promise.resolve();
+  }
   if (refetchData || !prevAllAppearanceAlbums) {
     return runFetch(runningKey, () => {
       console.log('%c--- bridge - getAllArtistAppearanceAlbums ---', 'color:#f9743b;');
@@ -1109,6 +1221,7 @@ export const getAllArtistAppearanceAlbums = (libraryId, artistId, artistName) =>
         })
         .then((response) => {
           // console.log(response);
+          markArtistCacheFresh(runningKey);
           store.dispatch.appModel.storeArtistAppearanceAlbums({
             libraryId,
             artistId,
@@ -1117,6 +1230,13 @@ export const getAllArtistAppearanceAlbums = (libraryId, artistId, artistName) =>
         })
         .catch((error) => {
           console.error(error);
+          if (!prevAllAppearanceAlbums && !isAbortError(error)) {
+            store.dispatch.appModel.storeArtistAppearanceAlbums({
+              libraryId,
+              artistId,
+              artistAppearanceAlbums: [],
+            });
+          }
         });
     });
   }
@@ -1134,6 +1254,9 @@ export const getAllArtistTracks = (libraryId, artistId, artistName) => {
     return runningFetch;
   }
   const prevArtistTracks = store.getState().appModel.allArtistTracks[libraryId + '-' + artistId];
+  if (prevArtistTracks && isArtistCacheFresh(runningKey)) {
+    return Promise.resolve();
+  }
   if (refetchData || !prevArtistTracks) {
     return runFetch(runningKey, () => {
       console.log('%c--- bridge - getAllArtistTracks ---', 'color:#f9743b;');
@@ -1153,6 +1276,7 @@ export const getAllArtistTracks = (libraryId, artistId, artistName) => {
         })
         .then((response) => {
           // console.log(response);
+          markArtistCacheFresh(runningKey);
           store.dispatch.appModel.storeArtistTracks({
             libraryId,
             artistId,

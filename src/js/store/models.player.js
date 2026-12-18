@@ -663,6 +663,10 @@ const effects = (dispatch) => ({
     // handle playing an artist before tracks are loaded
     if (!currentArtistTracks) {
       await bridge.getAllArtistTracks(libraryId, artistId, artistName);
+      const loadedArtistTracks = store.getState().appModel.allArtistTracks[libraryId + '-' + artistId];
+      if (!loadedArtistTracks || loadedArtistTracks.length === 0) {
+        return;
+      }
       dispatch.playerModel.playerLoadArtist(payload);
       return;
     }

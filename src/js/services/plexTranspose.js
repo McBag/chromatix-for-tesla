@@ -141,16 +141,6 @@ export const transposeArtistRelatedArray = (array, libraryId, serverBaseUrl, acc
   return data;
 };
 
-export const transposeArtistAppearanceAlbumIdsArray = (array, libraryId, serverBaseUrl, accessToken) => {
-  const artistAppearanceTracks =
-    array?.data?.MediaContainer?.Metadata?.map((track) =>
-      transposeTrackData(track, libraryId, serverBaseUrl, accessToken)
-    ) || [];
-  // get a unique list of album IDs using the albumId key of each track
-  const artistAppearanceAlbums = [...new Set(artistAppearanceTracks.map((track) => track.albumId))];
-  return artistAppearanceAlbums;
-};
-
 const transposeArtistData = (artist, libraryId, serverBaseUrl, accessToken) => {
   return {
     kind: 'artist',

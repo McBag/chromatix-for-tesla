@@ -1,19 +1,24 @@
-import { useEffect, useMemo } from 'react';
-import { useDispatch, useSelector } from 'react-redux';
+import { useEffect, useMemo, useRef } from 'react';
+import { shallowEqual, useDispatch, useSelector } from 'react-redux';
 
 import platformFeatures from 'js/_config/platformFeatures';
-import { sortList } from 'js/utils';
+import { startArtistLoadTiming } from 'js/debug/artistTiming';
+import { findCachedArtist, sortList } from 'js/utils';
 import * as bridge from 'js/services/bridge';
 import useSortOptions from './useSortOptions';
 
+/**
+ * Loads, caches, and sorts an artist's metadata, releases (albums, related hubs, appearances),
+ * and tracks (loaded on demand when Track view is active).
+ */
 const useGetArtistDetail = ({ variant, libraryId, artistId }) => {
   const dispatch = useDispatch();
 
   const currentService = useSelector(({ appModel }) => appModel.currentService);
   const platformOpts = platformFeatures[currentService] || {};
 
-  const allArtists = useSelector(({ appModel }) => appModel[`all${variant}`]);
-  const artistInfo = allArtists?.find((artist) => artist.artistId === artistId);
+  const artistKey = libraryId + '-' + artistId;
+  const artistInfo = useSelector(({ appModel }) => findCachedArtist(appModel, variant, artistId), shallowEqual);
 
   const artistThumb = artistInfo?.thumbSm;
   const artistThumbMedium = artistInfo?.thumbMd;
@@ -22,6 +27,7 @@ const useGetArtistDetail = ({ variant, libraryId, artistId }) => {
   const artistGenre = artistInfo?.genre;
   const artistRating = artistInfo?.userRating;
   const artistIsFavourite = artistInfo?.isFavourite;
+  const isArtistShell = Boolean(artistInfo?._isShell);
 
   const gridArtistAlbumsArtist = useSelector(({ sessionModel }) => sessionModel.gridArtistAlbumsArtist);
   const gridArtistAlbumsReleaseDate = useSelector(({ sessionModel }) => sessionModel.gridArtistAlbumsReleaseDate);
@@ -48,20 +54,17 @@ const useGetArtistDetail = ({ variant, libraryId, artistId }) => {
 
   const sortOptions = useSortOptions();
 
-  const allArtistAlbums = useSelector(({ appModel }) => appModel.allArtistAlbums);
-  const artistAlbums = allArtistAlbums[libraryId + '-' + artistId];
-
-  const allArtistRelatedAlbums = useSelector(({ appModel }) => appModel.allArtistRelatedAlbums);
-  const artistRelated = allArtistRelatedAlbums[libraryId + '-' + artistId];
-
-  const allArtistAppearanceAlbums = useSelector(({ appModel }) => appModel.allArtistAppearanceAlbums);
-  const artistAppearances = allArtistAppearanceAlbums[libraryId + '-' + artistId];
-
-  const allArtistTracks = useSelector(({ appModel }) => appModel.allArtistTracks);
-  const artistTracks = allArtistTracks[libraryId + '-' + artistId];
+  // Narrow per-artist selectors avoid re-rendering when other artists' data changes.
+  const artistAlbums = useSelector(({ appModel }) => appModel.allArtistAlbums[artistKey]);
+  const artistRelated = useSelector(({ appModel }) => appModel.allArtistRelatedAlbums[artistKey]);
+  const artistAppearances = useSelector(({ appModel }) => appModel.allArtistAppearanceAlbums[artistKey]);
+  const artistTracks = useSelector(({ appModel }) => appModel.allArtistTracks[artistKey]);
 
   const artistAlbumTotal = artistAlbums?.length || 0;
-  const artistRelatedTotal = artistRelated?.reduce((acc, entry) => acc + entry.related.length, 0) || 0;
+  const artistRelatedTotal = useMemo(
+    () => artistRelated?.reduce((acc, entry) => acc + (entry?.related?.length || 0), 0) || 0,
+    [artistRelated]
+  );
   const artistAppearancesTotal = artistAppearances?.length || 0;
   const artistReleasesTotal = artistAlbumTotal + artistRelatedTotal + artistAppearancesTotal;
   const artistTracksTotal = artistTracks?.length || 0;
@@ -108,87 +111,111 @@ const useGetArtistDetail = ({ variant, libraryId, artistId }) => {
   const actualSortArtistTracks = allowedTrackSort[sortArtistTracks] ? sortArtistTracks : 'title';
   const actualOrderArtistTracks = allowedTrackSort[sortArtistTracks] ? orderArtistTracks : 'asc';
 
-  // Sort albums
-  const sortedArtistAlbums = artistAlbums
-    ? sortList({
-        entries: artistAlbums,
-        options: actualSortArtistAlbums,
-        direction: actualOrderArtistAlbums,
-        ...sortOptions,
-      })
-    : null;
-  const sortedArtistRelated = artistRelated?.map((entry) => {
-    const sortedEntry =
-      entry && entry.related
+  // Memoised album/related/appearance sorting so unrelated renders don't re-sort or churn references
+  const sortedArtistAlbums = useMemo(
+    () =>
+      artistAlbums
         ? sortList({
-            entries: entry.related,
+            entries: artistAlbums,
             options: actualSortArtistAlbums,
             direction: actualOrderArtistAlbums,
             ...sortOptions,
           })
-        : null;
-    return {
-      ...entry,
-      related: sortedEntry,
-    };
-  });
-  const sortedArtistAppearances = artistAppearances
-    ? sortList({
-        entries: artistAppearances,
-        options: actualSortArtistAlbums,
-        direction: actualOrderArtistAlbums,
-        ...sortOptions,
-      })
-    : null;
+        : null,
+    [artistAlbums, actualSortArtistAlbums, actualOrderArtistAlbums, sortOptions]
+  );
 
-  // Combine all releases into a single array
-  let sortedAllReleases = [];
-  if (sortedArtistAlbums) {
-    sortedAllReleases.push(
-      ...sortedArtistAlbums.map((album) => {
-        return {
-          ...album,
-          albumGroup: 'Albums',
-          releaseGroup: '',
-        };
-      })
-    );
-  }
-  if (sortedArtistRelated) {
-    for (let i = 0; i < sortedArtistRelated.length; i++) {
-      const related = sortedArtistRelated[i];
-      for (let j = 0; j < related.related.length; j++) {
-        const album = related.related[j];
+  const sortedArtistRelated = useMemo(
+    () =>
+      artistRelated
+        ? artistRelated.map((entry) => {
+            const sortedEntry =
+              entry && entry.related
+                ? sortList({
+                    entries: entry.related,
+                    options: actualSortArtistAlbums,
+                    direction: actualOrderArtistAlbums,
+                    ...sortOptions,
+                  })
+                : [];
+            return {
+              ...entry,
+              related: sortedEntry,
+            };
+          })
+        : null,
+    [artistRelated, actualSortArtistAlbums, actualOrderArtistAlbums, sortOptions]
+  );
+
+  const sortedArtistAppearances = useMemo(
+    () =>
+      artistAppearances
+        ? sortList({
+            entries: artistAppearances,
+            options: actualSortArtistAlbums,
+            direction: actualOrderArtistAlbums,
+            ...sortOptions,
+          })
+        : null,
+    [artistAppearances, actualSortArtistAlbums, actualOrderArtistAlbums, sortOptions]
+  );
+
+  // Combine all currently available releases and appearances into a single memoised array
+  const sortedAllReleasesAndAppearances = useMemo(() => {
+    let sortedAllReleases = [];
+    if (sortedArtistAlbums) {
+      for (let i = 0; i < sortedArtistAlbums.length; i++) {
         sortedAllReleases.push({
-          ...album,
-          albumGroup: related.title,
+          ...sortedArtistAlbums[i],
+          albumGroup: 'Albums',
           releaseGroup: '',
         });
       }
     }
-  }
-  if (!artistAlbumsGroupByType) {
-    sortedAllReleases = sortList({
-      entries: sortedAllReleases,
-      options: actualSortArtistAlbums,
-      direction: actualOrderArtistAlbums,
-      ...sortOptions,
-    });
-  }
+    if (sortedArtistRelated) {
+      for (let i = 0; i < sortedArtistRelated.length; i++) {
+        const related = sortedArtistRelated[i];
+        const relatedItems = related?.related || [];
+        for (let j = 0; j < relatedItems.length; j++) {
+          sortedAllReleases.push({
+            ...relatedItems[j],
+            albumGroup: related.title,
+            releaseGroup: '',
+          });
+        }
+      }
+    }
+    if (!artistAlbumsGroupByType && sortedAllReleases.length > 1) {
+      sortedAllReleases = sortList({
+        entries: sortedAllReleases,
+        options: actualSortArtistAlbums,
+        direction: actualOrderArtistAlbums,
+        ...sortOptions,
+      });
+    }
 
-  // Combine all releases and appearances into a single array
-  let sortedAllReleasesAndAppearances = [...sortedAllReleases];
-  if (sortedArtistAppearances) {
-    sortedAllReleasesAndAppearances.push(
-      ...sortedArtistAppearances.map((album) => {
-        return {
-          ...album,
+    if (sortedArtistAppearances && sortedArtistAppearances.length > 0) {
+      const combined = [...sortedAllReleases];
+      for (let i = 0; i < sortedArtistAppearances.length; i++) {
+        combined.push({
+          ...sortedArtistAppearances[i],
           albumGroup: 'Appears On',
           releaseGroup: 'Appears On',
-        };
-      })
-    );
-  }
+        });
+      }
+      return combined;
+    }
+
+    return sortedAllReleases;
+  }, [
+    sortedArtistAlbums,
+    sortedArtistRelated,
+    sortedArtistAppearances,
+    artistAlbumsGroupByType,
+    actualSortArtistAlbums,
+    actualOrderArtistAlbums,
+    sortOptions,
+  ]);
 
   // Sort tracks
   const sortedArtistTracks = useMemo(() => {
@@ -202,22 +229,18 @@ const useGetArtistDetail = ({ variant, libraryId, artistId }) => {
       }
     }
     // Add originalIndex to each entry
-    const entriesWithOriginalIndex = artistTracks?.map((entry, index) => ({
+    const entriesWithOriginalIndex = artistTracks.map((entry, index) => ({
       ...entry,
       originalIndex: index,
     }));
     // Sort entries
-    return artistTracks
-      ? sortList({
-          entries: entriesWithOriginalIndex,
-          options: actualSortArtistTracks + sortAppend,
-          direction: actualOrderArtistTracks,
-          ...sortOptions,
-        })
-      : null;
-
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [allArtistTracks, artistTracks, actualSortArtistTracks, actualOrderArtistTracks, sortOptions]);
+    return sortList({
+      entries: entriesWithOriginalIndex,
+      options: actualSortArtistTracks + sortAppend,
+      direction: actualOrderArtistTracks,
+      ...sortOptions,
+    });
+  }, [artistTracks, actualSortArtistTracks, actualOrderArtistTracks, sortOptions]);
 
   const sortedArtistTracksOrder = useMemo(() => {
     return sortedArtistTracks?.map((entry) => entry.originalIndex);
@@ -249,46 +272,61 @@ const useGetArtistDetail = ({ variant, libraryId, artistId }) => {
     });
   };
 
-  // Get the required artist data
+  // Per-visit debug timing tracker (?debug=1 only; no-op when debug is off)
+  const timingRef = useRef(null);
+  const timingKeyRef = useRef('');
+  if (timingKeyRef.current !== artistKey) {
+    timingKeyRef.current = artistKey;
+    const detail = `cached=${artistAlbums ? 1 : 0} shell=${isArtistShell ? 1 : 0}`;
+    timingRef.current = startArtistLoadTiming(String(artistId), detail);
+  }
+
   useEffect(() => {
-    // bridge.getAllArtists();
-    // if (!artistInfo) {
+    const tracker = timingRef.current;
+    if (!tracker) return;
+    if (artistInfo) tracker.mark('header', isArtistShell ? 'shell' : 'full');
+    if (artistAlbums) tracker.mark('albums', `${artistAlbums.length}`);
+    if (artistRelated) tracker.mark('related', `${artistRelatedTotal}`);
+    if (artistAppearances) tracker.mark('appearances', `${artistAppearances.length}`);
+    if (artistInfo && !isArtistShell && artistAlbums && artistRelated && artistAppearances) {
+      tracker.mark('complete', `${artistReleasesTotal}`);
+    }
+  }, [
+    artistInfo,
+    isArtistShell,
+    artistAlbums,
+    artistRelated,
+    artistRelatedTotal,
+    artistAppearances,
+    artistReleasesTotal,
+  ]);
+
+  // Fetch critical artist metadata (skipped by bridge when already fresh) + primary albums
+  // and non-blocking related hubs in parallel.
+  useEffect(() => {
     if (variant === 'Artists') {
       bridge.getArtistDetails(libraryId, artistId);
     } else if (variant === 'AlbumArtists') {
       bridge.getAlbumArtistDetails(libraryId, artistId);
     }
-    // }
     bridge.getAllArtistAlbums(libraryId, artistId);
     bridge.getAllArtistRelatedAlbums(libraryId, artistId);
   }, [variant, libraryId, artistId]);
 
-  // // Fallback in case artist data is not included in the allArtists array
-  // useEffect(() => {
-  //   if (allArtists && !artistInfo) {
-  //     if (variant === 'Artists') {
-  //       bridge.getArtistDetails(libraryId, artistId);
-  //     } else if (variant === 'AlbumArtists') {
-  //       bridge.getAlbumArtistDetails(libraryId, artistId);
-  //     }
-  //   }
-  //   // eslint-disable-next-line react-hooks/exhaustive-deps
-  // }, [variant, allArtists, artistInfo]);
-
-  // Get the artist appearance albums
+  // Fetch non-blocking artist appearances as soon as artistName is known (from full info or instant-shell)
   useEffect(() => {
     if (libraryId && artistId && artistName) {
       bridge.getAllArtistAppearanceAlbums(libraryId, artistId, artistName);
-      bridge.getAllArtistTracks(libraryId, artistId, artistName);
     }
   }, [libraryId, artistId, artistName]);
 
-  // // Get the artist tracks
-  // useEffect(() => {
-  //   if (viewArtistAlbums === 'track' && libraryId && artistId && artistName) {
-  //     bridge.getAllArtistTracks(libraryId, artistId, artistName);
-  //   }
-  // }, [libraryId, artistId, artistName, viewArtistAlbums]);
+  // Only fetch all artist tracks when Track view is actually active; Grid/List view's Play/Shuffle
+  // button loads tracks on demand via playerLoadArtist so Grid/List never competes with heavy track scans.
+  useEffect(() => {
+    if (viewArtistAlbums === 'track' && libraryId && artistId && artistName) {
+      bridge.getAllArtistTracks(libraryId, artistId, artistName);
+    }
+  }, [libraryId, artistId, artistName, viewArtistAlbums]);
 
   return {
     artistInfo,
