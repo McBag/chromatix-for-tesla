@@ -143,6 +143,7 @@ export const init = ({
       return;
     }
     endNetworkStall('dash-playing');
+    onCanPlay();
   });
   const markWaiting = (eventType: 'waiting' | 'stalled'): void => {
     lastWaitingAt = Date.now();

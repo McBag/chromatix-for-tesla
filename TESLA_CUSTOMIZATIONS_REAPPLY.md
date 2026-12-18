@@ -309,6 +309,8 @@ Buttons are locked with `flex: 0 0 auto`, `min/max-width/height`, `aspect-ratio:
 
 Stop uses the outline icon `StopIcon` (`icons/general-compressed/stop.svg`, rounded square, `<Icon … cover stroke />`) so it matches shuffle / prev / next / repeat; the 52 / 60 px hit area stays.
 
+Play/Pause in `PrimaryControls` (shared by `ControlBar` and `FullPagePlayer`) always renders `PlayFilledIcon` or `PauseFilledIcon` directly from `playerPlaying` — never swapping the Pause icon for a loading spinner on `playerLoading` (which could stick on mobile/Tesla browsers after standby adoption, seeks, or empty-`src` resets). `models.player.js` / `player.native.ts` / `player.dash.ts` also keep `playerLoading` reset on `playing`, standby swap, pause, stop, unload, and resume. Tests: `ControlBar.test.ts`, `models.player.test.ts`.
+
 AlphabetNav sits in a reserved 36px gutter so letters no longer overlay artist cards.
 
 Hooks: `useMediaControls` + `useMediaMeta`.

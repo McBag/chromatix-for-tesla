@@ -159,7 +159,6 @@ const NowPlaying = memo(() => {
 export const PrimaryControls = memo(({ fullPageMode }) => {
   const dispatch = useDispatch();
 
-  const playerLoading = useSelector(({ playerModel }) => playerModel.playerLoading);
   const playerPlaying = useSelector(({ playerModel }) => playerModel.playerPlaying);
 
   const trackCurrent = useSelector(
@@ -231,8 +230,7 @@ export const PrimaryControls = memo(({ fullPageMode }) => {
       )}
       {playerPlaying && (
         <button type="button" className={style.pause} onClick={dispatch.playerModel.playerPause}>
-          {!playerLoading && <Icon icon="PauseFilledIcon" cover />}
-          {playerLoading && <div className={style.loading}></div>}
+          <Icon icon="PauseFilledIcon" cover />
         </button>
       )}
       <button

@@ -427,6 +427,7 @@ const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volu
     stopHiddenLoadRecovery();
     clearWaitingWatchdog();
     endNetworkStall('playing');
+    onCanPlayCb();
     ensureAudioKeepAlive();
     if (!trackEndPollId) {
       startTrackEndPolling();
@@ -575,6 +576,9 @@ const swapToStandby = (): boolean => {
     } catch {
       // ignore
     }
+  }
+  if (playerElement && playerElement.readyState >= HAVE_CURRENT_DATA) {
+    onCanPlayCb();
   }
   return true;
 };

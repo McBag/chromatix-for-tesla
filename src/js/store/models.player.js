@@ -25,6 +25,14 @@ import store, { flushStorePersistence } from 'js/store/store';
 const isLocal = import.meta.env.VITE_ENV === 'local';
 const MAX_PLAYBACK_RECOVERIES = 5;
 let playbackRecoveryCount = 0;
+let loadstartTimeoutId = null;
+
+const clearLoadStartTimer = () => {
+  if (loadstartTimeoutId != null) {
+    clearTimeout(loadstartTimeoutId);
+    loadstartTimeoutId = null;
+  }
+};
 
 const playerState = {
   playerInited: false,
@@ -203,18 +211,25 @@ const effects = (dispatch) => ({
     const volumeMuted = rootState.sessionModel.volumeMuted;
 
     // player events
-    let loadstartTimeoutId = null;
     const onLoadStart = () => {
       // console.log('loadstart');
-      clearTimeout(loadstartTimeoutId);
+      clearLoadStartTimer();
       loadstartTimeoutId = setTimeout(() => {
+        loadstartTimeoutId = null;
+        const current = store.getState().playerModel;
+        const element = playerX.getCurrentPlayerElement?.();
+        // Never flip playerLoading on while paused/stopped, on an empty-src unload/reset,
+        // or once the active audio element is already ready and playing.
+        if (!current.playerPlaying || !element?.src || (!element.paused && element.readyState >= 3)) {
+          return;
+        }
         dispatch.playerModel.playerSetLoading(true);
       }, 600);
     };
     const onCanPlay = () => {
       // console.log('canplay');
       playbackRecoveryCount = 0;
-      clearTimeout(loadstartTimeoutId);
+      clearLoadStartTimer();
       dispatch.playerModel.playerSetLoading(false);
     };
     const onEnded = () => {
@@ -331,8 +346,10 @@ const effects = (dispatch) => ({
 
   playerUnload(payload, rootState) {
     console.log('%c--- playerUnload ---', 'color:#5c16b1');
+    clearLoadStartTimer();
     dispatch.playerModel.setPlayerState({
       playerPlaying: false,
+      playerLoading: false,
       playerTrackLoaded: false,
     });
     playerX.unload();
@@ -877,8 +894,12 @@ const effects = (dispatch) => ({
           trackAlbumId != null && sessionAlbumId != null && String(trackAlbumId) !== String(sessionAlbumId);
         const resolvedArtistId = resolveArtistIdFromTrack(currentTrack, rootState);
 
+        if (!play) {
+          clearLoadStartTimer();
+        }
         dispatch.playerModel.setPlayerState({
           playerPlaying: play,
+          ...(play ? {} : { playerLoading: false }),
           playerTrackLoaded: true,
           playerTrackError: false,
         });
@@ -910,8 +931,10 @@ const effects = (dispatch) => ({
           forceReload ? { forceReload: true } : undefined
         );
         if (!trackLoaded) {
+          clearLoadStartTimer();
           dispatch.playerModel.setPlayerState({
             playerPlaying: false,
+            playerLoading: false,
             playerTrackError: true,
           });
         } else if (play) {
@@ -945,8 +968,10 @@ const effects = (dispatch) => ({
       }
     } catch (error) {
       console.error('playerLoadIndex failed', error);
+      clearLoadStartTimer();
       dispatch.playerModel.setPlayerState({
         playerPlaying: false,
+        playerLoading: false,
         playerTrackError: true,
       });
     }
@@ -979,11 +1004,13 @@ const effects = (dispatch) => ({
       if (lostSource) {
         dispatch.playerModel.playerLoadIndex({ index: playingTrackIndex, play: true, progress });
       } else {
+        clearLoadStartTimer();
         playerX.resume(resumeReason);
         playerX.nudgeActivePlayback();
       }
       dispatch.playerModel.setPlayerState({
         playerPlaying: true,
+        ...(lostSource ? {} : { playerLoading: false }),
       });
       // log playback state to server
       const currentService = rootState.appModel.currentService;
@@ -1019,12 +1046,14 @@ const effects = (dispatch) => ({
     if (liveProgress > 0) {
       dispatch.sessionModel.setPlayingTrackProgress(liveProgress);
     }
+    clearLoadStartTimer();
     dispatch.sessionModel.setSessionState({ _manualPause: true });
     playerX.pause(pauseSource);
     // log playback state to server
     if (rootState.playerModel.playerPlaying) {
       dispatch.playerModel.setPlayerState({
         playerPlaying: false,
+        playerLoading: false,
       });
       const currentService = rootState.appModel.currentService;
       const playingTrackIndex = rootState.sessionModel.playingTrackIndex;
@@ -1033,6 +1062,10 @@ const effects = (dispatch) => ({
       const playingTrackProgress = liveProgress > 0 ? liveProgress : rootState.sessionModel.playingTrackProgress;
       const currentTrack = playingTrackList[playingTrackKeys[playingTrackIndex]];
       bridge.logPlaybackPause(currentTrack, playingTrackProgress);
+    } else if (rootState.playerModel.playerLoading) {
+      dispatch.playerModel.setPlayerState({
+        playerLoading: false,
+      });
     }
     flushStorePersistence();
   },
@@ -1044,10 +1077,12 @@ const effects = (dispatch) => ({
     if (liveProgress > 0) {
       dispatch.sessionModel.setPlayingTrackProgress(liveProgress);
     }
+    clearLoadStartTimer();
     dispatch.sessionModel.setSessionState({ _manualPause: true });
     if (rootState.playerModel.playerPlaying) {
       dispatch.playerModel.setPlayerState({
         playerPlaying: false,
+        playerLoading: false,
       });
       const playingTrackIndex = rootState.sessionModel.playingTrackIndex;
       const playingTrackKeys = rootState.sessionModel.playingTrackKeys;
@@ -1057,6 +1092,10 @@ const effects = (dispatch) => ({
         const playingTrackProgress = liveProgress > 0 ? liveProgress : rootState.sessionModel.playingTrackProgress;
         bridge.logPlaybackPause(currentTrack, playingTrackProgress);
       }
+    } else if (rootState.playerModel.playerLoading) {
+      dispatch.playerModel.setPlayerState({
+        playerLoading: false,
+      });
     }
     flushStorePersistence();
   },
@@ -1068,6 +1107,7 @@ const effects = (dispatch) => ({
     if (liveProgress > 0) {
       dispatch.sessionModel.setPlayingTrackProgress(liveProgress);
     }
+    clearLoadStartTimer();
     dispatch.sessionModel.setSessionState({ _manualPause: true });
     playerX.hardStop();
     dispatch.playerModel.setPlayerState({
@@ -1088,11 +1128,13 @@ const effects = (dispatch) => ({
 
   playerRestart(payload, rootState) {
     // console.log('%c--- playerRestart ---', 'color:#5c16b1');
+    clearLoadStartTimer();
     dispatch.sessionModel.setSessionState({ _manualPause: false });
     playerX.clearManualPauseFlag('user-restart');
     playerX.restart();
     dispatch.playerModel.setPlayerState({
       playerPlaying: true,
+      playerLoading: false,
       playerInteractionCount: rootState.playerModel.playerInteractionCount + 1,
     });
   },

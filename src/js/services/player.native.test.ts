@@ -301,6 +301,13 @@ describe('Player Service', () => {
       expect(mockCallbacks.onCanPlay).toHaveBeenCalled();
     });
 
+    test('onCanPlay also fires when the active element emits playing (clears stale loading state)', () => {
+      player.loadTrack('http://example.com/track1.mp3');
+      mockCallbacks.onCanPlay.mockClear();
+      (elementA() as any).mockTriggerEvent('playing');
+      expect(mockCallbacks.onCanPlay).toHaveBeenCalledTimes(1);
+    });
+
     test('onEnded fires when the active element emits ended', () => {
       player.setTrackEndedCallback(mockCallbacks.onEnded);
       player.loadTrack('http://example.com/track1.mp3');
