@@ -141,6 +141,10 @@ const libraryState = {
   allAlbums: null,
   allAlbumTracks: {},
   haveGotAllAlbums: false,
+  recentAlbums: null,
+  haveGotRecentAlbums: false,
+  randomAlbums: null,
+  haveGotRandomAlbums: false,
   // folders
   allFolderItems: {},
   // playlists
@@ -851,12 +855,26 @@ const effects = (dispatch) => {
       const prevAlbums = rootState.appModel.allAlbums;
       const allAlbums = prevAlbums ? [...prevAlbums] : [];
       const albumIndex = allAlbums.findIndex((album) => album.albumId === ratingKey);
+      const albumPatch = {};
       if (albumIndex !== -1) {
-        allAlbums[albumIndex].isFavourite = isFavourite;
-        allAlbums[albumIndex].userRating = rating;
-        dispatch.appModel.setAppState({
-          allAlbums,
-        });
+        allAlbums[albumIndex] = { ...allAlbums[albumIndex], isFavourite, userRating: rating };
+        albumPatch.allAlbums = allAlbums;
+      }
+
+      // keep recentAlbums / randomAlbums in sync with rating/favourite edits
+      ['recentAlbums', 'randomAlbums'].forEach((listKey) => {
+        const list = rootState.appModel[listKey];
+        if (!Array.isArray(list)) return;
+        const idx = list.findIndex((album) => album.albumId === ratingKey);
+        if (idx !== -1) {
+          const updated = [...list];
+          updated[idx] = { ...updated[idx], isFavourite, userRating: rating };
+          albumPatch[listKey] = updated;
+        }
+      });
+
+      if (Object.keys(albumPatch).length > 0) {
+        dispatch.appModel.setAppState(albumPatch);
       }
 
       // update artist albums

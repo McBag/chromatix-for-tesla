@@ -43,6 +43,10 @@ export const findCachedAlbum = (
   const matches: AlbumLike[] = [];
   const allAlbums = findAlbumInList(appModel.allAlbums as AlbumLike[] | undefined, albumId);
   if (allAlbums) matches.push(allAlbums);
+  const recentAlbums = findAlbumInList(appModel.recentAlbums as AlbumLike[] | undefined, albumId);
+  if (recentAlbums) matches.push(recentAlbums);
+  const randomAlbums = findAlbumInList(appModel.randomAlbums as AlbumLike[] | undefined, albumId);
+  if (randomAlbums) matches.push(randomAlbums);
 
   for (const key of ALBUM_MAP_KEYS) {
     const map = appModel[key] as Record<string, AlbumLike[]> | undefined;

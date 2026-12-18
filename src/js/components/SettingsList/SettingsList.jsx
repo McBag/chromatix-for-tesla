@@ -185,7 +185,9 @@ const SettingsList = ({ title, description, menuItems, padding, variant }) => {
                         <FormTabGroup
                           name={label || key}
                           value={state}
-                          onChange={(val) => dispatch.sessionModel.setSessionState({ [key]: val })}
+                          onChange={(val) =>
+                            onChange ? onChange(val) : dispatch.sessionModel.setSessionState({ [key]: val })
+                          }
                           options={options}
                           disabled={disabled}
                         />

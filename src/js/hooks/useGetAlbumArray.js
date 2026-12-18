@@ -7,7 +7,7 @@ import * as bridge from 'js/services/bridge';
 import { preloadRoutePage } from 'js/utils/routePreload';
 import useSortOptions from './useSortOptions';
 
-const useGetAlbumArray = ({ skipSort = false } = {}) => {
+const useGetAlbumArray = ({ skipSort = false, mode = 'all' } = {}) => {
   const dispatch = useDispatch();
 
   const currentService = useSelector(({ appModel }) => appModel.currentService);
@@ -54,12 +54,23 @@ const useGetAlbumArray = ({ skipSort = false } = {}) => {
   const actualSortAlbums = allowedSort[sortAlbums] ? sortAlbums : 'title';
   const actualOrderAlbums = allowedSort[sortAlbums] ? orderAlbums : 'asc';
 
-  const haveGotAllAlbums = useSelector(({ appModel }) => appModel.haveGotAllAlbums);
-  const rawAlbums = useSelector(({ appModel }) => appModel.allAlbums);
+  const haveGotAlbums = useSelector(({ appModel }) =>
+    mode === 'recent'
+      ? appModel.haveGotRecentAlbums
+      : mode === 'random'
+        ? appModel.haveGotRandomAlbums
+        : appModel.haveGotAllAlbums
+  );
+  const rawAlbums = useSelector(({ appModel }) =>
+    mode === 'recent' ? appModel.recentAlbums : mode === 'random' ? appModel.randomAlbums : appModel.allAlbums
+  );
   const filteredAlbums = useMemo(() => {
-    if (!haveGotAllAlbums || !rawAlbums) return null;
-    return rawAlbums.filter((album) => album.libraryId === currentLibraryId && !album.error404 && !album.isExtra);
-  }, [haveGotAllAlbums, rawAlbums, currentLibraryId]);
+    if (!haveGotAlbums || !rawAlbums) return null;
+    const filtered = rawAlbums.filter(
+      (album) => album.libraryId === currentLibraryId && !album.error404 && !album.isExtra
+    );
+    return mode === 'recent' || mode === 'random' ? filtered.slice(0, bridge.ALBUM_VIEW_LIMIT) : filtered;
+  }, [haveGotAlbums, rawAlbums, currentLibraryId, mode]);
 
   const sortedAlbums = useMemo(() => {
     if (!filteredAlbums) return null;
@@ -100,8 +111,14 @@ const useGetAlbumArray = ({ skipSort = false } = {}) => {
 
   useEffect(() => {
     preloadRoutePage('AlbumDetail');
-    bridge.getAllAlbums();
-  }, []);
+    if (mode === 'recent') {
+      bridge.getRecentAlbums();
+    } else if (mode === 'random') {
+      bridge.getRandomAlbums();
+    } else {
+      bridge.getAllAlbums();
+    }
+  }, [mode]);
 
   return {
     viewAlbums,

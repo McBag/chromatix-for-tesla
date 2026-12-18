@@ -36,6 +36,12 @@ const prefetchAlbumArtists = () => {
 const prefetchAlbums = () => {
   bridge.getAllAlbums();
 };
+const prefetchRecentAlbums = () => {
+  bridge.getRecentAlbums();
+};
+const prefetchRandomAlbums = () => {
+  bridge.getRandomAlbums();
+};
 const prefetchFolders = () => {
   bridge.getFolderItems('root');
 };
@@ -192,7 +198,7 @@ const SideBar = memo(() => {
                     activeClassName={style.linkActive}
                     to={`/libraries/${currentLibraryId}/recently-added`}
                     draggable="false"
-                    {...makePrefetchHandlers(prefetchAlbums)}
+                    {...makePrefetchHandlers(prefetchRecentAlbums)}
                   >
                     {menuShowIcons && (
                       <span className={style.icon}>
@@ -208,7 +214,7 @@ const SideBar = memo(() => {
                     activeClassName={style.linkActive}
                     to={`/libraries/${currentLibraryId}/random-albums`}
                     draggable="false"
-                    {...makePrefetchHandlers(prefetchAlbums)}
+                    {...makePrefetchHandlers(prefetchRandomAlbums)}
                   >
                     {menuShowIcons && (
                       <span className={style.icon}>

@@ -31,7 +31,13 @@ const useGetGlobalData = () => {
   const currentService = useSelector(({ appModel }) => appModel.currentService);
   const currentLibraryId = useSelector(({ sessionModel }) => sessionModel.currentLibrary?.libraryId);
   const rawPlaylists = useSelector(({ appModel }) => appModel.allPlaylists);
-  const landingDataReady = useSelector(({ appModel }) => appModel.haveGotAllArtists || appModel.haveGotAllAlbums);
+  const landingDataReady = useSelector(
+    ({ appModel }) =>
+      appModel.haveGotAllArtists ||
+      appModel.haveGotAllAlbums ||
+      appModel.haveGotRecentAlbums ||
+      appModel.haveGotRandomAlbums
+  );
 
   const sortOptions = useSortOptions();
 

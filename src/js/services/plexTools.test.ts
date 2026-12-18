@@ -2,7 +2,7 @@
 
 import axios from 'js/services/http';
 
-import { getBestConnection, switchUser } from './plexTools';
+import { ALBUM_VIEW_LIMIT, getBestConnection, getRandomAlbums, getRecentAlbums, switchUser } from './plexTools';
 import { clearLastConnection, getLastConnection, saveLastConnection } from './plexConnectionCache';
 
 // ======================================================================
@@ -11,7 +11,7 @@ import { clearLastConnection, getLastConnection, saveLastConnection } from './pl
 
 const env = vi.hoisted(() => ({ isRealElectron: true }));
 
-vi.mock('js/services/http', () => ({ default: { head: vi.fn(), post: vi.fn() } }));
+vi.mock('js/services/http', () => ({ default: { get: vi.fn(), head: vi.fn(), post: vi.fn() } }));
 
 vi.mock('js/utils', async (importOriginal) => ({
   ...(await importOriginal<typeof import('js/utils')>()),
@@ -389,6 +389,80 @@ describe('Testing "plexTools.switchUser"', () => {
       'https://plex.tv/api/v2/home/users/user-uuid-2/switch',
       expect.objectContaining({ pin: '1234' }),
       expect.any(Object)
+    );
+  });
+});
+
+describe('Testing "plexTools.getRecentAlbums" and "plexTools.getRandomAlbums" 1000-album limit', () => {
+  const getMock = vi.mocked(axios.get);
+
+  const makeMetadata = (count: number) =>
+    Array.from({ length: count }, (_, i) => ({
+      ratingKey: String(i + 1),
+      title: `Album ${i + 1}`,
+      parentTitle: 'Artist',
+      parentRatingKey: '99',
+      addedAt: 1_700_000_000 + i,
+    }));
+
+  beforeEach(() => {
+    getMock.mockReset();
+  });
+
+  test('getRecentAlbums passes Plex paging params (0..1000, addedAt:desc) and caps client-side to 1000', async () => {
+    getMock.mockResolvedValueOnce({
+      data: { MediaContainer: { Metadata: makeMetadata(1250) } },
+      status: 200,
+      statusText: 'OK',
+      headers: new Headers(),
+    });
+
+    const albums = await getRecentAlbums({
+      accessToken: 'tok',
+      libraryId: '1',
+      serverBaseUrl: 'https://192-168-1-2.abc123.plex.direct:32400',
+    });
+
+    expect(ALBUM_VIEW_LIMIT).toBe(1000);
+    expect(albums).toHaveLength(1000);
+    expect(getMock).toHaveBeenCalledWith(
+      'https://192-168-1-2.abc123.plex.direct:32400/library/sections/1/all',
+      expect.objectContaining({
+        params: expect.objectContaining({
+          type: 9,
+          sort: 'addedAt:desc',
+          'X-Plex-Container-Start': 0,
+          'X-Plex-Container-Size': 1000,
+        }),
+      })
+    );
+  });
+
+  test('getRandomAlbums passes Plex paging params (0..1000, sort:random) and caps client-side to 1000', async () => {
+    getMock.mockResolvedValueOnce({
+      data: { MediaContainer: { Metadata: makeMetadata(1500) } },
+      status: 200,
+      statusText: 'OK',
+      headers: new Headers(),
+    });
+
+    const albums = await getRandomAlbums({
+      accessToken: 'tok',
+      libraryId: '1',
+      serverBaseUrl: 'https://192-168-1-2.abc123.plex.direct:32400',
+    });
+
+    expect(albums).toHaveLength(1000);
+    expect(getMock).toHaveBeenCalledWith(
+      'https://192-168-1-2.abc123.plex.direct:32400/library/sections/1/all',
+      expect.objectContaining({
+        params: expect.objectContaining({
+          type: 9,
+          sort: 'random',
+          'X-Plex-Container-Start': 0,
+          'X-Plex-Container-Size': 1000,
+        }),
+      })
     );
   });
 });

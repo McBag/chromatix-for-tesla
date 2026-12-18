@@ -2,9 +2,10 @@
 // IMPORTS
 // ======================================================================
 
-import { useSelector } from 'react-redux';
+import { useDispatch, useSelector } from 'react-redux';
 
 import SettingsList from 'js/components/SettingsList/SettingsList';
+import { normalizePrebufferTrackCount } from 'js/services/trackPrebuffer';
 
 // ======================================================================
 // COMPONENT
@@ -15,7 +16,7 @@ export const SettingsPlayback = () => {
     <>
       <GeneralSettings />
       <RepeatSettings />
-      <GaplessSettings />
+      <PrebufferAndGaplessSettings />
       <ServerSettings />
     </>
   );
@@ -115,22 +116,48 @@ const ServerSettings = () => {
 };
 
 //
-// GAPLESS
+// PRE-BUFFERING & GAPLESS PLAYBACK
 //
 
-const GaplessSettings = () => {
-  return (
-    <SettingsList
-      title="Gapless Playback"
-      menuItems={[
-        {
-          type: 'label',
-          label:
-            'Gapless playback is not currently supported in this app. Chromatix is built using web technologies, where gapless playback is very challenging to successfully achieve. Existing solutions are complex and have a lot of trade-offs. We hope to be able to add this in the future, but cannot currently make any promises about if or when it will be available.',
-        },
-      ]}
-    />
+const PrebufferAndGaplessSettings = () => {
+  const dispatch = useDispatch();
+  const prebufferTrackCount = useSelector(({ sessionModel }) =>
+    normalizePrebufferTrackCount(sessionModel.prebufferTrackCount)
   );
+  const optionGaplessPlayback = useSelector(({ sessionModel }) => sessionModel.optionGaplessPlayback !== false);
+
+  const menuItems = [
+    {
+      type: 'tabGroup',
+      key: 'prebufferTrackCount',
+      label: 'Pre-buffer upcoming tracks',
+      description:
+        'Downloads upcoming songs sequentially into local memory so playback continues seamlessly through cellular dead zones and border roaming. Uses a ~150 MB budget for 1–2 songs (~200 MB for 3 songs); Track +1 is always buffered.',
+      state: prebufferTrackCount,
+      options: [
+        { value: 1, label: '1 song' },
+        { value: 2, label: '2 songs (Default)' },
+        { value: 3, label: '3 songs' },
+      ],
+      onChange: (value) => {
+        dispatch.sessionModel.setSessionState({ prebufferTrackCount: normalizePrebufferTrackCount(value) });
+        dispatch.playerModel.updateNextTrack();
+      },
+    },
+    {
+      key: 'optionGaplessPlayback',
+      label: 'Gapless playback',
+      description:
+        'Uses sample-accurate Web Audio scheduling for pre-buffered tracks (ideal for live and concept albums in FLAC), automatically falling back to standard audio playback for very long files or transcoded streams.',
+      state: optionGaplessPlayback,
+      onChange: (value) => {
+        dispatch.sessionModel.setSessionState({ optionGaplessPlayback: Boolean(value) });
+        dispatch.playerModel.updateNextTrack();
+      },
+    },
+  ];
+
+  return <SettingsList title="Gapless Playback & Pre-Buffering" menuItems={menuItems} />;
 };
 
 // ======================================================================

@@ -8,6 +8,8 @@ vi.mock('./plexTools', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./plexTools')>()),
   getAllArtists: vi.fn(),
   getAllAlbums: vi.fn(),
+  getRecentAlbums: vi.fn(),
+  getRandomAlbums: vi.fn(),
   getAlbumDetails: vi.fn(),
   getAlbumTracks: vi.fn(),
   getFolderItems: vi.fn(),
@@ -45,6 +47,10 @@ const seedLoggedInStore = () => {
     haveGotAllArtists: false,
     allAlbums: null,
     haveGotAllAlbums: false,
+    recentAlbums: null,
+    haveGotRecentAlbums: false,
+    randomAlbums: null,
+    haveGotRandomAlbums: false,
     allAlbumTracks: {},
     allFolderItems: {},
     allPlaylists: null,
@@ -228,5 +234,43 @@ describe('Testing bridge sidebar SWR caching, parallel fetches and invalidation'
     }
     expect(Object.keys(store.getState().appModel.allAlbumTracks)).toHaveLength(25);
     expect(store.getState().appModel.allAlbumTracks[`${LIB_ID}-2001`]).toBeDefined();
+  });
+
+  test('caches recentAlbums and randomAlbums with 1000-album limit and lets AlbumDetail reuse cached entries', async () => {
+    const oversized = Array.from({ length: 1200 }, (_, i) => ({
+      albumId: String(3000 + i),
+      libraryId: LIB_ID,
+      title: `Recent ${i}`,
+      artist: 'Artist',
+      addedAt: 1_700_000_000 + i,
+    }));
+    plex.getRecentAlbums.mockResolvedValue(oversized);
+    plex.getRandomAlbums.mockResolvedValue(oversized);
+    plex.getAlbumDetails.mockResolvedValue(oversized[0]);
+
+    await bridge.getRecentAlbums();
+    expect(plex.getRecentAlbums).toHaveBeenCalledWith(
+      expect.objectContaining({ libraryId: LIB_ID, limit: bridge.ALBUM_VIEW_LIMIT })
+    );
+    expect(store.getState().appModel.recentAlbums).toHaveLength(1000);
+
+    // Warm revisit within 60s hits SWR cache (0 extra requests)
+    await bridge.getRecentAlbums();
+    expect(plex.getRecentAlbums).toHaveBeenCalledTimes(1);
+
+    // AlbumDetail skips metadata refetch when album is already in fresh recentAlbums
+    await bridge.getAlbumDetails(LIB_ID, '3000');
+    expect(plex.getAlbumDetails).toHaveBeenCalledTimes(0);
+
+    await bridge.getRandomAlbums();
+    expect(plex.getRandomAlbums).toHaveBeenCalledWith(
+      expect.objectContaining({ libraryId: LIB_ID, limit: bridge.ALBUM_VIEW_LIMIT })
+    );
+    expect(store.getState().appModel.randomAlbums).toHaveLength(1000);
+
+    // Rating update propagates into recentAlbums and randomAlbums
+    store.dispatch.appModel.setAlbumRating({ ratingKey: '3000', rating: 8, isFavourite: true });
+    expect(store.getState().appModel.recentAlbums[0].userRating).toBe(8);
+    expect(store.getState().appModel.randomAlbums[0].isFavourite).toBe(true);
   });
 });

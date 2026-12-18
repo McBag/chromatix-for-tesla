@@ -2,6 +2,7 @@ import { useMemo } from 'react';
 
 import { ActionToggle, ActionWrap, Loading, TitleHeading, ViewGrid, ViewList } from 'js/components';
 import { useGetAlbumArray } from 'js/hooks';
+import { ALBUM_VIEW_LIMIT } from 'js/services/bridge';
 
 const RecentlyAdded = () => {
   const {
@@ -12,11 +13,11 @@ const RecentlyAdded = () => {
     colOptions,
     setViewAlbums,
     sortedAlbums: sourceAlbums,
-  } = useGetAlbumArray({ skipSort: true });
+  } = useGetAlbumArray({ skipSort: true, mode: 'recent' });
 
   const sortedAlbums = useMemo(() => {
     if (!sourceAlbums) return sourceAlbums;
-    return [...sourceAlbums].sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
+    return [...sourceAlbums].sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0)).slice(0, ALBUM_VIEW_LIMIT);
   }, [sourceAlbums]);
 
   const isLoading = !sortedAlbums;

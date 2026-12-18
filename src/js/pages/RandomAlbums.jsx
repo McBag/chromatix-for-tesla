@@ -2,6 +2,7 @@ import { useMemo, useRef } from 'react';
 
 import { ActionToggle, ActionWrap, Loading, TitleHeading, ViewGrid, ViewList } from 'js/components';
 import { useGetAlbumArray } from 'js/hooks';
+import { ALBUM_VIEW_LIMIT } from 'js/services/bridge';
 
 const shuffle = (entries) => {
   const list = [...entries];
@@ -21,15 +22,16 @@ const RandomAlbums = () => {
     colOptions,
     setViewAlbums,
     sortedAlbums: sourceAlbums,
-  } = useGetAlbumArray({ skipSort: true });
+  } = useGetAlbumArray({ skipSort: true, mode: 'random' });
 
   const shuffleKeyRef = useRef('');
   const shuffledRef = useRef(null);
   const sortedAlbums = useMemo(() => {
     if (!sourceAlbums) return sourceAlbums;
-    const key = sourceAlbums.map((album) => album.albumId).join('\0');
+    const capped = sourceAlbums.slice(0, ALBUM_VIEW_LIMIT);
+    const key = capped.map((album) => album.albumId).join('\0');
     if (shuffledRef.current && shuffleKeyRef.current === key) return shuffledRef.current;
-    const next = shuffle(sourceAlbums);
+    const next = shuffle(capped);
     shuffleKeyRef.current = key;
     shuffledRef.current = next;
     return next;

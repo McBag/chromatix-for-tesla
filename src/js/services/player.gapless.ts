@@ -1,0 +1,739 @@
+// ======================================================================
+// WEB AUDIO GAPLESS PLAYBACK ENGINE
+// ======================================================================
+//
+// Plays pre-buffered tracks (especially FLAC) through Web Audio API using
+// sample-accurate `AudioBufferSourceNode.start(exactEndTime, 0)` scheduling.
+//
+// Key properties for Tesla Chromium & desktop:
+// - 0.0 ms hardware-clock transition between consecutive tracks (no JS timer
+//   jitter, no decoder startup delay, survives minimized-tab timer throttling).
+// - Just-in-time decoding: only decodes Track +1 near the end of the current
+//   track (or immediately for short tracks) and drops finished AudioBuffers
+//   immediately so RAM stays bounded.
+// - Safe automatic fallback: oversized files (> 85 MB compressed or > 12 min),
+//   unsupported environments (jsdom), or decodeAudioData failures cleanly fall
+//   back to HTMLAudioElement playback from the local pre-buffered Blob URL.
+
+import { dlog } from 'js/debug/audioDebug';
+import { getCanonicalSrc, type PrebufferEntry } from './trackPrebuffer';
+
+// ======================================================================
+// CONSTANTS & TYPES
+// ======================================================================
+
+/** Max compressed blob size eligible for full PCM decode in Web Audio (Tesla RAM safety). */
+export const MAX_GAPLESS_BLOB_BYTES = 85 * 1024 * 1024;
+/** Max track duration (seconds) eligible for full PCM decode in Web Audio. */
+export const MAX_GAPLESS_DURATION_SEC = 720;
+/** Start decoding Track +1 once remaining time drops below this threshold (seconds). */
+export const GAPLESS_DECODE_LEAD_SEC = 25;
+
+export interface GaplessCallbacks {
+  onTrackPromoted: (newRemoteSrc: string) => void;
+  onTrackEnded: (endedRemoteSrc: string) => void;
+  onError: (remoteSrc: string, error: unknown) => void;
+}
+
+export interface GaplessStateSnapshot {
+  supported: boolean;
+  enabled: boolean;
+  active: boolean;
+  playing: boolean;
+  ended: boolean;
+  contextState: AudioContextState | 'none';
+  activeSrc: string | null;
+  decodedNextSrc: string | null;
+  scheduledNextSrc: string | null;
+  currentTimeSec: number;
+  durationSec: number;
+  scheduledStartCtxTime: number | null;
+  transitionsCount: number;
+  lastTransitionGapMs: number | null;
+}
+
+interface ActiveTrackState {
+  remoteSrc: string;
+  buffer: AudioBuffer;
+  source: AudioBufferSourceNode | null;
+  startCtxTime: number;
+  startOffsetSec: number;
+  endCtxTime: number;
+  pausedAtSec: number;
+  playing: boolean;
+  ended: boolean;
+  generation: number;
+}
+
+interface ScheduledNextState {
+  remoteSrc: string;
+  buffer: AudioBuffer;
+  source: AudioBufferSourceNode;
+  scheduledStartCtxTime: number;
+  endCtxTime: number;
+  generation: number;
+}
+
+// ======================================================================
+// STATE
+// ======================================================================
+
+let enabled = true;
+let volume01 = 1;
+let callbacks: GaplessCallbacks = {
+  onTrackPromoted: () => undefined,
+  onTrackEnded: () => undefined,
+  onError: () => undefined,
+};
+
+let ctx: AudioContext | null = null;
+let gainNode: GainNode | null = null;
+
+let active: ActiveTrackState | null = null;
+let decodedNext: { remoteSrc: string; buffer: AudioBuffer } | null = null;
+let scheduledNext: ScheduledNextState | null = null;
+let desiredNextRemoteSrc: string | null = null;
+
+let trackGeneration = 0;
+let loadGeneration = 0;
+let decodeGeneration = 0;
+let decodeInFlightSrc: string | null = null;
+
+let transitionsCount = 0;
+let lastTransitionGapMs: number | null = null;
+
+// ======================================================================
+// HELPERS
+// ======================================================================
+
+const getAudioContextCtor = (): typeof AudioContext | null => {
+  if (typeof window === 'undefined') return null;
+  return (
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext ||
+    null
+  );
+};
+
+export const isGaplessSupported = (): boolean => {
+  const Ctor = getAudioContextCtor();
+  return typeof Ctor === 'function';
+};
+
+const ensureContext = (): AudioContext | null => {
+  if (!isGaplessSupported()) return null;
+  const Ctor = getAudioContextCtor();
+  if (!Ctor) return null;
+
+  if (!ctx || ctx.state === 'closed') {
+    const instance = new Ctor();
+    if (typeof instance.decodeAudioData !== 'function' || typeof instance.createBufferSource !== 'function') {
+      return null;
+    }
+    ctx = instance;
+    gainNode = ctx.createGain();
+    gainNode.gain.value = volume01;
+    gainNode.connect(ctx.destination);
+  }
+  return ctx;
+};
+
+const stopAndDisconnectSource = (source: AudioBufferSourceNode | null | undefined): void => {
+  if (!source) return;
+  try {
+    source.onended = null;
+  } catch {
+    // ignore
+  }
+  try {
+    source.stop();
+  } catch {
+    // already stopped or never started
+  }
+  try {
+    source.disconnect();
+  } catch {
+    // ignore
+  }
+};
+
+const cancelScheduledNext = (reason?: string): void => {
+  if (!scheduledNext) return;
+  stopAndDisconnectSource(scheduledNext.source);
+  scheduledNext = null;
+  if (reason) {
+    dlog(`GAPLESS cancel-scheduled reason=${reason}`);
+  }
+};
+
+const readBlobArrayBuffer = async (blob: Blob): Promise<ArrayBuffer> => {
+  if (typeof blob.arrayBuffer === 'function') {
+    return blob.arrayBuffer();
+  }
+  return new Response(blob).arrayBuffer();
+};
+
+const decodeEntryBuffer = async (audioCtx: AudioContext, entry: PrebufferEntry): Promise<AudioBuffer> => {
+  const raw = await readBlobArrayBuffer(entry.blob);
+  // Copy buffer because decodeAudioData detaches the passed ArrayBuffer.
+  const copy = raw.slice(0);
+  return audioCtx.decodeAudioData(copy);
+};
+
+const bindActiveSourceEnded = (source: AudioBufferSourceNode, gen: number): void => {
+  source.onended = () => {
+    if (!active || active.generation !== gen || !active.playing) return;
+    handleActiveBoundaryReached('onended');
+  };
+};
+
+const scheduleNextIfReady = (): boolean => {
+  if (!enabled || !ctx || !gainNode || !active || !active.playing || active.ended) return false;
+  if (!desiredNextRemoteSrc) return false;
+
+  // Already scheduled for this exact track and boundary.
+  if (
+    scheduledNext &&
+    scheduledNext.remoteSrc === desiredNextRemoteSrc &&
+    Math.abs(scheduledNext.scheduledStartCtxTime - active.endCtxTime) < 0.001
+  ) {
+    return true;
+  }
+
+  // Reuse active buffer for zero-cost sample-accurate Repeat-1.
+  let nextBuffer: AudioBuffer | null = null;
+  if (desiredNextRemoteSrc === active.remoteSrc) {
+    nextBuffer = active.buffer;
+  } else if (decodedNext && decodedNext.remoteSrc === desiredNextRemoteSrc) {
+    nextBuffer = decodedNext.buffer;
+  }
+
+  if (!nextBuffer) return false;
+
+  cancelScheduledNext();
+
+  const startAt = Math.max(ctx.currentTime, active.endCtxTime);
+  const nextSource = ctx.createBufferSource();
+  nextSource.buffer = nextBuffer;
+  nextSource.connect(gainNode);
+  nextSource.start(startAt, 0);
+
+  const nextGen = ++trackGeneration;
+  scheduledNext = {
+    remoteSrc: desiredNextRemoteSrc,
+    buffer: nextBuffer,
+    source: nextSource,
+    scheduledStartCtxTime: startAt,
+    endCtxTime: startAt + nextBuffer.duration,
+    generation: nextGen,
+  };
+
+  dlog(
+    `GAPLESS scheduled next in ${Math.max(0, startAt - ctx.currentTime).toFixed(2)}s dur=${nextBuffer.duration.toFixed(2)}s`
+  );
+  return true;
+};
+
+const handleActiveBoundaryReached = (trigger: 'onended' | 'tick'): void => {
+  if (!active || !ctx) return;
+  const finished = active;
+
+  // Seamless hardware-clock promotion: Track +1 is ALREADY running from exact `endCtxTime`.
+  if (scheduledNext && (!desiredNextRemoteSrc || scheduledNext.remoteSrc === desiredNextRemoteSrc)) {
+    const promoted = scheduledNext;
+    scheduledNext = null;
+
+    // Measured scheduling delta between expected end of Track N and scheduled start of Track N+1.
+    const gapMs = Math.max(0, (promoted.scheduledStartCtxTime - finished.endCtxTime) * 1000);
+    lastTransitionGapMs = Math.round(gapMs * 1000) / 1000;
+    transitionsCount += 1;
+
+    // Detach finished source and release old buffer reference immediately for GC.
+    if (finished.source) {
+      finished.source.onended = null;
+      try {
+        finished.source.disconnect();
+      } catch {
+        // ignore
+      }
+    }
+
+    if (decodedNext && decodedNext.remoteSrc === promoted.remoteSrc) {
+      decodedNext = null;
+    }
+
+    active = {
+      remoteSrc: promoted.remoteSrc,
+      buffer: promoted.buffer,
+      source: promoted.source,
+      startCtxTime: promoted.scheduledStartCtxTime,
+      startOffsetSec: 0,
+      endCtxTime: promoted.endCtxTime,
+      pausedAtSec: 0,
+      playing: true,
+      ended: false,
+      generation: promoted.generation,
+    };
+
+    bindActiveSourceEnded(promoted.source, promoted.generation);
+    dlog(
+      `GAPLESS promoted trigger=${trigger} gap=${lastTransitionGapMs.toFixed(3)}ms dur=${promoted.buffer.duration.toFixed(2)}s`
+    );
+    callbacks.onTrackPromoted(promoted.remoteSrc);
+    return;
+  }
+
+  // No scheduled next track (end of queue, DASH next, or oversized fallback) -> normal track end.
+  finished.playing = false;
+  finished.ended = true;
+  finished.pausedAtSec = finished.buffer.duration;
+  if (finished.source) {
+    finished.source.onended = null;
+    try {
+      finished.source.disconnect();
+    } catch {
+      // ignore
+    }
+    finished.source = null;
+  }
+  dlog(`GAPLESS ended trigger=${trigger} (no scheduled next)`);
+  callbacks.onTrackEnded(finished.remoteSrc);
+};
+
+const startActiveBufferAt = (remoteSrc: string, buffer: AudioBuffer, offsetSec: number, play: boolean): boolean => {
+  const audioCtx = ensureContext();
+  if (!audioCtx || !gainNode) return false;
+
+  cancelScheduledNext();
+  if (active?.source) {
+    stopAndDisconnectSource(active.source);
+  }
+
+  const clampedOffset = Math.min(Math.max(0, offsetSec), Math.max(0, buffer.duration - 0.01));
+  const gen = ++trackGeneration;
+
+  if (!play) {
+    active = {
+      remoteSrc,
+      buffer,
+      source: null,
+      startCtxTime: audioCtx.currentTime,
+      startOffsetSec: clampedOffset,
+      endCtxTime: audioCtx.currentTime + (buffer.duration - clampedOffset),
+      pausedAtSec: clampedOffset,
+      playing: false,
+      ended: false,
+      generation: gen,
+    };
+    return true;
+  }
+
+  if (audioCtx.state === 'suspended' || audioCtx.state === ('interrupted' as AudioContextState)) {
+    void audioCtx.resume().catch(() => undefined);
+  }
+
+  const source = audioCtx.createBufferSource();
+  source.buffer = buffer;
+  source.connect(gainNode);
+  const startAt = audioCtx.currentTime;
+  source.start(startAt, clampedOffset);
+  bindActiveSourceEnded(source, gen);
+
+  active = {
+    remoteSrc,
+    buffer,
+    source,
+    startCtxTime: startAt,
+    startOffsetSec: clampedOffset,
+    endCtxTime: startAt + (buffer.duration - clampedOffset),
+    pausedAtSec: clampedOffset,
+    playing: true,
+    ended: false,
+    generation: gen,
+  };
+
+  scheduleNextIfReady();
+  return true;
+};
+
+// ======================================================================
+// PUBLIC API
+// ======================================================================
+
+export const initGapless = (cbs: GaplessCallbacks): void => {
+  callbacks = cbs;
+};
+
+export const setGaplessEnabled = (value: boolean): void => {
+  enabled = Boolean(value);
+  if (!enabled) {
+    cancelScheduledNext('disabled');
+    decodedNext = null;
+    decodeGeneration += 1;
+    decodeInFlightSrc = null;
+  } else {
+    scheduleNextIfReady();
+  }
+};
+
+export const isGaplessEnabled = (): boolean => enabled && isGaplessSupported();
+
+export const setGaplessVolume = (volume: number): void => {
+  volume01 = Math.min(1, Math.max(0, Number.isFinite(volume) ? volume : 1));
+  if (gainNode && ctx && ctx.state !== 'closed') {
+    try {
+      gainNode.gain.setValueAtTime(volume01, ctx.currentTime);
+    } catch {
+      gainNode.gain.value = volume01;
+    }
+  }
+};
+
+export const canUseGaplessForEntry = (entry: PrebufferEntry | null | undefined, durationMs?: number): boolean => {
+  if (!entry || !enabled || !isGaplessSupported()) return false;
+  if (entry.bytes <= 0 || entry.bytes > MAX_GAPLESS_BLOB_BYTES) return false;
+  if (durationMs && durationMs > MAX_GAPLESS_DURATION_SEC * 1000) return false;
+  return true;
+};
+
+/**
+ * Decode and start (or load paused) a pre-buffered entry on the Web Audio gapless engine.
+ * Returns `true` if Web Audio took over playback, `false` if caller should fall back to `<audio>`.
+ */
+export const loadGaplessEntry = async (
+  entry: PrebufferEntry,
+  opts: { offsetSec?: number; play: boolean; durationMs?: number }
+): Promise<boolean> => {
+  if (!canUseGaplessForEntry(entry, opts.durationMs)) return false;
+
+  const canonical = getCanonicalSrc(entry.remoteSrc) ?? entry.remoteSrc;
+  const myLoadGen = ++loadGeneration;
+
+  // Reuse already-decoded buffer when available (zero decode latency!).
+  let buffer: AudioBuffer | null = null;
+  if (active && active.remoteSrc === canonical) {
+    buffer = active.buffer;
+  } else if (decodedNext && decodedNext.remoteSrc === canonical) {
+    buffer = decodedNext.buffer;
+    decodedNext = null;
+  }
+
+  const audioCtx = ensureContext();
+  if (!audioCtx) return false;
+
+  if (!buffer) {
+    try {
+      buffer = await decodeEntryBuffer(audioCtx, entry);
+    } catch (err) {
+      dlog(`GAPLESS decode-failed fallback-to-audio`);
+      callbacks.onError(canonical, err);
+      return false;
+    }
+  }
+
+  // User skipped, stopped, or loaded another track while decoding.
+  if (myLoadGen !== loadGeneration) return false;
+
+  if (buffer.duration > MAX_GAPLESS_DURATION_SEC) {
+    dlog(`GAPLESS skip-long dur=${buffer.duration.toFixed(0)}s fallback-to-audio`);
+    return false;
+  }
+
+  const ok = startActiveBufferAt(canonical, buffer, opts.offsetSec ?? 0, opts.play);
+  if (ok) {
+    dlog(
+      `GAPLESS active play=${opts.play ? 1 : 0} pos=${(opts.offsetSec ?? 0).toFixed(1)}s dur=${buffer.duration.toFixed(2)}s`
+    );
+  }
+  return ok;
+};
+
+/** Tell the gapless engine which canonical remote URL is next in queue. */
+export const setGaplessNextRemoteSrc = (remoteSrc: string | null): void => {
+  const canonical = getCanonicalSrc(remoteSrc);
+  if (desiredNextRemoteSrc === canonical) {
+    scheduleNextIfReady();
+    return;
+  }
+
+  desiredNextRemoteSrc = canonical;
+  cancelScheduledNext('next-changed');
+
+  if (decodedNext && decodedNext.remoteSrc !== canonical) {
+    decodedNext = null;
+  }
+  if (decodeInFlightSrc && decodeInFlightSrc !== canonical) {
+    decodeGeneration += 1;
+    decodeInFlightSrc = null;
+  }
+
+  if (canonical) {
+    scheduleNextIfReady();
+  }
+};
+
+/**
+ * Pre-decode Track +1 into `decodedNext` and schedule it at `active.endCtxTime`
+ * when Web Audio is currently playing.
+ */
+export const prepareGaplessNextEntry = async (
+  entry: PrebufferEntry | null,
+  durationMs?: number
+): Promise<boolean> => {
+  if (!entry || !canUseGaplessForEntry(entry, durationMs)) return false;
+
+  const canonical = getCanonicalSrc(entry.remoteSrc) ?? entry.remoteSrc;
+  if (desiredNextRemoteSrc && desiredNextRemoteSrc !== canonical) return false;
+
+  // Repeat-1 reuses `active.buffer` directly — zero extra decode or RAM!
+  if (active && active.remoteSrc === canonical) {
+    return scheduleNextIfReady();
+  }
+  if (decodedNext && decodedNext.remoteSrc === canonical) {
+    return scheduleNextIfReady();
+  }
+  if (decodeInFlightSrc === canonical) {
+    return false;
+  }
+
+  const audioCtx = ensureContext();
+  if (!audioCtx) return false;
+
+  const myDecodeGen = ++decodeGeneration;
+  decodeInFlightSrc = canonical;
+
+  try {
+    const buffer = await decodeEntryBuffer(audioCtx, entry);
+    if (decodeInFlightSrc === canonical) {
+      decodeInFlightSrc = null;
+    }
+    if (myDecodeGen !== decodeGeneration || !enabled) return false;
+    if (desiredNextRemoteSrc && desiredNextRemoteSrc !== canonical) return false;
+    if (buffer.duration > MAX_GAPLESS_DURATION_SEC) {
+      dlog(`GAPLESS next-skip-long dur=${buffer.duration.toFixed(0)}s`);
+      return false;
+    }
+
+    decodedNext = { remoteSrc: canonical, buffer };
+    dlog(`GAPLESS next-decoded dur=${buffer.duration.toFixed(2)}s`);
+    scheduleNextIfReady();
+    return true;
+  } catch {
+    if (decodeInFlightSrc === canonical) {
+      decodeInFlightSrc = null;
+    }
+    dlog(`GAPLESS next-decode-failed (will fallback to audio element)`);
+    return false;
+  }
+};
+
+/** True if Track +1 is already decoded in memory and ready for instant handoff from `<audio>`. */
+export const hasDecodedNextFor = (remoteSrc: string | null): boolean => {
+  const canonical = getCanonicalSrc(remoteSrc);
+  if (!canonical) return false;
+  return Boolean(decodedNext && decodedNext.remoteSrc === canonical);
+};
+
+/**
+ * Hand off from cold `<audio>` Track 1 directly into pre-decoded Web Audio Track 2
+ * with an optional sub-quantum delay (`delaySec`).
+ */
+export const startDecodedNextHandoff = (remoteSrc: string, delaySec: number = 0): boolean => {
+  const canonical = getCanonicalSrc(remoteSrc);
+  if (!canonical || !decodedNext || decodedNext.remoteSrc !== canonical) return false;
+
+  const audioCtx = ensureContext();
+  if (!audioCtx || !gainNode) return false;
+
+  const buffer = decodedNext.buffer;
+  decodedNext = null;
+  cancelScheduledNext();
+  if (active?.source) {
+    stopAndDisconnectSource(active.source);
+  }
+
+  if (audioCtx.state === 'suspended' || audioCtx.state === ('interrupted' as AudioContextState)) {
+    void audioCtx.resume().catch(() => undefined);
+  }
+
+  const gen = ++trackGeneration;
+  const clampedDelay = Math.max(0, Math.min(0.25, delaySec));
+  const startAt = audioCtx.currentTime + clampedDelay;
+
+  const source = audioCtx.createBufferSource();
+  source.buffer = buffer;
+  source.connect(gainNode);
+  source.start(startAt, 0);
+  bindActiveSourceEnded(source, gen);
+
+  active = {
+    remoteSrc: canonical,
+    buffer,
+    source,
+    startCtxTime: startAt,
+    startOffsetSec: 0,
+    endCtxTime: startAt + buffer.duration,
+    pausedAtSec: 0,
+    playing: true,
+    ended: false,
+    generation: gen,
+  };
+
+  transitionsCount += 1;
+  dlog(`GAPLESS handoff-from-audio delay=${(clampedDelay * 1000).toFixed(1)}ms dur=${buffer.duration.toFixed(2)}s`);
+  return true;
+};
+
+export const pauseGapless = (): number => {
+  loadGeneration += 1;
+  if (!active) return 0;
+
+  const pos = getGaplessCurrentTimeSec();
+  cancelScheduledNext('pause');
+  stopAndDisconnectSource(active.source);
+  active.source = null;
+  active.pausedAtSec = pos;
+  active.playing = false;
+  return pos;
+};
+
+export const resumeGapless = async (): Promise<boolean> => {
+  if (!active || active.ended) return false;
+  const audioCtx = ensureContext();
+  if (!audioCtx || !gainNode) return false;
+
+  if (audioCtx.state === 'suspended' || audioCtx.state === ('interrupted' as AudioContextState)) {
+    try {
+      await audioCtx.resume();
+    } catch {
+      // ignore — attempt start anyway
+    }
+  }
+
+  if (!active || active.ended) return false;
+  return startActiveBufferAt(active.remoteSrc, active.buffer, active.pausedAtSec, true);
+};
+
+export const seekGapless = (targetSec: number): boolean => {
+  if (!active) return false;
+  const clamped = Math.min(Math.max(0, targetSec), Math.max(0, active.buffer.duration - 0.01));
+  active.ended = false;
+  if (active.playing) {
+    return startActiveBufferAt(active.remoteSrc, active.buffer, clamped, true);
+  }
+  active.pausedAtSec = clamped;
+  active.startOffsetSec = clamped;
+  return true;
+};
+
+/** Periodic tick to catch background-tab throttled `onended` events and ensure scheduling stays armed. */
+export const tickGapless = (): void => {
+  if (!active || !active.playing || !ctx) return;
+
+  if (ctx.state === 'suspended' || ctx.state === ('interrupted' as AudioContextState)) {
+    void ctx.resume().catch(() => undefined);
+    return;
+  }
+
+  if (ctx.currentTime >= active.endCtxTime - 0.002) {
+    handleActiveBoundaryReached('tick');
+    return;
+  }
+
+  if (!scheduledNext && desiredNextRemoteSrc) {
+    scheduleNextIfReady();
+  }
+};
+
+export const isGaplessActive = (): boolean => active !== null;
+
+export const isGaplessPlaying = (): boolean => Boolean(active && active.playing && !active.ended);
+
+export const isGaplessAudible = (): boolean =>
+  Boolean(active && active.playing && !active.ended && ctx && ctx.state === 'running');
+
+export const isGaplessEnded = (): boolean => Boolean(active && active.ended);
+
+export const isGaplessAlreadyPlayingSrc = (remoteSrc: string | null): boolean => {
+  const canonical = getCanonicalSrc(remoteSrc);
+  if (!canonical || !active) return false;
+  return active.remoteSrc === canonical && active.playing && !active.ended;
+};
+
+export const hasGaplessTrackFor = (remoteSrc: string | null): boolean => {
+  const canonical = getCanonicalSrc(remoteSrc);
+  if (!canonical || !active) return false;
+  return active.remoteSrc === canonical && !active.ended;
+};
+
+export const getGaplessCurrentTimeSec = (): number => {
+  if (!active) return 0;
+  if (!active.playing || !ctx) return active.pausedAtSec;
+  const elapsed = ctx.currentTime - active.startCtxTime;
+  return Math.min(active.buffer.duration, Math.max(0, active.startOffsetSec + elapsed));
+};
+
+export const getGaplessDurationSec = (): number => active?.buffer.duration ?? 0;
+
+export const getGaplessRemainingSec = (): number => {
+  if (!active) return Number.POSITIVE_INFINITY;
+  return Math.max(0, active.buffer.duration - getGaplessCurrentTimeSec());
+};
+
+export const stopGapless = (opts?: { closeContext?: boolean }): void => {
+  loadGeneration += 1;
+  decodeGeneration += 1;
+  decodeInFlightSrc = null;
+  cancelScheduledNext();
+  if (active?.source) {
+    stopAndDisconnectSource(active.source);
+  }
+  active = null;
+  decodedNext = null;
+  desiredNextRemoteSrc = null;
+
+  if (opts?.closeContext && ctx) {
+    try {
+      gainNode?.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
+      void ctx.close();
+    } catch {
+      // ignore
+    }
+    gainNode = null;
+    ctx = null;
+  }
+};
+
+export const getGaplessSnapshot = (): GaplessStateSnapshot => ({
+  supported: isGaplessSupported(),
+  enabled,
+  active: isGaplessActive(),
+  playing: isGaplessPlaying(),
+  ended: isGaplessEnded(),
+  contextState: ctx?.state ?? 'none',
+  activeSrc: active?.remoteSrc ?? null,
+  decodedNextSrc: decodedNext?.remoteSrc ?? null,
+  scheduledNextSrc: scheduledNext?.remoteSrc ?? null,
+  currentTimeSec: getGaplessCurrentTimeSec(),
+  durationSec: getGaplessDurationSec(),
+  scheduledStartCtxTime: scheduledNext?.scheduledStartCtxTime ?? null,
+  transitionsCount,
+  lastTransitionGapMs,
+});
+
+export const resetGaplessForTest = (): void => {
+  stopGapless({ closeContext: true });
+  enabled = true;
+  volume01 = 1;
+  transitionsCount = 0;
+  lastTransitionGapMs = null;
+  callbacks = {
+    onTrackPromoted: () => undefined,
+    onTrackEnded: () => undefined,
+    onError: () => undefined,
+  };
+};

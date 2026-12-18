@@ -1035,6 +1035,8 @@ export const getAllArtistTracks = ({ accessToken, artistId, artistName, libraryI
   ]).then(([artistTracks, appearanceTracks]) => [...artistTracks, ...appearanceTracks]);
 };
 
+export const ALBUM_VIEW_LIMIT = 1000;
+
 export const getAllAlbums = ({ accessToken, libraryId, serverBaseUrl, signal = undefined }) =>
   plexRequest({
     url: endpointConfig.album.getAllAlbums(serverBaseUrl, libraryId),
@@ -1045,6 +1047,60 @@ export const getAllAlbums = ({ accessToken, libraryId, serverBaseUrl, signal = u
     label: 'Failed to get all albums',
     transform: (res) => plexTranspose.transposeAlbumArray(res, libraryId, serverBaseUrl, accessToken),
   });
+
+export const getRecentAlbums = ({
+  accessToken,
+  libraryId,
+  serverBaseUrl,
+  limit = ALBUM_VIEW_LIMIT,
+  signal = undefined,
+}) => {
+  const effectiveLimit = Math.max(1, Math.min(ALBUM_VIEW_LIMIT, Number(limit) || ALBUM_VIEW_LIMIT));
+  return plexRequest({
+    url: endpointConfig.album.getAllAlbums(serverBaseUrl, libraryId),
+    accessToken,
+    signal,
+    params: {
+      type: 9,
+      sort: 'addedAt:desc',
+      'X-Plex-Container-Start': 0,
+      'X-Plex-Container-Size': effectiveLimit,
+      excludeFields: albumExcludeFields,
+      excludeElements,
+    },
+    code: 'plex.getRecentAlbums.1',
+    label: 'Failed to get recent albums',
+    transform: (res) =>
+      plexTranspose.transposeAlbumArray(res, libraryId, serverBaseUrl, accessToken).slice(0, effectiveLimit),
+  });
+};
+
+export const getRandomAlbums = ({
+  accessToken,
+  libraryId,
+  serverBaseUrl,
+  limit = ALBUM_VIEW_LIMIT,
+  signal = undefined,
+}) => {
+  const effectiveLimit = Math.max(1, Math.min(ALBUM_VIEW_LIMIT, Number(limit) || ALBUM_VIEW_LIMIT));
+  return plexRequest({
+    url: endpointConfig.album.getAllAlbums(serverBaseUrl, libraryId),
+    accessToken,
+    signal,
+    params: {
+      type: 9,
+      sort: 'random',
+      'X-Plex-Container-Start': 0,
+      'X-Plex-Container-Size': effectiveLimit,
+      excludeFields: albumExcludeFields,
+      excludeElements,
+    },
+    code: 'plex.getRandomAlbums.1',
+    label: 'Failed to get random albums',
+    transform: (res) =>
+      plexTranspose.transposeAlbumArray(res, libraryId, serverBaseUrl, accessToken).slice(0, effectiveLimit),
+  });
+};
 
 export const getAlbumDetails = ({ accessToken, albumId, libraryId, serverBaseUrl }) =>
   plexRequest({

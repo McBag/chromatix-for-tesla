@@ -75,6 +75,10 @@ const sessionState = {
 
   optionLogPlaybackToServer: true,
 
+  // Multi-track FLAC pre-buffering (1..3 tracks ahead, default 2) & Web Audio gapless playback.
+  prebufferTrackCount: 2,
+  optionGaplessPlayback: true,
+
   optionShowFullTitles_Deprecated: false,
 
   // APPEARANCE OPTIONS

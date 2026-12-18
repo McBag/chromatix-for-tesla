@@ -630,7 +630,17 @@ export const getAllArtistTracks = ({ accessToken, artistId, artistName, libraryI
 // GET ALL ALBUMS
 // ======================================================================
 
-export const getAllAlbums = ({ accessToken, genre, libraryId, serverBaseUrl, tag }) => {
+export const getAllAlbums = ({
+  accessToken,
+  genre,
+  libraryId,
+  serverBaseUrl,
+  tag,
+  sortBy = 'SortName',
+  sortOrder = 'Ascending',
+  startIndex = null,
+  limit = null,
+}) => {
   return new Promise((resolve, reject) => {
     try {
       const endpoint = endpointConfig.album.getAllAlbums(serverBaseUrl);
@@ -647,15 +657,16 @@ export const getAllAlbums = ({ accessToken, genre, libraryId, serverBaseUrl, tag
             Recursive: true,
             Genres: genre || null,
             Tags: tag || null,
-            SortBy: 'SortName',
-            SortOrder: 'Ascending',
+            SortBy: sortBy,
+            SortOrder: sortOrder,
             Fields: artistAndAlbumFields,
-            // StartIndex: 0,
-            // Limit: 100
+            StartIndex: startIndex,
+            Limit: limit,
           },
         })
         .then((response) => {
-          resolve(jellyTranspose.transposeAlbumArray(response, libraryId, serverBaseUrl, accessToken));
+          const albums = jellyTranspose.transposeAlbumArray(response, libraryId, serverBaseUrl, accessToken);
+          resolve(limit != null ? albums.slice(0, limit) : albums);
         })
         .catch((error) => {
           reject({
@@ -674,6 +685,32 @@ export const getAllAlbums = ({ accessToken, genre, libraryId, serverBaseUrl, tag
         error: error,
       });
     }
+  });
+};
+
+export const getRecentAlbums = ({ accessToken, libraryId, serverBaseUrl, limit = 1000 }) => {
+  const effectiveLimit = Math.max(1, Math.min(1000, Number(limit) || 1000));
+  return getAllAlbums({
+    accessToken,
+    libraryId,
+    serverBaseUrl,
+    sortBy: 'DateCreated',
+    sortOrder: 'Descending',
+    startIndex: 0,
+    limit: effectiveLimit,
+  });
+};
+
+export const getRandomAlbums = ({ accessToken, libraryId, serverBaseUrl, limit = 1000 }) => {
+  const effectiveLimit = Math.max(1, Math.min(1000, Number(limit) || 1000));
+  return getAllAlbums({
+    accessToken,
+    libraryId,
+    serverBaseUrl,
+    sortBy: 'Random',
+    sortOrder: 'Ascending',
+    startIndex: 0,
+    limit: effectiveLimit,
   });
 };
 
