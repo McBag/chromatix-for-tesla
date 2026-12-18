@@ -48,6 +48,14 @@ vi.mock('js/services/player', () => ({
   hardStop: vi.fn(),
   unload: vi.fn(),
   restart: vi.fn(),
+  loadTrack: vi.fn(() => true),
+  setNextTrack: vi.fn(),
+  setUpcomingTracks: vi.fn(),
+  setPrebufferTrackCount: vi.fn(),
+  setGaplessEnabled: vi.fn(),
+  hasActiveSource: vi.fn(() => Boolean(mockElement.src && !mockElement.error)),
+  isGaplessActive: vi.fn(() => false),
+  setAdvanceLatchKey: vi.fn(),
 }));
 
 const storeRef: { current: any } = { current: null };
@@ -59,9 +67,10 @@ vi.mock('js/store/store', () => ({
   flushStorePersistence: vi.fn(),
 }));
 
+import * as playerX from 'js/services/player';
 import { playerModel } from './models.player';
 
-const createPlayerTestStore = () => {
+const createPlayerTestStore = (sessionOverrides: Record<string, unknown> = {}) => {
   const store = init({
     models: {
       playerModel,
@@ -70,12 +79,18 @@ const createPlayerTestStore = () => {
           volumeLevel: 100,
           volumeMuted: false,
           _manualPause: false,
+          prebufferTrackCount: 2,
+          optionGaplessPlayback: true,
+          playingRepeatAll: false,
+          playingRepeatOnce: false,
           playingTrackIndex: 0,
           playingTrackProgress: 34000,
           playingTrackKeys: [0],
+          playingTrackCount: 1,
           playingTrackList: [
             { trackId: 't1', title: 'Baby Come On', artist: '+44', src: 'https://example.com/t1.mp3' },
           ],
+          ...sessionOverrides,
         },
         reducers: {
           setSessionState(state: Record<string, unknown>, payload: Record<string, unknown>) {
@@ -99,7 +114,10 @@ const createPlayerTestStore = () => {
   storeRef.current = store;
   return store as unknown as {
     getState: typeof store.getState;
-    dispatch: { playerModel: Record<string, (...args: any[]) => any> };
+    dispatch: {
+      playerModel: Record<string, (...args: any[]) => any>;
+      sessionModel: Record<string, (...args: any[]) => any>;
+    };
   };
 };
 
@@ -172,5 +190,88 @@ describe('playerModel playerLoading state hygiene', () => {
     capturedInitParams!.onCanPlay();
     vi.advanceTimersByTime(1000);
     expect(store.getState().playerModel.playerLoading).toBe(false);
+  });
+
+  test('does not set playerLoading when Web Audio gapless is active', () => {
+    const store = createPlayerTestStore();
+    store.dispatch.playerModel.playerInit();
+    store.dispatch.playerModel.setPlayerState({ playerPlaying: true, playerLoading: false });
+
+    vi.mocked(playerX.isGaplessActive).mockReturnValueOnce(true);
+    mockElement.readyState = 0;
+    mockElement.paused = true;
+
+    capturedInitParams!.onLoadStart();
+    vi.advanceTimersByTime(1000);
+
+    expect(store.getState().playerModel.playerLoading).toBe(false);
+  });
+
+  test('playerResume resumes active Web Audio gapless track even when <audio> src is empty', () => {
+    const store = createPlayerTestStore();
+    store.dispatch.playerModel.playerInit();
+    mockElement.src = '';
+    vi.mocked(playerX.hasActiveSource).mockReturnValueOnce(true);
+    vi.mocked(playerX.resume).mockClear();
+    vi.mocked(playerX.loadTrack).mockClear();
+
+    store.dispatch.playerModel.playerResume();
+
+    expect(playerX.resume).toHaveBeenCalledTimes(1);
+    expect(playerX.loadTrack).not.toHaveBeenCalled();
+    expect(store.getState().playerModel.playerPlaying).toBe(true);
+    expect(store.getState().playerModel.playerLoading).toBe(false);
+  });
+
+  test('updateNextTrack forwards 1..3 upcoming tracks and settings (normal, Repeat-1, Repeat-All)', () => {
+    const tracks = [1, 2, 3, 4].map((n) => ({
+      trackId: `t${n}`,
+      title: `Track ${n}`,
+      artist: 'Artist',
+      src: `https://example.com/t${n}.flac`,
+    }));
+
+    const store = createPlayerTestStore({
+      prebufferTrackCount: 3,
+      optionGaplessPlayback: true,
+      playingTrackIndex: 0,
+      playingTrackKeys: [0, 1, 2, 3],
+      playingTrackCount: 4,
+      playingTrackList: tracks,
+    });
+
+    vi.mocked(playerX.setUpcomingTracks).mockClear();
+    store.dispatch.playerModel.updateNextTrack();
+
+    expect(playerX.setPrebufferTrackCount).toHaveBeenLastCalledWith(3);
+    expect(playerX.setGaplessEnabled).toHaveBeenLastCalledWith(true);
+    expect(playerX.setUpcomingTracks).toHaveBeenLastCalledWith(expect.objectContaining({ src: tracks[0].src }), [
+      expect.objectContaining({ src: tracks[1].src }),
+      expect.objectContaining({ src: tracks[2].src }),
+      expect.objectContaining({ src: tracks[3].src }),
+    ]);
+
+    // Repeat-1: upcoming window contains only the current track
+    store.dispatch.sessionModel.setSessionState({ playingRepeatOnce: true });
+    store.dispatch.playerModel.updateNextTrack();
+    expect(playerX.setUpcomingTracks).toHaveBeenLastCalledWith(expect.objectContaining({ src: tracks[0].src }), [
+      expect.objectContaining({ src: tracks[0].src }),
+    ]);
+
+    // Repeat-All at last track wraps around to Track 1 & Track 2 when prebufferTrackCount=2
+    store.dispatch.sessionModel.setSessionState({
+      playingRepeatOnce: false,
+      playingRepeatAll: true,
+      playingTrackIndex: 3,
+      prebufferTrackCount: 2,
+      optionGaplessPlayback: false,
+    });
+    store.dispatch.playerModel.updateNextTrack();
+    expect(playerX.setPrebufferTrackCount).toHaveBeenLastCalledWith(2);
+    expect(playerX.setGaplessEnabled).toHaveBeenLastCalledWith(false);
+    expect(playerX.setUpcomingTracks).toHaveBeenLastCalledWith(expect.objectContaining({ src: tracks[3].src }), [
+      expect.objectContaining({ src: tracks[0].src }),
+      expect.objectContaining({ src: tracks[1].src }),
+    ]);
   });
 });

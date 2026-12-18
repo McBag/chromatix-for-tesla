@@ -128,6 +128,11 @@ const ensureContext = (): AudioContext | null => {
   if (!ctx || ctx.state === 'closed') {
     const instance = new Ctor();
     if (typeof instance.decodeAudioData !== 'function' || typeof instance.createBufferSource !== 'function') {
+      try {
+        void instance.close?.();
+      } catch {
+        // ignore
+      }
       return null;
     }
     ctx = instance;
@@ -261,6 +266,9 @@ const handleActiveBoundaryReached = (trigger: 'onended' | 'tick'): void => {
     if (decodedNext && decodedNext.remoteSrc === promoted.remoteSrc) {
       decodedNext = null;
     }
+    if (desiredNextRemoteSrc === promoted.remoteSrc) {
+      desiredNextRemoteSrc = null;
+    }
 
     active = {
       remoteSrc: promoted.remoteSrc,
@@ -378,6 +386,18 @@ export const setGaplessEnabled = (value: boolean): void => {
 
 export const isGaplessEnabled = (): boolean => enabled && isGaplessSupported();
 
+/** Resume an existing Web Audio context inside a user gesture without allocating one prematurely. */
+export const warmUpGaplessContext = (): void => {
+  if (!enabled || !ctx || ctx.state === 'closed') return;
+  try {
+    if (ctx.state === 'suspended' || ctx.state === ('interrupted' as AudioContextState)) {
+      void ctx.resume().catch(() => undefined);
+    }
+  } catch {
+    // ignore
+  }
+};
+
 export const setGaplessVolume = (volume: number): void => {
   volume01 = Math.min(1, Math.max(0, Number.isFinite(volume) ? volume : 1));
   if (gainNode && ctx && ctx.state !== 'closed') {
@@ -402,7 +422,7 @@ export const canUseGaplessForEntry = (entry: PrebufferEntry | null | undefined, 
  */
 export const loadGaplessEntry = async (
   entry: PrebufferEntry,
-  opts: { offsetSec?: number; play: boolean; durationMs?: number }
+  opts: { offsetSec?: number; play: boolean; durationMs?: number; shouldPlay?: () => boolean }
 ): Promise<boolean> => {
   if (!canUseGaplessForEntry(entry, opts.durationMs)) return false;
 
@@ -439,10 +459,29 @@ export const loadGaplessEntry = async (
     return false;
   }
 
-  const ok = startActiveBufferAt(canonical, buffer, opts.offsetSec ?? 0, opts.play);
+  const shouldStartPlaying = opts.play && (opts.shouldPlay ? opts.shouldPlay() : true);
+  if (
+    shouldStartPlaying &&
+    (audioCtx.state === 'suspended' || audioCtx.state === ('interrupted' as AudioContextState))
+  ) {
+    try {
+      await Promise.race([
+        audioCtx.resume(),
+        new Promise<void>((resolve) => {
+          setTimeout(resolve, 150);
+        }),
+      ]);
+    } catch {
+      // ignore — attempt start anyway
+    }
+    if (myLoadGen !== loadGeneration) return false;
+  }
+
+  const finalPlay = opts.play && (opts.shouldPlay ? opts.shouldPlay() : true);
+  const ok = startActiveBufferAt(canonical, buffer, opts.offsetSec ?? 0, finalPlay);
   if (ok) {
     dlog(
-      `GAPLESS active play=${opts.play ? 1 : 0} pos=${(opts.offsetSec ?? 0).toFixed(1)}s dur=${buffer.duration.toFixed(2)}s`
+      `GAPLESS active play=${finalPlay ? 1 : 0} pos=${(opts.offsetSec ?? 0).toFixed(1)}s dur=${buffer.duration.toFixed(2)}s`
     );
   }
   return ok;
@@ -476,10 +515,7 @@ export const setGaplessNextRemoteSrc = (remoteSrc: string | null): void => {
  * Pre-decode Track +1 into `decodedNext` and schedule it at `active.endCtxTime`
  * when Web Audio is currently playing.
  */
-export const prepareGaplessNextEntry = async (
-  entry: PrebufferEntry | null,
-  durationMs?: number
-): Promise<boolean> => {
+export const prepareGaplessNextEntry = async (entry: PrebufferEntry | null, durationMs?: number): Promise<boolean> => {
   if (!entry || !canUseGaplessForEntry(entry, durationMs)) return false;
 
   const canonical = getCanonicalSrc(entry.remoteSrc) ?? entry.remoteSrc;
@@ -547,6 +583,9 @@ export const startDecodedNextHandoff = (remoteSrc: string, delaySec: number = 0)
 
   const buffer = decodedNext.buffer;
   decodedNext = null;
+  if (desiredNextRemoteSrc === canonical) {
+    desiredNextRemoteSrc = null;
+  }
   cancelScheduledNext();
   if (active?.source) {
     stopAndDisconnectSource(active.source);

@@ -4,7 +4,7 @@
 
 import * as dashX from './player.dash';
 import * as nativeX from './player.native';
-import { dlog } from 'js/debug/audioDebug';
+import { dlog, isDebugEnabled } from 'js/debug/audioDebug';
 import {
   beginNetworkStall,
   cancelNetworkStall,
@@ -90,6 +90,7 @@ export const init = (params: PlayerInitParams): void => {
   if (typeof window !== 'undefined' && !onlineRecoveryBound) {
     onlineRecoveryBound = true;
     window.addEventListener('online', () => {
+      nativeX.resumePrebufferPump();
       if (isNetworkStallActive()) {
         retryNetworkStallNow('online');
         return;
@@ -98,10 +99,15 @@ export const init = (params: PlayerInitParams): void => {
         logSuppressedPhantomPlay('net-online');
         return;
       }
+      if (activePlayer === 'native' && nativeX.isActiveSourceLocal() && isActivePlaybackAudible()) {
+        return;
+      }
       recoverToSavedPosition();
     });
     window.addEventListener('offline', () => {
-      dlog(`NET offline event manualPause=${nativeX.isManualPause() ? 1 : 0}`);
+      const localAudible = activePlayer === 'native' && nativeX.isActiveSourceLocal() && isActivePlaybackAudible();
+      dlog(`NET offline event manualPause=${nativeX.isManualPause() ? 1 : 0} localAudible=${localAudible ? 1 : 0}`);
+      if (localAudible) return;
       noteNetworkFailure('offline');
     });
   }
@@ -110,18 +116,26 @@ export const init = (params: PlayerInitParams): void => {
     // Buffer must hold future data too AND currentTime must actually advance: a "playing"
     // element frozen on a dead connection can still report !paused and readyState >= 3.
     isAudible: () => {
+      if (activePlayer === 'native' && nativeX.isGaplessActive()) {
+        return isActivePlaybackAudible() && !isWatchdogProgressFrozen();
+      }
       const el = getCurrentPlayerElement();
+      const isLocal = activePlayer === 'native' && nativeX.isActiveSourceLocal();
       return Boolean(
         el &&
         !el.error &&
         el.readyState >= 3 &&
         isActivePlaybackAudible() &&
-        !isBrowserOffline() &&
+        (isLocal || !isBrowserOffline()) &&
         !isWatchdogProgressFrozen()
       );
     },
     retry: (attempt) => {
       ensureAudioKeepAlive();
+      if (activePlayer === 'native' && nativeX.isGaplessActive()) {
+        nativeX.softRecoverFromStall();
+        return;
+      }
       const el = getCurrentPlayerElement();
       const broken =
         !el || Boolean(el.error) || el.ended || el.readyState < 1 || (activePlayer === 'native' && !el.src);
@@ -218,6 +232,9 @@ export const loadTrack = (
   return true;
 };
 
+const isDashTrack = (track: PlayerTrack | null | undefined): boolean =>
+  Boolean(track && requiresTranscoding(track.codec) && track.dashSrc && dashX.isSupported());
+
 export const setNextTrack = (track: PlayerTrack | string | null): void => {
   if (!track) {
     nativeX.setNextTrack(null);
@@ -227,8 +244,7 @@ export const setNextTrack = (track: PlayerTrack | string | null): void => {
     nativeX.setNextTrack(track);
     return;
   }
-  const transcoding = requiresTranscoding(track.codec);
-  if (transcoding && track.dashSrc && dashX.isSupported()) {
+  if (isDashTrack(track)) {
     // Next item needs DASH — native standby cannot preload it.
     nativeX.setNextTrack(null);
     return;
@@ -239,6 +255,46 @@ export const setNextTrack = (track: PlayerTrack | string | null): void => {
     nativeX.setNextTrack(null);
   }
 };
+
+/**
+ * Configure multi-track pre-buffering and gapless next-track scheduling for the
+ * active queue window (current track + next 1..3 tracks).
+ */
+export const setUpcomingTracks = (currentTrack: PlayerTrack | null, upcomingTracks: PlayerTrack[]): void => {
+  const currentSrc = currentTrack && !isDashTrack(currentTrack) && currentTrack.src ? currentTrack.src : null;
+  const firstTrack = upcomingTracks?.[0] ?? null;
+  // Never let native gapless/standby jump over a DASH Track +1 to a native Track +2.
+  const firstNativeNext = firstTrack && !isDashTrack(firstTrack) && firstTrack.src ? firstTrack.src : null;
+  const upcomingNativeSrcs: string[] = [];
+  for (const track of upcomingTracks || []) {
+    if (!track?.src || isDashTrack(track)) continue;
+    upcomingNativeSrcs.push(track.src);
+  }
+  nativeX.setUpcomingTracks(currentSrc, upcomingNativeSrcs, firstNativeNext);
+};
+
+export const setPrebufferTrackCount = (count: number): void => {
+  nativeX.setPrebufferTrackCount(count);
+};
+
+export const setGaplessEnabled = (enabled: boolean): void => {
+  nativeX.setGaplessEnabled(enabled);
+};
+
+export const clearPrebuffer = (reason?: string): void => {
+  nativeX.clearPrebuffer(reason);
+};
+
+export const hasActiveSource = (): boolean => {
+  if (activePlayer === 'dash') return dashX.hasActiveSource();
+  return nativeX.hasActiveSource();
+};
+
+export const isGaplessActive = (): boolean => activePlayer === 'native' && nativeX.isGaplessActive();
+
+export const isActiveSourceLocal = (): boolean => activePlayer === 'native' && nativeX.isActiveSourceLocal();
+
+export { getGaplessSnapshot, getPrebufferStats } from './player.native';
 
 export const maybeWarmStartNext = (): void => {
   if (activePlayer !== 'native') return;
@@ -506,9 +562,10 @@ export const syncHiddenMediaSession = (positionSec?: number, durationSec?: numbe
 };
 
 const runPlaybackWatchdog = (): void => {
-  const el = getCurrentPlayerElement();
   const isDash = activePlayer === 'dash';
-  const hasSource = Boolean(el && (isDash ? dashX.hasActiveSource() : Boolean(el.src)));
+  const el = getCurrentPlayerElement();
+  const nativeState = isDash ? null : nativeX.getWatchdogAudioState();
+  const hasSource = isDash ? Boolean(el && dashX.hasActiveSource()) : Boolean(nativeState?.hasSource);
   const isAtTrackEnd = isDash ? dashX.isElementAtTrackEnd() : nativeX.isAtTrackEnd();
   const savedPosSec = getPlaybackProgressMs() / 1000;
 
@@ -519,12 +576,16 @@ const runPlaybackWatchdog = (): void => {
     isHardStopped: nativeX.isHardStopped(),
     isAtTrackEnd,
     isNetworkStallActive: isNetworkStallActive(),
-    isOffline: isBrowserOffline(),
-    paused: Boolean(el?.paused),
-    ended: Boolean(el?.ended),
-    seeking: Boolean(el?.seeking),
-    readyState: el?.readyState ?? 0,
-    currentTimeSec: el && Number.isFinite(el.currentTime) ? el.currentTime : 0,
+    isOffline: isDash ? isBrowserOffline() : nativeState?.isLocal ? false : isBrowserOffline(),
+    paused: isDash ? Boolean(el?.paused) : Boolean(nativeState?.paused),
+    ended: isDash ? Boolean(el?.ended) : Boolean(nativeState?.ended),
+    seeking: isDash ? Boolean(el?.seeking) : Boolean(nativeState?.seeking),
+    readyState: isDash ? (el?.readyState ?? 0) : (nativeState?.readyState ?? 0),
+    currentTimeSec: isDash
+      ? el && Number.isFinite(el.currentTime)
+        ? el.currentTime
+        : 0
+      : (nativeState?.currentTimeSec ?? 0),
     savedPositionSec: savedPosSec,
     hidden: typeof document !== 'undefined' && document.hidden,
   });
@@ -622,9 +683,14 @@ export const handleBecameHidden = (): void => {
 // DEBUGGING - BROWSER CONSOLE ACCESS
 // ======================================================================
 
-if (import.meta.env.VITE_ENV === 'local') {
+if (import.meta.env.VITE_ENV === 'local' || isDebugEnabled()) {
   (window as any).__playerX = {
     getCurrentProgress,
+    getCurrentDuration,
     getActivePlayer: () => activePlayer,
+    isGaplessActive,
+    isActiveSourceLocal,
+    getGaplessSnapshot: nativeX.getGaplessSnapshot,
+    getPrebufferStats: nativeX.getPrebufferStats,
   };
 }

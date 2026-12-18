@@ -148,7 +148,7 @@ const elLabel = (el: any): string => {
   const src: string = el?.src || '';
   let role = 'idle';
   if (activeElementGetter && el === activeElementGetter()) role = 'ACTIVE';
-  else if (src.startsWith('blob:')) role = 'silent';
+  else if (src.startsWith('blob:') && el?.loop) role = 'silent';
   else if (src) role = 'standby';
   return `#${id}:${role}`;
 };
@@ -568,6 +568,8 @@ const buildOverlay = (): void => {
     if (msg.startsWith('AC')) return '#9ff';
     if (msg.startsWith('IMG')) return '#f9c';
     if (msg.startsWith('ALBUM')) return '#c9f';
+    if (msg.startsWith('PREBUF')) return '#8df';
+    if (msg.startsWith('GAPLESS')) return '#af8';
     return '#ddd';
   };
 

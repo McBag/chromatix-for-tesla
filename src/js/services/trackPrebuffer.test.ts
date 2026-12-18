@@ -63,7 +63,10 @@ describe('Testing "trackPrebuffer" multi-track FLAC pre-buffer manager', () => {
     blobSeq = 0;
     createObjectURLSpy = vi.fn(() => `blob:http://localhost/prebuf-${++blobSeq}`);
     revokeObjectURLSpy = vi.fn();
-    vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: createObjectURLSpy, revokeObjectURL: revokeObjectURLSpy }));
+    vi.stubGlobal(
+      'URL',
+      Object.assign(URL, { createObjectURL: createObjectURLSpy, revokeObjectURL: revokeObjectURLSpy })
+    );
     fetchSpy = vi.fn();
     vi.stubGlobal('fetch', fetchSpy);
     resetPrebufferForTest();
@@ -175,7 +178,9 @@ describe('Testing "trackPrebuffer" multi-track FLAC pre-buffer manager', () => {
         aborted2 = true;
       });
       // No Content-Length header, streams two 300B chunks -> 600 + 600 = 1200 > 1000
-      return Promise.resolve(makeStreamResponse([new Uint8Array(300), new Uint8Array(300)], { contentType: 'audio/flac' }));
+      return Promise.resolve(
+        makeStreamResponse([new Uint8Array(300), new Uint8Array(300)], { contentType: 'audio/flac' })
+      );
     });
 
     setQueueWindow({

@@ -757,7 +757,7 @@ const effects = (dispatch) => ({
     console.log('%c--- unsetCurrentUser ---', 'color:#439c08');
     bridge.abortAllRequests();
     const optionRememberLastLibrary = rootState.sessionModel.optionRememberLastLibrary;
-    dispatch.playerModel.playerPause();
+    dispatch.playerModel.playerUnload();
     dispatch.sessionModel.setSessionState({
       currentUser: null,
       ...(!optionRememberLastLibrary ? { currentServer: null } : {}),

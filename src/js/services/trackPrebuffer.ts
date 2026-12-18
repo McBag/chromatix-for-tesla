@@ -53,6 +53,7 @@ export interface QueueWindowParams {
   currentSrc: string | null;
   upcomingSrcs: string[];
   onTrackBuffered?: (remoteSrc: string, entry: PrebufferEntry) => void;
+  onTrackFailed?: (remoteSrc: string) => void;
 }
 
 // ======================================================================
@@ -109,6 +110,7 @@ let budgetBytesOverride: number | null = null;
 let pinnedRemoteSrc: string | null = null;
 let upcomingQueue: string[] = [];
 let onTrackBufferedCb: ((remoteSrc: string, entry: PrebufferEntry) => void) | null = null;
+let onTrackFailedCb: ((remoteSrc: string) => void) | null = null;
 
 const entries = new Map<string, PrebufferEntry>();
 const blobUrlToRemote = new Map<string, string>();
@@ -423,6 +425,11 @@ const pumpPrefetchQueue = async (): Promise<void> => {
         if (result === 'failed') {
           failedAt.set(remoteSrc, Date.now());
           dlog(`PREBUF failed slot=+${slotIndex + 1}`);
+          try {
+            onTrackFailedCb?.(remoteSrc);
+          } catch {
+            // listener errors must not break the prebuffer loop
+          }
           continue;
         }
 
@@ -453,14 +460,21 @@ export const configurePrebuffer = (opts: { maxUpcomingTracks?: number; budgetByt
   if (opts.budgetBytes !== undefined) {
     budgetBytesOverride = opts.budgetBytes;
   }
+  const budget = activeBudgetBytes();
+  let shrank = false;
   if (upcomingQueue.length > maxUpcomingTracks) {
     upcomingQueue = upcomingQueue.slice(0, maxUpcomingTracks);
     windowGeneration += 1;
+    shrank = true;
     if (inFlight && !upcomingQueue.includes(inFlight.remoteSrc)) {
       abortInFlight('config-shrink');
     }
     evictOutsideWindow('config-shrink');
-  } else if (upcomingQueue.length > 0) {
+  }
+  if (getTotalBytes() > budget) {
+    evictLowerPriorityForSlot(0, 0);
+  }
+  if (!shrank && upcomingQueue.length > 0) {
     void pumpPrefetchQueue();
   }
 };
@@ -477,9 +491,17 @@ export const pinCurrentTrack = (src: string | null): void => {
  * Update the active pre-buffer queue window (`currentSrc` + next 1..3 upcoming tracks).
  * Immediately aborts obsolete fetches, revokes stale blobs, and downloads missing slots sequentially.
  */
-export const setQueueWindow = ({ currentSrc, upcomingSrcs, onTrackBuffered }: QueueWindowParams): void => {
+export const setQueueWindow = ({
+  currentSrc,
+  upcomingSrcs,
+  onTrackBuffered,
+  onTrackFailed,
+}: QueueWindowParams): void => {
   if (onTrackBuffered !== undefined) {
     onTrackBufferedCb = onTrackBuffered;
+  }
+  if (onTrackFailed !== undefined) {
+    onTrackFailedCb = onTrackFailed;
   }
 
   const nextPinned = getCanonicalSrc(currentSrc);
@@ -601,5 +623,6 @@ export const resetPrebufferForTest = (): void => {
   maxUpcomingTracks = DEFAULT_PREBUFFER_TRACKS;
   budgetBytesOverride = null;
   onTrackBufferedCb = null;
+  onTrackFailedCb = null;
   revokedCount = 0;
 };

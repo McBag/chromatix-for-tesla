@@ -219,8 +219,13 @@ const effects = (dispatch) => ({
         const current = store.getState().playerModel;
         const element = playerX.getCurrentPlayerElement?.();
         // Never flip playerLoading on while paused/stopped, on an empty-src unload/reset,
-        // or once the active audio element is already ready and playing.
-        if (!current.playerPlaying || !element?.src || (!element.paused && element.readyState >= 3)) {
+        // while Web Audio gapless owns playback, or once the active audio element is ready and playing.
+        if (
+          !current.playerPlaying ||
+          playerX.isGaplessActive?.() ||
+          !element?.src ||
+          (!element.paused && element.readyState >= 3)
+        ) {
           return;
         }
         dispatch.playerModel.playerSetLoading(true);
@@ -246,6 +251,8 @@ const effects = (dispatch) => ({
       onEnded,
       onError: dispatch.playerModel.playerError,
     });
+    playerX.setPrebufferTrackCount?.(rootState.sessionModel.prebufferTrackCount ?? 2);
+    playerX.setGaplessEnabled?.(rootState.sessionModel.optionGaplessPlayback !== false);
     playerX.hydratePauseLockState();
     if (playerX.isManualPause()) {
       dispatch.sessionModel.setSessionState({ _manualPause: true });
@@ -297,6 +304,8 @@ const effects = (dispatch) => ({
 
   playerRefresh(payload, rootState) {
     console.log('%c--- playerRefresh ---', 'color:#5c16b1');
+    playerX.setPrebufferTrackCount?.(rootState.sessionModel.prebufferTrackCount ?? 2);
+    playerX.setGaplessEnabled?.(rootState.sessionModel.optionGaplessPlayback !== false);
     dispatch.playerModel.volumeRefresh();
     const playingTrackIndex = rootState.sessionModel.playingTrackIndex;
     const playingTrackProgress = rootState.sessionModel.playingTrackProgress;
@@ -1004,7 +1013,8 @@ const effects = (dispatch) => ({
     // Otherwise, resume as normal
     else {
       const element = playerX.getCurrentPlayerElement?.();
-      const lostSource = !element?.src || Boolean(element?.error);
+      const hasSource = playerX.hasActiveSource ? playerX.hasActiveSource() : Boolean(element?.src && !element?.error);
+      const lostSource = !hasSource;
       if (lostSource) {
         dispatch.playerModel.playerLoadIndex({ index: playingTrackIndex, play: true, progress });
       } else {
@@ -1277,29 +1287,18 @@ const effects = (dispatch) => ({
     const playingTrackList = rootState.sessionModel.playingTrackList;
     const playingRepeatAll = rootState.sessionModel.playingRepeatAll;
     const playingRepeatOnce = rootState.sessionModel.playingRepeatOnce;
+    const prebufferTrackCount = rootState.sessionModel.prebufferTrackCount ?? 2;
+    const optionGaplessPlayback = rootState.sessionModel.optionGaplessPlayback !== false;
+
+    playerX.setPrebufferTrackCount?.(prebufferTrackCount);
+    playerX.setGaplessEnabled?.(optionGaplessPlayback);
 
     if (playingTrackIndex == null || !playingTrackKeys || !playingTrackList) {
-      playerX.setNextTrack(null);
-      return;
-    }
-
-    let nextIndex = null;
-    if (playingRepeatOnce) {
-      nextIndex = playingTrackIndex;
-    } else if (playingTrackCount != null && playingTrackIndex < playingTrackCount - 1) {
-      nextIndex = playingTrackIndex + 1;
-    } else if (playingRepeatAll) {
-      nextIndex = 0;
-    }
-
-    if (nextIndex == null) {
-      playerX.setNextTrack(null);
-      return;
-    }
-
-    const nextTrack = playingTrackList[playingTrackKeys[nextIndex]];
-    if (!nextTrack?.src) {
-      playerX.setNextTrack(null);
+      if (playerX.setUpcomingTracks) {
+        playerX.setUpcomingTracks(null, []);
+      } else {
+        playerX.setNextTrack(null);
+      }
       return;
     }
 
@@ -1307,7 +1306,42 @@ const effects = (dispatch) => ({
     const serverBaseUrl = rootState.appModel.serverBaseUrl;
     const userToken = rootState.appModel.userToken;
     const sessionId = rootState.sessionModel.sessionId;
-    playerX.setNextTrack(withPlaybackSrc(nextTrack, currentService, serverBaseUrl, userToken, sessionId));
+
+    const resolveTrack = (idx) => {
+      const raw = playingTrackList[playingTrackKeys[idx]];
+      if (!raw?.src) return null;
+      return withPlaybackSrc(raw, currentService, serverBaseUrl, userToken, sessionId);
+    };
+
+    const currentTrack = resolveTrack(playingTrackIndex);
+    const total = playingTrackCount ?? playingTrackKeys.length;
+    const maxLookahead = Math.min(3, Math.max(1, Number(prebufferTrackCount) || 2));
+    const upcomingTracks = [];
+
+    if (playingRepeatOnce) {
+      if (currentTrack) upcomingTracks.push(currentTrack);
+    } else if (total > 0) {
+      const seenIndices = new Set();
+      for (let offset = 1; offset <= maxLookahead; offset++) {
+        let nextIdx = playingTrackIndex + offset;
+        if (nextIdx >= total) {
+          if (!playingRepeatAll) break;
+          nextIdx = nextIdx % total;
+        }
+        if (seenIndices.has(nextIdx)) break;
+        seenIndices.add(nextIdx);
+        const track = resolveTrack(nextIdx);
+        if (track) {
+          upcomingTracks.push(track);
+        }
+      }
+    }
+
+    if (playerX.setUpcomingTracks) {
+      playerX.setUpcomingTracks(currentTrack, upcomingTracks);
+    } else {
+      playerX.setNextTrack(upcomingTracks[0] ?? null);
+    }
   },
 
   async addAlbumToQueue(payload, rootState) {
