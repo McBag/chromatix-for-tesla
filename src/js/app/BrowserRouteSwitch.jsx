@@ -9,29 +9,36 @@ import { Redirect, Route, Switch } from 'react-router-dom';
 import { defaultRoutes, authRoutes } from 'js/_config/routes';
 import BrowserRouteValidate from 'js/app/BrowserRouteValidate';
 import { lazyWithPreload } from 'js/utils/lazyWithPreload';
+import { registerRoutePreloader } from 'js/utils/routePreload';
 import { Loading } from 'js/components';
+import AlbumArray from 'js/pages/AlbumArray';
 import ArtistArray from 'js/pages/ArtistArray';
 import ArtistDetail from 'js/pages/ArtistDetail';
+import FolderItems from 'js/pages/FolderItems';
 import Home from 'js/pages/Home';
+import PlaylistArray from 'js/pages/PlaylistArray';
+import RandomAlbums from 'js/pages/RandomAlbums';
+import RecentlyAdded from 'js/pages/RecentlyAdded';
 
-// Keep the default logged-out (Home), logged-in (ArtistArray), and core artist detail
-// (ArtistDetail, ~3 KB gzip) pages eager for immediate first paint without React 19's 300ms
-// Suspense throttle; lazy-load all other route pages so rarely-visited views don't bloat
-// the initial entry bundle.
+// Keep the default logged-out (Home), primary Library sidebar tabs (ArtistArray, AlbumArray,
+// RecentlyAdded, RandomAlbums, FolderItems, PlaylistArray), and core ArtistDetail eager for
+// immediate first paint without React 19's 300ms Suspense throttle (~4.5 KB gzip added);
+// lazy-load secondary/detail/browse/settings routes in cohesive chunks so the entry bundle
+// stays slim while preloading finishes in a handful of parallel requests.
 const pages = {
   Home,
-  LoginJelly: lazyWithPreload(() => import('js/pages/LoginJelly')),
+  LoginJelly: lazyWithPreload(() => import('js/pages/LoginJelly'), { priority: 'low' }),
 
-  UserArray: lazyWithPreload(() => import('js/pages/UserArray')),
-  ServerArray: lazyWithPreload(() => import('js/pages/ServerArray')),
-  LibraryArray: lazyWithPreload(() => import('js/pages/LibraryArray')),
+  UserArray: lazyWithPreload(() => import('js/pages/UserArray'), { priority: 'low' }),
+  ServerArray: lazyWithPreload(() => import('js/pages/ServerArray'), { priority: 'low' }),
+  LibraryArray: lazyWithPreload(() => import('js/pages/LibraryArray'), { priority: 'low' }),
 
   ArtistArray,
   ArtistDetail,
-  ArtistCollectionArray: lazyWithPreload(() => import('js/pages/ArtistCollectionArray')),
-  ArtistCollectionItems: lazyWithPreload(() => import('js/pages/ArtistCollectionItems')),
-  ArtistGenreArray: lazyWithPreload(() => import('js/pages/ArtistGenreArray')),
-  ArtistGenreItems: lazyWithPreload(() => import('js/pages/ArtistGenreItems')),
+  ArtistCollectionArray: lazyWithPreload(() => import('js/pages/ArtistCollectionArray'), { priority: 'high' }),
+  ArtistCollectionItems: lazyWithPreload(() => import('js/pages/ArtistCollectionItems'), { priority: 'high' }),
+  ArtistGenreArray: lazyWithPreload(() => import('js/pages/ArtistGenreArray'), { priority: 'high' }),
+  ArtistGenreItems: lazyWithPreload(() => import('js/pages/ArtistGenreItems'), { priority: 'high' }),
   ArtistMoodArray: lazyWithPreload(() => import('js/pages/ArtistMoodArray')),
   ArtistMoodItems: lazyWithPreload(() => import('js/pages/ArtistMoodItems')),
   ArtistStyleArray: lazyWithPreload(() => import('js/pages/ArtistStyleArray')),
@@ -42,14 +49,14 @@ const pages = {
   AlbumArtistArray: lazyWithPreload(() => import('js/pages/AlbumArtistArray')),
   AlbumArtistDetail: lazyWithPreload(() => import('js/pages/AlbumArtistDetail')),
 
-  AlbumArray: lazyWithPreload(() => import('js/pages/AlbumArray')),
-  AlbumDetail: lazyWithPreload(() => import('js/pages/AlbumDetail')),
-  RecentlyAdded: lazyWithPreload(() => import('js/pages/RecentlyAdded')),
-  RandomAlbums: lazyWithPreload(() => import('js/pages/RandomAlbums')),
-  AlbumCollectionArray: lazyWithPreload(() => import('js/pages/AlbumCollectionArray')),
-  AlbumCollectionItems: lazyWithPreload(() => import('js/pages/AlbumCollectionItems')),
-  AlbumGenreArray: lazyWithPreload(() => import('js/pages/AlbumGenreArray')),
-  AlbumGenreItems: lazyWithPreload(() => import('js/pages/AlbumGenreItems')),
+  AlbumArray,
+  AlbumDetail: lazyWithPreload(() => import('js/pages/AlbumDetail'), { priority: 'high' }),
+  RecentlyAdded,
+  RandomAlbums,
+  AlbumCollectionArray: lazyWithPreload(() => import('js/pages/AlbumCollectionArray'), { priority: 'high' }),
+  AlbumCollectionItems: lazyWithPreload(() => import('js/pages/AlbumCollectionItems'), { priority: 'high' }),
+  AlbumGenreArray: lazyWithPreload(() => import('js/pages/AlbumGenreArray'), { priority: 'high' }),
+  AlbumGenreItems: lazyWithPreload(() => import('js/pages/AlbumGenreItems'), { priority: 'high' }),
   AlbumMoodArray: lazyWithPreload(() => import('js/pages/AlbumMoodArray')),
   AlbumMoodItems: lazyWithPreload(() => import('js/pages/AlbumMoodItems')),
   AlbumStyleArray: lazyWithPreload(() => import('js/pages/AlbumStyleArray')),
@@ -57,12 +64,12 @@ const pages = {
   AlbumTagArray: lazyWithPreload(() => import('js/pages/AlbumTagArray')),
   AlbumTagItems: lazyWithPreload(() => import('js/pages/AlbumTagItems')),
 
-  FolderItems: lazyWithPreload(() => import('js/pages/FolderItems')),
+  FolderItems,
 
-  PlaylistArray: lazyWithPreload(() => import('js/pages/PlaylistArray')),
-  PlaylistDetail: lazyWithPreload(() => import('js/pages/PlaylistDetail')),
+  PlaylistArray,
+  PlaylistDetail: lazyWithPreload(() => import('js/pages/PlaylistDetail'), { priority: 'high' }),
 
-  Settings: lazyWithPreload(() => import('js/pages/Settings')),
+  Settings: lazyWithPreload(() => import('js/pages/Settings'), { priority: 'high' }),
   SettingsAbout: lazyWithPreload(() => import('js/pages/SettingsAbout')),
   SettingsAccounts: lazyWithPreload(() => import('js/pages/SettingsAccounts')),
   SettingsAppearance: lazyWithPreload(() => import('js/pages/SettingsAppearance')),
@@ -73,9 +80,16 @@ const pages = {
   SettingsPlayback: lazyWithPreload(() => import('js/pages/SettingsPlayback')),
   SettingsSidebar: lazyWithPreload(() => import('js/pages/SettingsSidebar')),
 
-  Error404Auth: lazyWithPreload(() => import('js/pages/Error404Auth')),
-  Error404Default: lazyWithPreload(() => import('js/pages/Error404Default')),
+  Error404Auth: lazyWithPreload(() => import('js/pages/Error404Auth'), { priority: 'low' }),
+  Error404Default: lazyWithPreload(() => import('js/pages/Error404Default'), { priority: 'low' }),
 };
+
+registerRoutePreloader((pageName) => {
+  const page = pages[pageName];
+  if (page && typeof page.preload === 'function') {
+    void page.preload().catch(() => {});
+  }
+});
 
 // ======================================================================
 // COMPONENT

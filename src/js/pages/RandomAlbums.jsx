@@ -21,7 +21,7 @@ const RandomAlbums = () => {
     colOptions,
     setViewAlbums,
     sortedAlbums: sourceAlbums,
-  } = useGetAlbumArray();
+  } = useGetAlbumArray({ skipSort: true });
 
   const shuffleKeyRef = useRef('');
   const shuffledRef = useRef(null);

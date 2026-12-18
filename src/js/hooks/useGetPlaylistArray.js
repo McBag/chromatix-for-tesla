@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useMemo } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
 import platformFeatures from 'js/_config/platformFeatures';
@@ -53,17 +53,19 @@ const useGetPlaylistArray = () => {
   const actualSortPlaylists = allowedSort[sortPlaylists] ? sortPlaylists : 'title';
   const actualOrderPlaylists = allowedSort[sortPlaylists] ? orderPlaylists : 'asc';
 
-  const allPlaylists = useSelector(({ appModel }) => appModel.allPlaylists)?.filter(
-    (playlist) => playlist.libraryId === currentLibraryId && !playlist.error404 && !playlist.isExtra
-  );
-  const sortedPlaylists = allPlaylists
-    ? sortList({
-        entries: allPlaylists,
-        options: actualSortPlaylists,
-        direction: actualOrderPlaylists,
-        ...sortOptions,
-      })
-    : null;
+  const rawPlaylists = useSelector(({ appModel }) => appModel.allPlaylists);
+  const sortedPlaylists = useMemo(() => {
+    if (!rawPlaylists) return null;
+    const filtered = rawPlaylists.filter(
+      (playlist) => playlist.libraryId === currentLibraryId && !playlist.error404 && !playlist.isExtra
+    );
+    return sortList({
+      entries: filtered,
+      options: actualSortPlaylists,
+      direction: actualOrderPlaylists,
+      ...sortOptions,
+    });
+  }, [rawPlaylists, currentLibraryId, actualSortPlaylists, actualOrderPlaylists, sortOptions]);
 
   const setViewPlaylists = (viewPlaylists) => {
     dispatch.sessionModel.setSessionState({

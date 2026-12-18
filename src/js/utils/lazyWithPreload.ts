@@ -7,8 +7,23 @@ import type { ComponentProps, ComponentType } from 'react';
 // are retried before React.lazy gives up.
 
 type Importer<T> = () => Promise<{ default: T }>;
+type PreloadPriority = 'high' | 'normal' | 'low';
 
-const loaders: Array<() => Promise<unknown>> = [];
+interface LazyWithPreloadOptions {
+  priority?: PreloadPriority;
+}
+
+export type PreloadableComponent<T extends ComponentType<any>> = ComponentType<ComponentProps<T>> & {
+  preload: () => Promise<{ default: T }>;
+};
+
+const PRIORITY_RANK: Record<PreloadPriority, number> = {
+  high: 0,
+  normal: 1,
+  low: 2,
+};
+
+const loaders: Array<{ load: () => Promise<unknown>; isLoaded: () => boolean; priority: PreloadPriority }> = [];
 
 const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -33,8 +48,9 @@ export const retryImport = async <T>(importer: Importer<T>, retries = 3, delayMs
  * mounted through React.lazy is never remounted when the preload finishes.
  */
 export const lazyWithPreload = <T extends ComponentType<any>>(
-  importer: Importer<T>
-): ComponentType<ComponentProps<T>> => {
+  importer: Importer<T>,
+  options: LazyWithPreloadOptions = {}
+): PreloadableComponent<T> => {
   let promise: Promise<{ default: T }> | null = null;
   let loaded: T | null = null;
   const load = (): Promise<{ default: T }> => {
@@ -52,35 +68,56 @@ export const lazyWithPreload = <T extends ComponentType<any>>(
     }
     return promise;
   };
-  loaders.push(load);
+  loaders.push({
+    load,
+    isLoaded: () => loaded !== null,
+    priority: options.priority ?? 'normal',
+  });
   const LazyComponent = lazy(load);
-  const Preloadable = (props: ComponentProps<T>) => {
+  const Preloadable = ((props: ComponentProps<T>) => {
     const [Loaded] = useState<T | null>(() => loaded);
     return Loaded ? createElement(Loaded, props) : createElement(LazyComponent, props);
-  };
+  }) as PreloadableComponent<T>;
+  Preloadable.preload = load;
   return Preloadable;
 };
 
-/** Fetch every registered lazy chunk one after another (errors are ignored). */
-export const preloadLazyComponents = async (): Promise<void> => {
-  for (const load of [...loaders]) {
-    try {
-      await load();
-    } catch {
-      // retried again when the component is actually rendered
+/**
+ * Fetch every registered lazy chunk in priority order with bounded concurrency
+ * (errors are ignored). Using bounded concurrency avoids multi-second sequential
+ * waterfalls on high-RTT links (e.g. LTE) while keeping bandwidth contention low.
+ */
+export const preloadLazyComponents = async (concurrency = 4): Promise<void> => {
+  const queue = [...loaders]
+    .filter((entry) => !entry.isLoaded())
+    .sort((a, b) => PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority]);
+  if (queue.length === 0) return;
+
+  let cursor = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, queue.length));
+  const runWorker = async (): Promise<void> => {
+    while (cursor < queue.length) {
+      const entry = queue[cursor++];
+      if (entry.isLoaded()) continue;
+      try {
+        await entry.load();
+      } catch {
+        // retried again when the component is actually rendered
+      }
     }
-  }
+  };
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
 };
 
 let preloadScheduled = false;
 
 /** Preload all lazy chunks once the app is idle after start-up. */
-export const schedulePreloadLazyComponents = (delayMs = 2500): void => {
+export const schedulePreloadLazyComponents = (delayMs = 1200): void => {
   if (preloadScheduled || typeof window === 'undefined') return;
   preloadScheduled = true;
   window.setTimeout(() => {
     const run = (): void => void preloadLazyComponents();
-    if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(run, { timeout: 3000 });
+    if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(run, { timeout: 2000 });
     else run();
   }, delayMs);
 };

@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useMemo } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
 import { sortList } from 'js/utils';
@@ -29,36 +29,43 @@ const useGetFolderItems = (folderId) => {
   const actualOrderFolders = allowedSort[sortFolders] ? orderFolders : 'asc';
 
   const libraryId = currentLibrary?.libraryId;
-  const allFolderItems = useSelector(({ appModel }) => appModel.allFolderItems);
-  const folderItems = allFolderItems ? allFolderItems[libraryId + '-' + folderId] : null;
-  const sortedFolders = folderItems
-    ? sortList({
-        entries: folderItems,
-        options: actualSortFolders,
-        direction: actualOrderFolders,
-        ...sortOptions,
-      })
-    : null;
+  const folderItems = useSelector(({ appModel }) => appModel.allFolderItems?.[libraryId + '-' + folderId] ?? null);
 
-  const sortedWithFoldersOnTop =
-    actualSortFolders === 'kind' || !optionFoldersOnTop || !sortedFolders
-      ? sortedFolders
-      : [...sortedFolders].sort((a, b) => {
-          if (a.kind === 'aaafolder' && b.kind !== 'aaafolder') return -1;
-          if (a.kind !== 'aaafolder' && b.kind === 'aaafolder') return 1;
-          return 0;
-        });
-
-  let sortedTrackNumber = 0;
-  sortedWithFoldersOnTop?.forEach((item) => {
-    if (item.kind === 'track') {
-      sortedTrackNumber++;
-      item.sortedTrackNumber = sortedTrackNumber;
+  const { sortedWithFoldersOnTop, folderOrder } = useMemo(() => {
+    if (!folderItems) {
+      return { sortedWithFoldersOnTop: null, folderOrder: undefined };
     }
-  });
+    const sorted = sortList({
+      entries: folderItems,
+      options: actualSortFolders,
+      direction: actualOrderFolders,
+      ...sortOptions,
+    });
 
-  const tracksOnly = sortedFolders?.filter((entry) => entry.kind === 'track');
-  const folderOrder = tracksOnly?.map((entry) => entry.trackSortOrder);
+    const ordered =
+      actualSortFolders === 'kind' || !optionFoldersOnTop
+        ? sorted
+        : [...sorted].sort((a, b) => {
+            if (a.kind === 'aaafolder' && b.kind !== 'aaafolder') return -1;
+            if (a.kind !== 'aaafolder' && b.kind === 'aaafolder') return 1;
+            return 0;
+          });
+
+    let sortedTrackNumber = 0;
+    const withNumbers = ordered.map((item) => {
+      if (item.kind === 'track') {
+        sortedTrackNumber++;
+        return { ...item, sortedTrackNumber };
+      }
+      return item;
+    });
+
+    const tracksOnly = sorted.filter((entry) => entry.kind === 'track');
+    return {
+      sortedWithFoldersOnTop: withNumbers,
+      folderOrder: tracksOnly.map((entry) => entry.trackSortOrder),
+    };
+  }, [folderItems, actualSortFolders, actualOrderFolders, optionFoldersOnTop, sortOptions]);
 
   const setViewFolders = (viewFolders) => {
     dispatch.sessionModel.setSessionState({

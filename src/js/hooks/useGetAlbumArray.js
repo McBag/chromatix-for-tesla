@@ -1,12 +1,13 @@
-import { useEffect } from 'react';
+import { useEffect, useMemo } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
 import platformFeatures from 'js/_config/platformFeatures';
 import { sortList } from 'js/utils';
 import * as bridge from 'js/services/bridge';
+import { preloadRoutePage } from 'js/utils/routePreload';
 import useSortOptions from './useSortOptions';
 
-const useGetAlbumArray = () => {
+const useGetAlbumArray = ({ skipSort = false } = {}) => {
   const dispatch = useDispatch();
 
   const currentService = useSelector(({ appModel }) => appModel.currentService);
@@ -54,18 +55,22 @@ const useGetAlbumArray = () => {
   const actualOrderAlbums = allowedSort[sortAlbums] ? orderAlbums : 'asc';
 
   const haveGotAllAlbums = useSelector(({ appModel }) => appModel.haveGotAllAlbums);
-  const allAlbums = useSelector(({ appModel }) => appModel.allAlbums)?.filter(
-    (album) => album.libraryId === currentLibraryId && !album.error404 && !album.isExtra
-  );
-  const sortedAlbums =
-    haveGotAllAlbums && allAlbums
-      ? sortList({
-          entries: allAlbums,
-          options: actualSortAlbums,
-          direction: actualOrderAlbums,
-          ...sortOptions,
-        })
-      : null;
+  const rawAlbums = useSelector(({ appModel }) => appModel.allAlbums);
+  const filteredAlbums = useMemo(() => {
+    if (!haveGotAllAlbums || !rawAlbums) return null;
+    return rawAlbums.filter((album) => album.libraryId === currentLibraryId && !album.error404 && !album.isExtra);
+  }, [haveGotAllAlbums, rawAlbums, currentLibraryId]);
+
+  const sortedAlbums = useMemo(() => {
+    if (!filteredAlbums) return null;
+    if (skipSort) return filteredAlbums;
+    return sortList({
+      entries: filteredAlbums,
+      options: actualSortAlbums,
+      direction: actualOrderAlbums,
+      ...sortOptions,
+    });
+  }, [filteredAlbums, skipSort, actualSortAlbums, actualOrderAlbums, sortOptions]);
 
   const setViewAlbums = (viewAlbums) => {
     dispatch.sessionModel.setSessionState({
@@ -94,6 +99,7 @@ const useGetAlbumArray = () => {
   };
 
   useEffect(() => {
+    preloadRoutePage('AlbumDetail');
     bridge.getAllAlbums();
   }, []);
 

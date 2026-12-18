@@ -9,6 +9,7 @@ import { NavLink } from 'react-router-dom';
 import clsx from 'clsx';
 
 import { ArtworkImage, ContextMenuPlaylists, Icon } from 'js/components';
+import { preloadRoutePage } from 'js/utils/routePreload';
 import { useGetGlobalData, useKeyControl, useNavigationHistory } from 'js/hooks';
 import * as bridge from 'js/services/bridge';
 import platformFeatures from 'js/_config/platformFeatures';
@@ -18,6 +19,41 @@ import style from './SideBar.module.scss';
 // ======================================================================
 // COMPONENT
 // ======================================================================
+
+const makePrefetchHandlers = (prefetch) => ({
+  onPointerEnter: prefetch,
+  onPointerDown: prefetch,
+  onFocus: prefetch,
+});
+
+const prefetchArtists = () => {
+  bridge.getAllArtists();
+};
+const prefetchAlbumArtists = () => {
+  preloadRoutePage('AlbumArtistArray');
+  bridge.getAllAlbumArtists();
+};
+const prefetchAlbums = () => {
+  bridge.getAllAlbums();
+};
+const prefetchFolders = () => {
+  bridge.getFolderItems('root');
+};
+const prefetchPlaylists = () => {
+  bridge.getAllPlaylists();
+};
+const prefetchArtistCollections = () => {
+  preloadRoutePage('ArtistCollectionArray');
+  bridge.getAllCollections();
+};
+const prefetchAlbumCollections = () => {
+  preloadRoutePage('AlbumCollectionArray');
+  bridge.getAllCollections();
+};
+const prefetchTag = (pageName, typeKey) => () => {
+  preloadRoutePage(pageName);
+  bridge.getAllTags(typeKey);
+};
 
 const SideBar = memo(() => {
   const dispatch = useDispatch();
@@ -108,6 +144,7 @@ const SideBar = memo(() => {
                     activeClassName={style.linkActive}
                     to={`/libraries/${currentLibraryId}/artists`}
                     draggable="false"
+                    {...makePrefetchHandlers(prefetchArtists)}
                   >
                     {menuShowIcons && (
                       <span className={style.icon}>
@@ -123,6 +160,7 @@ const SideBar = memo(() => {
                     activeClassName={style.linkActive}
                     to={`/libraries/${currentLibraryId}/album-artists`}
                     draggable="false"
+                    {...makePrefetchHandlers(prefetchAlbumArtists)}
                   >
                     {menuShowIcons && (
                       <span className={style.icon}>
@@ -138,6 +176,7 @@ const SideBar = memo(() => {
                     activeClassName={style.linkActive}
                     to={`/libraries/${currentLibraryId}/albums`}
                     draggable="false"
+                    {...makePrefetchHandlers(prefetchAlbums)}
                   >
                     {menuShowIcons && (
                       <span className={style.icon}>
@@ -153,6 +192,7 @@ const SideBar = memo(() => {
                     activeClassName={style.linkActive}
                     to={`/libraries/${currentLibraryId}/recently-added`}
                     draggable="false"
+                    {...makePrefetchHandlers(prefetchAlbums)}
                   >
                     {menuShowIcons && (
                       <span className={style.icon}>
@@ -168,6 +208,7 @@ const SideBar = memo(() => {
                     activeClassName={style.linkActive}
                     to={`/libraries/${currentLibraryId}/random-albums`}
                     draggable="false"
+                    {...makePrefetchHandlers(prefetchAlbums)}
                   >
                     {menuShowIcons && (
                       <span className={style.icon}>
@@ -183,6 +224,7 @@ const SideBar = memo(() => {
                     activeClassName={style.linkActive}
                     to={`/libraries/${currentLibraryId}/folders`}
                     draggable="false"
+                    {...makePrefetchHandlers(prefetchFolders)}
                   >
                     {menuShowIcons && (
                       <span className={style.icon}>
@@ -199,6 +241,7 @@ const SideBar = memo(() => {
                     to={`/libraries/${currentLibraryId}/playlists`}
                     exact={menuOpenPlaylists}
                     draggable="false"
+                    {...makePrefetchHandlers(prefetchPlaylists)}
                   >
                     {menuShowIcons && (
                       <span className={style.icon}>
@@ -241,6 +284,7 @@ const SideBar = memo(() => {
                     activeClassName={style.linkActive}
                     to={`/libraries/${currentLibraryId}/artist-collections`}
                     draggable="false"
+                    {...makePrefetchHandlers(prefetchArtistCollections)}
                   >
                     {menuShowIcons && (
                       <span className={style.icon}>
@@ -256,6 +300,7 @@ const SideBar = memo(() => {
                     activeClassName={style.linkActive}
                     to={`/libraries/${currentLibraryId}/album-collections`}
                     draggable="false"
+                    {...makePrefetchHandlers(prefetchAlbumCollections)}
                   >
                     {menuShowIcons && (
                       <span className={style.icon}>
@@ -271,6 +316,7 @@ const SideBar = memo(() => {
                     activeClassName={style.linkActive}
                     to={`/libraries/${currentLibraryId}/artist-genres`}
                     draggable="false"
+                    {...makePrefetchHandlers(prefetchTag('ArtistGenreArray', 'ArtistGenres'))}
                   >
                     {menuShowIcons && (
                       <span className={style.icon}>
@@ -286,6 +332,7 @@ const SideBar = memo(() => {
                     activeClassName={style.linkActive}
                     to={`/libraries/${currentLibraryId}/album-genres`}
                     draggable="false"
+                    {...makePrefetchHandlers(prefetchTag('AlbumGenreArray', 'AlbumGenres'))}
                   >
                     {menuShowIcons && (
                       <span className={style.icon}>
@@ -301,6 +348,7 @@ const SideBar = memo(() => {
                     activeClassName={style.linkActive}
                     to={`/libraries/${currentLibraryId}/artist-moods`}
                     draggable="false"
+                    {...makePrefetchHandlers(prefetchTag('ArtistMoodArray', 'ArtistMoods'))}
                   >
                     {menuShowIcons && (
                       <span className={style.icon}>
@@ -316,6 +364,7 @@ const SideBar = memo(() => {
                     activeClassName={style.linkActive}
                     to={`/libraries/${currentLibraryId}/album-moods`}
                     draggable="false"
+                    {...makePrefetchHandlers(prefetchTag('AlbumMoodArray', 'AlbumMoods'))}
                   >
                     {menuShowIcons && (
                       <span className={style.icon}>
@@ -331,6 +380,7 @@ const SideBar = memo(() => {
                     activeClassName={style.linkActive}
                     to={`/libraries/${currentLibraryId}/artist-styles`}
                     draggable="false"
+                    {...makePrefetchHandlers(prefetchTag('ArtistStyleArray', 'ArtistStyles'))}
                   >
                     {menuShowIcons && (
                       <span className={style.icon}>
@@ -346,6 +396,7 @@ const SideBar = memo(() => {
                     activeClassName={style.linkActive}
                     to={`/libraries/${currentLibraryId}/album-styles`}
                     draggable="false"
+                    {...makePrefetchHandlers(prefetchTag('AlbumStyleArray', 'AlbumStyles'))}
                   >
                     {menuShowIcons && (
                       <span className={style.icon}>
@@ -361,6 +412,7 @@ const SideBar = memo(() => {
                     activeClassName={style.linkActive}
                     to={`/libraries/${currentLibraryId}/artist-tags`}
                     draggable="false"
+                    {...makePrefetchHandlers(prefetchTag('ArtistTagArray', 'ArtistTags'))}
                   >
                     {menuShowIcons && (
                       <span className={style.icon}>
@@ -376,6 +428,7 @@ const SideBar = memo(() => {
                     activeClassName={style.linkActive}
                     to={`/libraries/${currentLibraryId}/album-tags`}
                     draggable="false"
+                    {...makePrefetchHandlers(prefetchTag('AlbumTagArray', 'AlbumTags'))}
                   >
                     {menuShowIcons && (
                       <span className={style.icon}>
@@ -438,11 +491,23 @@ const SideBar = memo(() => {
 });
 
 const SidebarPlaylistLink = ({ playlist, menuShowIcons }) => {
+  const handlePrefetch = () => {
+    preloadRoutePage('PlaylistDetail');
+    if (playlist.libraryId && playlist.playlistId) {
+      bridge.getPlaylistTracks(playlist.libraryId, playlist.playlistId);
+    }
+  };
   return (
     <ContextMenuPlaylists
       playlist={{ playlistId: playlist.playlistId, playlistTitle: playlist.title, link: playlist.link }}
     >
-      <NavLink className={style.link} activeClassName={style.linkActive} to={playlist.link} draggable="false">
+      <NavLink
+        className={style.link}
+        activeClassName={style.linkActive}
+        to={playlist.link}
+        draggable="false"
+        {...makePrefetchHandlers(handlePrefetch)}
+      >
         {menuShowIcons && (
           <span className={style.icon}>
             <Icon icon="PlaylistIcon" cover stroke />
@@ -507,7 +572,7 @@ const SearchField = () => {
   useEffect(() => {
     const handler = setTimeout(() => {
       setDebouncedSearchValue(searchValue);
-    }, 300);
+    }, 180);
 
     return () => {
       clearTimeout(handler);

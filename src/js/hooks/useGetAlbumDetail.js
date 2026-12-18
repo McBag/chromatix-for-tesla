@@ -38,8 +38,7 @@ const useGetAlbumDetail = ({ libraryId, albumId }) => {
 
   const albumInfo = useSelector(({ appModel }) => findCachedAlbum(appModel, albumId));
 
-  const allAlbumTracks = useSelector(({ appModel }) => appModel.allAlbumTracks);
-  const albumTracks = allAlbumTracks[libraryId + '-' + albumId];
+  const albumTracks = useSelector(({ appModel }) => appModel.allAlbumTracks[libraryId + '-' + albumId]);
 
   const albumThumb = albumInfo?.thumbSm;
   const albumThumbMedium = albumInfo?.thumbMd;
@@ -54,7 +53,10 @@ const useGetAlbumDetail = ({ libraryId, albumId }) => {
     );
   }, [albumTracks]);
   const albumTrackCount = albumTracks?.length;
-  const albumDurationMillisecs = albumTracks?.reduce((acc, track) => acc + track.duration, 0);
+  const albumDurationMillisecs = useMemo(
+    () => albumTracks?.reduce((acc, track) => acc + track.duration, 0),
+    [albumTracks]
+  );
   const albumDurationString = durationToStringLong(albumDurationMillisecs);
   const albumRating = albumInfo?.userRating;
   const albumIsFavourite = albumInfo?.isFavourite;
@@ -84,8 +86,7 @@ const useGetAlbumDetail = ({ libraryId, albumId }) => {
       ...entry,
       originalIndex: index,
     }));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [allAlbumTracks, albumTracks, actualAlbumSortString, sortOptions]);
+  }, [albumTracks, actualAlbumSortString, sortOptions]);
 
   const albumOrder = useMemo(() => {
     return sortedAlbumTracks?.map((entry) => entry.originalIndex);

@@ -9,6 +9,7 @@ import { DropdownMenu as RadixMenu } from 'js/components/MenuPrimitives/MenuPrim
 import clsx from 'clsx';
 
 import { Icon } from 'js/components';
+import { preloadRoutePage } from 'js/utils/routePreload';
 
 import style from './UserMenu.module.scss';
 
@@ -166,7 +167,14 @@ const UserMenu = ({ variant = 'default', withoutLibrary = false }) => {
               <RadixMenu.Group className={style.group}>
                 {hasSelectedLibrary && allServers && (
                   <RadixMenu.Item asChild>
-                    <NavLink className={style.button} to={'/settings'} draggable="false">
+                    <NavLink
+                      className={style.button}
+                      to={'/settings'}
+                      draggable="false"
+                      onPointerEnter={() => preloadRoutePage('Settings')}
+                      onPointerDown={() => preloadRoutePage('Settings')}
+                      onFocus={() => preloadRoutePage('Settings')}
+                    >
                       <span className={style.iconBefore}>
                         <Icon icon="CogIcon" cover stroke />
                       </span>

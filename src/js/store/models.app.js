@@ -9,7 +9,7 @@ import { sameEntityId } from 'js/utils';
 // OPTIONS
 // ======================================================================
 
-const maxDataLength = 5;
+const maxCacheLength = 25;
 const maxArtistCacheLength = 25;
 
 const shallowEqualObject = (a, b) => {
@@ -230,19 +230,15 @@ const reducers = {
 const effects = (dispatch) => {
   // Helper function for storing tag items
   function createStoreTagItemsEffect(stateKey) {
+    const idKey = stateKey.includes('Artist') ? 'artistId' : 'albumId';
     return function (payload, rootState) {
       console.log(`%c--- store${stateKey} ---`, 'color:#07a098');
       const { libraryId, tagId, tagItems } = payload;
-      const allItems = { ...rootState.appModel[stateKey] };
-
-      // limit recent entries
-      const keys = Object.keys(allItems);
-      if (keys.length >= maxDataLength) {
-        delete allItems[keys[0]];
+      const key = libraryId + '-' + tagId;
+      if (sameEntryList(rootState.appModel[stateKey][key], tagItems, idKey)) {
+        return;
       }
-
-      // add the new entry and save
-      allItems[libraryId + '-' + tagId] = tagItems;
+      const allItems = putLruEntry(rootState.appModel[stateKey], key, tagItems, maxCacheLength);
       dispatch.appModel.setAppState({
         [stateKey]: allItems,
       });
@@ -790,21 +786,24 @@ const effects = (dispatch) => {
 
     storeAlbumDetails(payload, rootState) {
       console.log('%c--- storeAlbumDetails ---', 'color:#07a098');
-      const allAlbums = [...(rootState.appModel.allAlbums || [])];
-      const albumIndex = allAlbums.findIndex((album) => album.albumId === payload.albumId);
-      if (albumIndex === -1) {
-        // // limit recent entries
-        // if (allAlbums.length >= maxDataLength) {
-        //   allAlbums.shift();
-        // }
-        // add the new entry and save
-        payload.isExtra = true;
-        allAlbums.push(payload);
-      } else {
-        if (allAlbums[albumIndex].isExtra) {
-          payload.isExtra = true;
+      const prevAlbums = rootState.appModel.allAlbums || [];
+      const albumIndex = prevAlbums.findIndex((album) => sameEntityId(album.albumId, payload.albumId));
+      const nextPayload = { ...payload };
+      if (albumIndex !== -1) {
+        if (prevAlbums[albumIndex].isExtra) {
+          nextPayload.isExtra = true;
         }
-        allAlbums[albumIndex] = payload;
+        if (shallowEqualObject(prevAlbums[albumIndex], nextPayload)) {
+          return;
+        }
+      } else {
+        nextPayload.isExtra = true;
+      }
+      const allAlbums = [...prevAlbums];
+      if (albumIndex === -1) {
+        allAlbums.push(nextPayload);
+      } else {
+        allAlbums[albumIndex] = nextPayload;
       }
       dispatch.appModel.setAppState({
         allAlbums,
@@ -834,14 +833,11 @@ const effects = (dispatch) => {
     storeAlbumTracks(payload, rootState) {
       console.log('%c--- storeAlbumTracks ---', 'color:#07a098');
       const { libraryId, albumId, albumTracks } = payload;
-      const allAlbumTracks = { ...rootState.appModel.allAlbumTracks };
-      // limit recent entries
-      const keys = Object.keys(allAlbumTracks);
-      if (keys.length >= maxDataLength) {
-        delete allAlbumTracks[keys[0]];
+      const key = libraryId + '-' + albumId;
+      if (sameEntryList(rootState.appModel.allAlbumTracks[key], albumTracks, 'trackId')) {
+        return;
       }
-      // add the new entry and save
-      allAlbumTracks[libraryId + '-' + albumId] = albumTracks;
+      const allAlbumTracks = putLruEntry(rootState.appModel.allAlbumTracks, key, albumTracks, maxCacheLength);
       dispatch.appModel.setAppState({
         allAlbumTracks,
       });
@@ -990,14 +986,11 @@ const effects = (dispatch) => {
     storeFolderItems(payload, rootState) {
       console.log('%c--- storeFolderItems ---', 'color:#07a098');
       const { libraryId, folderId, folderItems } = payload;
-      const allFolderItems = { ...rootState.appModel.allFolderItems };
-      // limit recent entries
-      const keys = Object.keys(allFolderItems);
-      if (keys.length >= maxDataLength) {
-        delete allFolderItems[keys[0]];
+      const key = libraryId + '-' + folderId;
+      if (sameEntryList(rootState.appModel.allFolderItems[key], folderItems, 'title')) {
+        return;
       }
-      // add the new entry and save
-      allFolderItems[libraryId + '-' + folderId] = folderItems;
+      const allFolderItems = putLruEntry(rootState.appModel.allFolderItems, key, folderItems, maxCacheLength);
       dispatch.appModel.setAppState({
         allFolderItems,
       });
@@ -1039,28 +1032,34 @@ const effects = (dispatch) => {
 
     storePlaylistDetails(payload, rootState) {
       console.log('%c--- storePlaylistDetails ---', 'color:#07a098');
-      const allPlaylists = [...(rootState.appModel.allPlaylists || [])];
-      const playlistIndex = allPlaylists.findIndex((playlist) => playlist.playlistId === payload.playlistId);
+      const prevPlaylists = rootState.appModel.allPlaylists || [];
+      const playlistIndex = prevPlaylists.findIndex((playlist) =>
+        sameEntityId(playlist.playlistId, payload.playlistId)
+      );
+      let nextPayload = { ...payload };
       if (playlistIndex === -1) {
-        // // limit recent entries
-        // if (allPlaylists.length >= maxDataLength) {
-        //   allPlaylists.shift();
-        // }
-        // add the new entry and save
-        payload.isExtra = true;
-        allPlaylists.push(payload);
+        nextPayload.isExtra = true;
       } else {
-        const existingPlaylist = allPlaylists[playlistIndex];
+        const existingPlaylist = prevPlaylists[playlistIndex];
         if (existingPlaylist.isExtra) {
-          payload.isExtra = true;
+          nextPayload.isExtra = true;
         }
         // Plex's single-playlist endpoint doesn't return userRating/lastPlayed - keep
         // whatever was already known (e.g. from the playlist list or a recent rating edit)
-        allPlaylists[playlistIndex] = {
-          ...payload,
+        nextPayload = {
+          ...nextPayload,
           userRating: payload.userRating ?? existingPlaylist.userRating,
           lastPlayed: payload.lastPlayed ?? existingPlaylist.lastPlayed,
         };
+        if (shallowEqualObject(existingPlaylist, nextPayload)) {
+          return;
+        }
+      }
+      const allPlaylists = [...prevPlaylists];
+      if (playlistIndex === -1) {
+        allPlaylists.push(nextPayload);
+      } else {
+        allPlaylists[playlistIndex] = nextPayload;
       }
       dispatch.appModel.setAppState({
         allPlaylists,
@@ -1070,14 +1069,11 @@ const effects = (dispatch) => {
     storePlaylistTracks(payload, rootState) {
       console.log('%c--- storePlaylistTracks ---', 'color:#07a098');
       const { libraryId, playlistId, playlistTracks } = payload;
-      const allPlaylistTracks = { ...rootState.appModel.allPlaylistTracks };
-      // limit recent entries
-      const keys = Object.keys(allPlaylistTracks);
-      if (keys.length >= maxDataLength) {
-        delete allPlaylistTracks[keys[0]];
+      const key = libraryId + '-' + playlistId;
+      if (sameEntryList(rootState.appModel.allPlaylistTracks[key], playlistTracks, 'trackId')) {
+        return;
       }
-      // add the new entry and save
-      allPlaylistTracks[libraryId + '-' + playlistId] = playlistTracks;
+      const allPlaylistTracks = putLruEntry(rootState.appModel.allPlaylistTracks, key, playlistTracks, maxCacheLength);
       dispatch.appModel.setAppState({
         allPlaylistTracks,
       });
@@ -1174,14 +1170,16 @@ const effects = (dispatch) => {
     storeArtistCollectionItems(payload, rootState) {
       console.log('%c--- storeArtistCollectionItems ---', 'color:#07a098');
       const { libraryId, collectionId, collectionItems } = payload;
-      const allArtistCollectionItems = { ...rootState.appModel.allArtistCollectionItems };
-      // limit recent entries
-      const keys = Object.keys(allArtistCollectionItems);
-      if (keys.length >= maxDataLength) {
-        delete allArtistCollectionItems[keys[0]];
+      const key = libraryId + '-' + collectionId;
+      if (sameEntryList(rootState.appModel.allArtistCollectionItems[key], collectionItems, 'artistId')) {
+        return;
       }
-      // add the new entry and save
-      allArtistCollectionItems[libraryId + '-' + collectionId] = collectionItems;
+      const allArtistCollectionItems = putLruEntry(
+        rootState.appModel.allArtistCollectionItems,
+        key,
+        collectionItems,
+        maxCacheLength
+      );
       dispatch.appModel.setAppState({
         allArtistCollectionItems,
       });
@@ -1211,14 +1209,16 @@ const effects = (dispatch) => {
     storeAlbumCollectionItems(payload, rootState) {
       console.log('%c--- storeAlbumCollectionItems ---', 'color:#07a098');
       const { libraryId, collectionId, collectionItems } = payload;
-      const allAlbumCollectionItems = { ...rootState.appModel.allAlbumCollectionItems };
-      // limit recent entries
-      const keys = Object.keys(allAlbumCollectionItems);
-      if (keys.length >= maxDataLength) {
-        delete allAlbumCollectionItems[keys[0]];
+      const key = libraryId + '-' + collectionId;
+      if (sameEntryList(rootState.appModel.allAlbumCollectionItems[key], collectionItems, 'albumId')) {
+        return;
       }
-      // add the new entry and save
-      allAlbumCollectionItems[libraryId + '-' + collectionId] = collectionItems;
+      const allAlbumCollectionItems = putLruEntry(
+        rootState.appModel.allAlbumCollectionItems,
+        key,
+        collectionItems,
+        maxCacheLength
+      );
       dispatch.appModel.setAppState({
         allAlbumCollectionItems,
       });

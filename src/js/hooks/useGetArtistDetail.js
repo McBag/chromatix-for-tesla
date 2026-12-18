@@ -5,6 +5,7 @@ import platformFeatures from 'js/_config/platformFeatures';
 import { startArtistLoadTiming } from 'js/debug/artistTiming';
 import { findCachedArtist, sortList } from 'js/utils';
 import * as bridge from 'js/services/bridge';
+import { preloadRoutePage } from 'js/utils/routePreload';
 import useSortOptions from './useSortOptions';
 
 /**
@@ -302,8 +303,9 @@ const useGetArtistDetail = ({ variant, libraryId, artistId }) => {
   ]);
 
   // Fetch critical artist metadata (skipped by bridge when already fresh) + primary albums
-  // and non-blocking related hubs in parallel.
+  // and non-blocking related hubs in parallel, and warm AlbumDetail chunk.
   useEffect(() => {
+    preloadRoutePage('AlbumDetail');
     if (variant === 'Artists') {
       bridge.getArtistDetails(libraryId, artistId);
     } else if (variant === 'AlbumArtists') {

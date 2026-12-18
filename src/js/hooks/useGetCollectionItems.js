@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useMemo } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
 import platformFeatures from 'js/_config/platformFeatures';
@@ -95,20 +95,20 @@ const useGetCollectionItems = ({
   const actualSortCollectionItems = allowedSort[sortCollectionItems] ? sortCollectionItems : 'title';
   const actualOrderCollectionItems = allowedSort[sortCollectionItems] ? orderCollectionItems : 'asc';
 
-  const allCollections = useSelector(({ appModel }) => appModel[`all${collectionKey}`]);
-  const collectionInfo = allCollections?.find((collection) => collection[collectionFilter] === collectionId);
+  const collectionInfo = useSelector(({ appModel }) =>
+    appModel[`all${collectionKey}`]?.find((collection) => collection[collectionFilter] === collectionId)
+  );
+  const collectionInfoItems = useSelector(({ appModel }) => appModel[`all${itemsKey}`][libraryId + '-' + collectionId]);
 
-  const allCollectionItems = useSelector(({ appModel }) => appModel[`all${itemsKey}`]);
-  const collectionInfoItems = allCollectionItems[libraryId + '-' + collectionId];
-
-  const sortedCollectionItems = collectionInfoItems
-    ? sortList({
-        entries: collectionInfoItems,
-        options: actualSortCollectionItems,
-        direction: actualOrderCollectionItems,
-        ...sortOptions,
-      })
-    : null;
+  const sortedCollectionItems = useMemo(() => {
+    if (!collectionInfoItems) return null;
+    return sortList({
+      entries: collectionInfoItems,
+      options: actualSortCollectionItems,
+      direction: actualOrderCollectionItems,
+      ...sortOptions,
+    });
+  }, [collectionInfoItems, actualSortCollectionItems, actualOrderCollectionItems, sortOptions]);
 
   const collectionThumb = collectionInfo?.thumbSm;
   const collectionThumbMedium = collectionInfo?.thumbMd;

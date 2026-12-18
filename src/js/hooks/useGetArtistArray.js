@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useMemo } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
 import platformFeatures from 'js/_config/platformFeatures';
@@ -47,18 +47,19 @@ const useGetArtistArray = ({ variant }) => {
   const actualOrderArtists = allowedSort[sortArtists] ? orderArtists : 'asc';
 
   const haveGotAllArtists = useSelector(({ appModel }) => appModel[`haveGotAll${variant}`]);
-  const allArtists = useSelector(({ appModel }) => appModel[`all${variant}`])?.filter(
-    (artist) => artist.libraryId === currentLibraryId && !artist.error404 && !artist.isExtra
-  );
-  const sortedArtists =
-    haveGotAllArtists && allArtists
-      ? sortList({
-          entries: allArtists,
-          options: actualSortArtists,
-          direction: actualOrderArtists,
-          ...sortOptions,
-        })
-      : null;
+  const rawArtists = useSelector(({ appModel }) => appModel[`all${variant}`]);
+  const sortedArtists = useMemo(() => {
+    if (!haveGotAllArtists || !rawArtists) return null;
+    const filtered = rawArtists.filter(
+      (artist) => artist.libraryId === currentLibraryId && !artist.error404 && !artist.isExtra
+    );
+    return sortList({
+      entries: filtered,
+      options: actualSortArtists,
+      direction: actualOrderArtists,
+      ...sortOptions,
+    });
+  }, [haveGotAllArtists, rawArtists, currentLibraryId, actualSortArtists, actualOrderArtists, sortOptions]);
 
   const setViewArtists = (viewArtists) => {
     dispatch.sessionModel.setSessionState({

@@ -20,6 +20,8 @@ import {
   StarRating,
 } from 'js/components';
 import { useScrollToTrack, useScrollToVirtualTrack, useWindowSize } from 'js/hooks';
+import * as bridge from 'js/services/bridge';
+import { preloadRoutePage } from 'js/utils/routePreload';
 import { durationToStringMed, formatReleaseYear } from 'js/utils';
 import platformFeatures from 'js/_config/platformFeatures';
 
@@ -31,7 +33,7 @@ import style from './ViewGrid.module.scss';
 
 const isLocal = import.meta.env.VITE_ENV === 'local';
 
-const virtualThreshold = !isLocal ? 200 : 20;
+const virtualThreshold = !isLocal ? 36 : 20;
 
 // ======================================================================
 // COMPONENT
@@ -741,6 +743,35 @@ const ListEntry = React.memo(
       [entryLink, history]
     );
 
+    // Start chunk + data fetch on pointer-down (60-120ms before click completes) without spamming on hover
+    const handleCardPointerDown = useCallback(() => {
+      if (!currentLibraryId) return;
+      if ((variant === 'albums' || variant === 'artistAlbums') && albumId) {
+        preloadRoutePage('AlbumDetail');
+        bridge.getAlbumTracks(currentLibraryId, albumId);
+      } else if (variant === 'playlists' && playlistId) {
+        preloadRoutePage('PlaylistDetail');
+        bridge.getPlaylistTracks(currentLibraryId, playlistId);
+      } else if (variant === 'artists' && artistId) {
+        bridge.getArtistDetails(currentLibraryId, artistId);
+        bridge.getAllArtistAlbums(currentLibraryId, artistId);
+      } else if (variant === 'collections' && collectionId && (type === 'artist' || type === 'album')) {
+        const typeKey = type === 'artist' ? 'Artist' : 'Album';
+        preloadRoutePage(`${typeKey}CollectionItems`);
+        bridge.getCollectionItems(currentLibraryId, collectionId, typeKey);
+      } else if (variant === 'folders' && entryLink?.includes('/folders/')) {
+        const targetFolderId = entryLink.split('/folders/')[1];
+        if (targetFolderId) bridge.getFolderItems(targetFolderId);
+      } else if (TAG_PREFETCH_MAP[variant] && entryLink) {
+        const tagId = entryLink.split('/').pop();
+        if (tagId) {
+          const [pageName, itemsKey] = TAG_PREFETCH_MAP[variant];
+          preloadRoutePage(pageName);
+          bridge.getTagItems(currentLibraryId, tagId, itemsKey);
+        }
+      }
+    }, [variant, currentLibraryId, albumId, playlistId, artistId, collectionId, type, entryLink]);
+
     const handleQueue = useCallback(
       (event) => {
         event.stopPropagation();
@@ -823,6 +854,7 @@ const ListEntry = React.memo(
           [style.cardArtistAlbums]: variant === 'artistAlbums',
         })}
         onClick={handleCardClick}
+        onPointerDown={handleCardPointerDown}
         onDoubleClick={handleCardDoubleClick}
         onKeyDown={handleKeyDown}
         tabIndex={0}
@@ -999,6 +1031,17 @@ const ListEntry = React.memo(
 // ======================================================================
 // HELPERS
 // ======================================================================
+
+const TAG_PREFETCH_MAP = {
+  artistGenres: ['ArtistGenreItems', 'ArtistGenreItems'],
+  albumGenres: ['AlbumGenreItems', 'AlbumGenreItems'],
+  artistMoods: ['ArtistMoodItems', 'ArtistMoodItems'],
+  albumMoods: ['AlbumMoodItems', 'AlbumMoodItems'],
+  artistStyles: ['ArtistStyleItems', 'ArtistStyleItems'],
+  albumStyles: ['AlbumStyleItems', 'AlbumStyleItems'],
+  artistTags: ['ArtistTagItems', 'ArtistTagItems'],
+  albumTags: ['AlbumTagItems', 'AlbumTagItems'],
+};
 
 const getEntryKey = (entry, fallback) => {
   const entryKey =

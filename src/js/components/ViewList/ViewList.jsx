@@ -29,9 +29,7 @@ import style from './ViewList.module.scss';
 // OPTIONS
 // ======================================================================
 
-const isLocal = import.meta.env.VITE_ENV === 'local';
-
-const virtualThreshold = !isLocal ? 200 : 50;
+const virtualThreshold = 36;
 
 // ======================================================================
 // COMPONENT
@@ -644,12 +642,7 @@ const TableBodyVirtual = ({
 
   const scrollToEntryIndex = useCallback(
     (targetIndex) => {
-      const arrayIndex = entries.findIndex((entry, i) => {
-        if (entry?.kind) return false;
-        const standardIndex = entries.slice(0, i + 1).filter((e) => !e?.kind).length - 1;
-        return standardIndex === targetIndex;
-      });
-
+      const arrayIndex = standardIndexByPos.indexOf(targetIndex);
       if (arrayIndex >= 0) {
         rowVirtualizer.scrollToIndex(arrayIndex + fixedElementCount, {
           align: 'start',
@@ -657,7 +650,7 @@ const TableBodyVirtual = ({
         });
       }
     },
-    [entries, rowVirtualizer]
+    [standardIndexByPos, rowVirtualizer]
   );
 
   useEffect(() => {

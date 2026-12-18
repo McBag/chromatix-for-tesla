@@ -40,17 +40,19 @@ const useGetPlaylistDetail = ({ libraryId, playlistId }) => {
   };
   const actualPlaylistSortString = allowedSort[playlistSortString?.split('-')[0]] ? playlistSortString : null;
 
-  const allPlaylists = useSelector(({ appModel }) => appModel.allPlaylists);
-  const playlistInfo = allPlaylists?.find((playlist) => playlist.playlistId === playlistId);
-
-  const allPlaylistTracks = useSelector(({ appModel }) => appModel.allPlaylistTracks);
-  const playlistTracks = allPlaylistTracks[libraryId + '-' + playlistId];
+  const playlistInfo = useSelector(({ appModel }) =>
+    appModel.allPlaylists?.find((playlist) => playlist.playlistId === playlistId)
+  );
+  const playlistTracks = useSelector(({ appModel }) => appModel.allPlaylistTracks[libraryId + '-' + playlistId]);
 
   const playlistThumb = playlistInfo?.thumbSm;
   const playlistThumbMedium = playlistInfo?.thumbMd;
   const playlistTitle = playlistInfo?.title;
   const playlistTrackCount = playlistTracks?.length;
-  const playlistDurationMillisecs = playlistTracks?.reduce((acc, track) => acc + track.duration, 0);
+  const playlistDurationMillisecs = useMemo(
+    () => playlistTracks?.reduce((acc, track) => acc + track.duration, 0),
+    [playlistTracks]
+  );
   const playlistDurationString = durationToStringLong(playlistDurationMillisecs);
   const playlistRating = playlistInfo?.userRating;
   const playlistIsFavourite = playlistInfo?.isFavourite;
@@ -79,8 +81,7 @@ const useGetPlaylistDetail = ({ libraryId, playlistId }) => {
       ...entry,
       originalIndex: index,
     }));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [allPlaylistTracks, playlistTracks, actualPlaylistSortString, sortOptions]);
+  }, [playlistTracks, actualPlaylistSortString, sortOptions]);
 
   const playlistOrder = useMemo(() => {
     return sortedPlaylistTracks?.map((entry) => entry.originalIndex);

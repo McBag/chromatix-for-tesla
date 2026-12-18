@@ -20,6 +20,35 @@ describe('retryImport', () => {
 });
 
 describe('preloadLazyComponents', () => {
+  test('supports per-component .preload() and respects priority order', async () => {
+    const order: string[] = [];
+    const low = vi.fn().mockImplementation(async () => {
+      order.push('low');
+      return { default: () => null };
+    });
+    const high = vi.fn().mockImplementation(async () => {
+      order.push('high');
+      return { default: () => null };
+    });
+    const direct = vi.fn().mockImplementation(async () => {
+      order.push('direct');
+      return { default: () => null };
+    });
+
+    lazyWithPreload(low, { priority: 'low' });
+    lazyWithPreload(high, { priority: 'high' });
+    const DirectComp = lazyWithPreload(direct);
+
+    // Explicit preload loads once and is skipped by subsequent preloadLazyComponents passes
+    await DirectComp.preload();
+    expect(direct).toHaveBeenCalledTimes(1);
+
+    await preloadLazyComponents(1);
+    expect(direct).toHaveBeenCalledTimes(1);
+    expect(order.indexOf('high')).toBeGreaterThan(-1);
+    expect(order.indexOf('low')).toBeGreaterThan(order.indexOf('high'));
+  });
+
   test('fetches every registered chunk once, even when one fails', async () => {
     const ok = vi.fn().mockResolvedValue({ default: () => null });
     const broken = vi.fn().mockRejectedValue(new Error('offline'));

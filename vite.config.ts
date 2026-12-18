@@ -108,10 +108,38 @@ export default defineConfig({
           }
           return 'static/media/[name].[hash][extname]';
         },
-        manualChunks: (id) => {
-          if (id.includes('node_modules/dashjs/')) {
-            return 'dashjs';
-          }
+        codeSplitting: {
+          includeDependenciesRecursively: false,
+          groups: [
+            {
+              name: 'dashjs',
+              test: /node_modules\/dashjs\//,
+              priority: 30,
+            },
+            // Group tiny related lazy pages into cohesive chunks to eliminate dozens of
+            // micro-chunk RTTs and two-hop waterfalls (e.g. *GenreArray -> GenericTagArray)
+            // without pulling shared entry modules into lazy chunks.
+            {
+              name: 'tag-pages',
+              test: /\/src\/js\/pages\/(GenericTag(Array|Items)|(Artist|Album)(Genre|Mood|Style|Tag)(Array|Items))\.jsx$/,
+              priority: 20,
+            },
+            {
+              name: 'collection-pages',
+              test: /\/src\/js\/pages\/(Artist|Album)Collection(Array|Items)\.jsx$/,
+              priority: 20,
+            },
+            {
+              name: 'settings-pages',
+              test: /\/src\/js\/(pages|components)\/Settings/,
+              priority: 20,
+            },
+            {
+              name: 'modals',
+              test: /\/src\/js\/(modals\/|components\/ModalWrap\/)/,
+              priority: 20,
+            },
+          ],
         },
       },
     },

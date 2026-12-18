@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useMemo } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
 import platformFeatures from 'js/_config/platformFeatures';
@@ -43,17 +43,19 @@ const useGetCollectionArray = (collectionKey) => {
   const actualSortCollections = allowedSort[sortCollections] ? sortCollections : 'title';
   const actualOrderCollections = allowedSort[sortCollections] ? orderCollections : 'asc';
 
-  const allCollections = useSelector(({ appModel }) => appModel[`all${collectionKey}`])?.filter(
-    (collection) => collection.libraryId === currentLibraryId && !collection.error404 && !collection.isExtra
-  );
-  const sortedCollections = allCollections
-    ? sortList({
-        entries: allCollections,
-        options: actualSortCollections,
-        direction: actualOrderCollections,
-        ...sortOptions,
-      })
-    : null;
+  const rawCollections = useSelector(({ appModel }) => appModel[`all${collectionKey}`]);
+  const sortedCollections = useMemo(() => {
+    if (!rawCollections) return null;
+    const filtered = rawCollections.filter(
+      (collection) => collection.libraryId === currentLibraryId && !collection.error404 && !collection.isExtra
+    );
+    return sortList({
+      entries: filtered,
+      options: actualSortCollections,
+      direction: actualOrderCollections,
+      ...sortOptions,
+    });
+  }, [rawCollections, currentLibraryId, actualSortCollections, actualOrderCollections, sortOptions]);
 
   const setViewCollections = (viewCollections) => {
     dispatch.sessionModel.setSessionState({

@@ -12,7 +12,7 @@ const RecentlyAdded = () => {
     colOptions,
     setViewAlbums,
     sortedAlbums: sourceAlbums,
-  } = useGetAlbumArray();
+  } = useGetAlbumArray({ skipSort: true });
 
   const sortedAlbums = useMemo(() => {
     if (!sourceAlbums) return sourceAlbums;
