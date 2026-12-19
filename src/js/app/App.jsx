@@ -2,7 +2,8 @@
 // IMPORTS
 // ======================================================================
 
-import { memo, Suspense, useEffect, useRef, useState } from 'react';
+import { memo, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { useDispatch, useSelector } from 'react-redux';
 import { useHistory, useLocation } from 'react-router-dom';
 import clsx from 'clsx';
@@ -17,7 +18,6 @@ import {
   useScrollRestoration,
   useStyleOptions,
   useTeslaOptimization,
-  useWindowSize,
 } from 'js/hooks';
 import ErrorPage from 'js/pages/ErrorPage';
 import { getEnvironment } from 'js/utils';
@@ -226,15 +226,16 @@ const AppMain = memo(() => {
   const location = useLocation();
 
   const contentRef = useRef();
+  const isInLayoutEffectRef = useRef(false);
 
-  const [contentBreakpoint, setContentBreakpoint] = useState(0);
-  const [contentContainerClass, setContentContainerClass] = useState(0);
-  const [contentWidth, setContentWidth] = useState(0);
+  const [contentLayout, setContentLayout] = useState({
+    breakpoint: 0,
+    containerClass: '',
+    width: 0,
+  });
 
   const fullPageMode = useSelector(({ appModel }) => appModel.fullPageMode);
   const queueIsVisible = useSelector(({ sessionModel }) => sessionModel.queueIsVisible);
-
-  const { windowWidth } = useWindowSize();
 
   // Disable full page view on history change
   useEffect(() => {
@@ -244,32 +245,74 @@ const AppMain = memo(() => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [location]);
 
-  // Handle window resizing
-  useEffect(() => {
+  // Measure content container synchronously before paint and on every container resize
+  // so cq-* classes and Redux contentWidth/contentBreakpoint stay in sync without 100ms debounce lag.
+  useLayoutEffect(() => {
     if (fullPageMode) return;
-    const newWidth = contentRef.current.offsetWidth;
-    const bpList = breakPoints.filter((bp) => bp <= newWidth);
-    const newContainerClass = bpList.map((bp) => 'cq-' + bp).join(' ');
-    const newBreakpoint = bpList[bpList.length - 1] || 0;
-    if (contentContainerClass !== newContainerClass) {
-      setContentContainerClass(newContainerClass);
-    }
-    if (contentWidth !== newWidth) {
-      setContentWidth(newWidth);
-    }
-    if (contentBreakpoint !== newBreakpoint) {
-      setContentBreakpoint(newBreakpoint);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [windowWidth, queueIsVisible, fullPageMode]);
+    const contentEl = contentRef.current;
+    if (!contentEl) return;
 
-  useEffect(() => {
+    const updateContentSize = (sync = false) => {
+      const newWidth = contentEl.offsetWidth;
+      if (!newWidth || newWidth <= 0) return;
+
+      const bpList = breakPoints.filter((bp) => bp <= newWidth);
+      const newContainerClass = bpList.map((bp) => 'cq-' + bp).join(' ');
+      const newBreakpoint = bpList[bpList.length - 1] || 0;
+
+      const applyUpdate = () => {
+        setContentLayout((prev) => {
+          if (
+            prev.width === newWidth &&
+            prev.breakpoint === newBreakpoint &&
+            prev.containerClass === newContainerClass
+          ) {
+            return prev;
+          }
+          return {
+            breakpoint: newBreakpoint,
+            containerClass: newContainerClass,
+            width: newWidth,
+          };
+        });
+      };
+
+      if (sync && !isInLayoutEffectRef.current) {
+        try {
+          flushSync(applyUpdate);
+        } catch {
+          applyUpdate();
+        }
+      } else {
+        applyUpdate();
+      }
+    };
+
+    isInLayoutEffectRef.current = true;
+    updateContentSize(false);
+    isInLayoutEffectRef.current = false;
+
+    if (typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver(() => {
+        updateContentSize(true);
+      });
+      observer.observe(contentEl);
+      return () => observer.disconnect();
+    }
+
+    const onResize = () => updateContentSize(false);
+    window.addEventListener('resize', onResize, { passive: true });
+    return () => window.removeEventListener('resize', onResize);
+  }, [queueIsVisible, fullPageMode]);
+
+  useLayoutEffect(() => {
+    if (contentLayout.width <= 0) return;
     dispatch.appModel.setAppState({
-      contentBreakpoint,
-      contentWidth,
+      contentBreakpoint: contentLayout.breakpoint,
+      contentWidth: contentLayout.width,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [contentBreakpoint, contentWidth]);
+  }, [contentLayout.breakpoint, contentLayout.width]);
 
   return (
     <div
@@ -296,7 +339,7 @@ const AppMain = memo(() => {
           <section className="layout-controls" aria-label="Player">
             <ControlBar />
           </section>
-          <main ref={contentRef} id="content" className={clsx('layout-content', contentContainerClass)}>
+          <main ref={contentRef} id="content" className={clsx('layout-content', contentLayout.containerClass)}>
             <UserMenu />
             <BrowserRouteSwitch />
           </main>

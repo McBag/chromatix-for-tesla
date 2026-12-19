@@ -2,7 +2,8 @@
 // IMPORTS
 // ======================================================================
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { NavLink, useHistory } from 'react-router-dom';
 import { useDispatch, useSelector } from 'react-redux';
 import { useVirtualizer } from '@tanstack/react-virtual';
@@ -125,6 +126,7 @@ const ViewGrid = ({
     return (
       <div className={clsx(style.wrap, alphabetNav && style.wrapAlphabetNav)}>
         <ListBodyComponent
+          alphabetNav={alphabetNav}
           entries={entriesWithTrackNumbers}
           collectionId={collectionId}
           folderId={folderId}
@@ -258,10 +260,8 @@ const tableHeadHeight = 204;
 // const groupHeightGeneral = 94;
 const fixedElementCount = 1; // 1 for the header
 
-// State
-let innerRef;
-
 const ListBodyVirtual = ({
+  alphabetNav,
   entries,
   collectionId,
   folderId,
@@ -281,8 +281,10 @@ const ListBodyVirtual = ({
   variant,
 }) => {
   // Element refs
-  innerRef = useRef(null);
+  const innerRef = useRef(null);
   const outerRef = useRef(null);
+  const measureRef = useRef(null);
+  const isInLayoutEffectRef = useRef(false);
 
   const contentWidth = useSelector(({ appModel }) => appModel.contentWidth);
   const contentBreakpoint = useSelector(({ appModel }) => appModel.contentBreakpoint);
@@ -291,39 +293,50 @@ const ListBodyVirtual = ({
 
   const initialDimensions = useMemo(
     () => {
-      const innerWidth = contentWidth >= 800 ? contentWidth - 60 : contentWidth - 40;
-      return calculateDimensions(
-        variant,
-        iconImage,
-        showArtist,
-        showDuration,
-        showRatings,
-        showReleaseDate,
-        showTotalItems,
-        showTotalTracks,
-        contentWidth,
-        innerWidth,
-        contentBreakpoint
+      if (!contentWidth || contentWidth <= 0) {
+        return { columnCount: 0, columnHeight: 0 };
+      }
+      const padLeft = contentWidth >= 800 ? 30 : contentWidth >= 540 ? 20 : 10;
+      const padRight = alphabetNav ? 36 : padLeft;
+      const innerWidth = contentWidth - padLeft - padRight;
+      return (
+        calculateDimensions(
+          variant,
+          iconImage,
+          showArtist,
+          showDuration,
+          showRatings,
+          showReleaseDate,
+          showTotalItems,
+          showTotalTracks,
+          contentWidth,
+          innerWidth
+        ) || { columnCount: 0, columnHeight: 0 }
       );
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     []
   );
 
-  const [numColumns, setNumColumns] = useState(initialDimensions.columnCount);
-  const [rowHeight, setRowHeight] = useState(initialDimensions.columnHeight);
-  const [toggleColumnHeight, setToggleColumnHeight] = useState(false);
-  const { windowHeight, windowWidth } = useWindowSize();
+  const [dimensions, setDimensions] = useState(initialDimensions);
+  const numColumns = dimensions.columnCount;
+  const rowHeight = dimensions.columnHeight;
+  const { windowHeight } = useWindowSize();
   const queueIsVisible = useSelector(({ sessionModel }) => sessionModel.queueIsVisible);
 
   const totalItems = entries.length;
 
-  // Calculate columns based on container width
-  useEffect(() => {
-    if (innerRef.current) {
-      const outerWidth = outerRef.current.clientWidth;
-      const innerWidth = innerRef.current.clientWidth;
-      const dimensions = calculateDimensions(
+  // Measure container synchronously before paint and observe resizes directly
+  // so fullscreen/maximize transitions never paint stale column counts or 1-column flashes.
+  useLayoutEffect(() => {
+    const outerEl = outerRef.current;
+    const innerEl = innerRef.current;
+    if (!outerEl || !innerEl) return;
+
+    const updateDimensions = (sync = false) => {
+      const outerWidth = outerEl.clientWidth;
+      const innerWidth = innerEl.clientWidth;
+      const next = calculateDimensions(
         variant,
         iconImage,
         showArtist,
@@ -333,20 +346,43 @@ const ListBodyVirtual = ({
         showTotalItems,
         showTotalTracks,
         outerWidth,
-        innerWidth,
-        contentBreakpoint
+        innerWidth
       );
-      const columnCount = dimensions.columnCount;
-      const columnHeight = dimensions.columnHeight;
+      if (!next) return;
 
-      if (columnCount !== numColumns) {
-        setNumColumns(columnCount);
+      const applyUpdate = () => {
+        setDimensions((prev) =>
+          prev.columnCount === next.columnCount && prev.columnHeight === next.columnHeight ? prev : next
+        );
+      };
+
+      if (sync && !isInLayoutEffectRef.current) {
+        try {
+          flushSync(applyUpdate);
+        } catch {
+          applyUpdate();
+        }
+      } else {
+        applyUpdate();
       }
-      if (columnHeight !== rowHeight) {
-        setRowHeight(columnHeight);
-        setToggleColumnHeight((prev) => !prev);
-      }
+    };
+
+    isInLayoutEffectRef.current = true;
+    updateDimensions(false);
+    isInLayoutEffectRef.current = false;
+
+    if (typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver(() => {
+        updateDimensions(true);
+      });
+      observer.observe(outerEl);
+      observer.observe(innerEl);
+      return () => observer.disconnect();
     }
+
+    const onResize = () => updateDimensions(false);
+    window.addEventListener('resize', onResize, { passive: true });
+    return () => window.removeEventListener('resize', onResize);
   }, [
     variant,
     iconImage,
@@ -356,58 +392,68 @@ const ListBodyVirtual = ({
     showReleaseDate,
     showTotalItems,
     showTotalTracks,
-    numColumns,
-    rowHeight,
     queueIsVisible,
-    windowWidth,
     contentBreakpoint,
+    alphabetNav,
   ]);
 
   // Calculate number of rows needed given total items and columns
   const numRows = numColumns ? Math.ceil(totalItems / numColumns) : 0;
 
-  // Hacky workaround to force a re-render if certain props change
-  const extraRows = toggleColumnHeight ? 1 : 0;
-
   // Helper to determine row heights
   const estimateSize = useCallback(
     (index) => {
-      const totalExpectedRows = numRows + fixedElementCount;
-      const currentRow = index + 1;
-
-      // const currentEntry = entries[index - fixedElementCount];
-      // const isGroupRowFirst = currentEntry?.kind === 'group' && index - fixedElementCount === 0;
-      // const isGroupRowGeneral = currentEntry?.kind === 'group' && !isGroupRowFirst;
-
-      const isExtraRow = index > fixedElementCount - 1 && currentRow > totalExpectedRows;
-
       if (index === 0) {
         return tableHeadHeight;
-        // } else if (isGroupRowFirst) {
-        //   return groupHeightFirst;
-        // } else if (isGroupRowGeneral) {
-        //   return groupHeightGeneral;
-      } else if (isExtraRow) {
-        return 0;
       } else {
         return rowHeight;
       }
     },
-    [numRows, rowHeight]
+    [rowHeight]
   );
+
+  // Helper to determine the header height
+  const measureElement = useCallback((element) => {
+    if (!innerRef.current) return tableHeadHeight;
+    const innerTop = innerRef.current.getBoundingClientRect().top;
+    const elementTop = element.getBoundingClientRect().top;
+    return Math.round(elementTop - innerTop);
+  }, []);
 
   // Setup the virtualizer
   const rowVirtualizer = useVirtualizer({
-    count: numRows + fixedElementCount + extraRows,
+    count: numRows + fixedElementCount,
     getScrollElement: () => outerRef.current,
     overscan: 2,
     estimateSize,
     measureElement,
   });
 
+  const setMeasureNode = useCallback(
+    (node) => {
+      measureRef.current = node;
+      rowVirtualizer.measureElement(node);
+    },
+    [rowVirtualizer]
+  );
+
+  // Re-measure cached row offsets synchronously whenever row height or column count changes
+  const prevRowDimensionsRef = useRef({ columnCount: numColumns, columnHeight: rowHeight });
+  useLayoutEffect(() => {
+    const prev = prevRowDimensionsRef.current;
+    if (prev.columnCount !== numColumns || prev.columnHeight !== rowHeight) {
+      prevRowDimensionsRef.current = { columnCount: numColumns, columnHeight: rowHeight };
+      rowVirtualizer.measure();
+      if (measureRef.current) {
+        rowVirtualizer.measureElement(measureRef.current);
+      }
+    }
+  }, [numColumns, rowHeight, rowVirtualizer]);
+
   // Scroll to a specific track, when required
   const scrollToVirtualTrack = useCallback(
     (index) => {
+      if (!numColumns || !rowHeight) return;
       const rowIndex = Math.floor(index / numColumns) + 0.5;
       const scrollOffset = tableHeadHeight + rowIndex * rowHeight - (windowHeight - 100) / 2;
       rowVirtualizer.scrollToOffset(scrollOffset, {
@@ -429,6 +475,7 @@ const ListBodyVirtual = ({
 
   const scrollToEntryIndex = useCallback(
     (index) => {
+      if (!numColumns || !rowHeight) return;
       // scrollToIndex fights measureElement and then blocks page scrolling.
       const contentRow = Math.floor(index / numColumns);
       const scrollOffset = tableHeadHeight + contentRow * rowHeight;
@@ -472,7 +519,7 @@ const ListBodyVirtual = ({
                   id="measure"
                   className={style.measure}
                   data-index={index}
-                  ref={rowVirtualizer.measureElement}
+                  ref={setMeasureNode}
                 ></div>
               </React.Fragment>
             );
@@ -534,16 +581,9 @@ const ListBodyVirtual = ({
   );
 };
 
-// Helper to determine the header height
-const measureElement = (element) => {
-  const innerTop = innerRef.current.getBoundingClientRect().top;
-  const elementTop = element.getBoundingClientRect().top;
-  return Math.round(elementTop - innerTop);
-};
-
 // Helper to determine the number of columns based on container width
 // Note: This function must match the grid layout defined in the CSS.
-const calculateDimensions = (
+export const calculateDimensions = (
   variant,
   iconImage,
   showArtist,
@@ -553,25 +593,29 @@ const calculateDimensions = (
   showTotalItems,
   showTotalTracks,
   outerWidth,
-  innerWidth,
-  contentBreakpoint
+  innerWidth
 ) => {
+  if (!outerWidth || !innerWidth || outerWidth <= 0 || innerWidth <= 0) {
+    return null;
+  }
+
   let minColumnWidth = 140;
   if (outerWidth >= 860) {
     minColumnWidth = 180;
   } else if (outerWidth >= 620) {
     minColumnWidth = 160;
   }
-  const colGap = contentBreakpoint >= 540 ? 10 : 0;
-  const rowGap = contentBreakpoint >= 540 ? 20 : 10;
+  const isWide = outerWidth >= 540;
+  const colGap = isWide ? 10 : 0;
+  const rowGap = isWide ? 20 : 10;
 
   // This is how auto-fill with minmax() calculates columns:
   // Find how many minimum-width columns (plus gaps) fit
-  const columnCount = Math.floor((innerWidth + colGap) / (minColumnWidth + colGap));
+  const columnCount = Math.max(1, Math.floor((innerWidth + colGap) / (minColumnWidth + colGap)));
 
   // In CSS grid, the remaining space is evenly distributed (1fr)
   // Calculate the actual column width after distribution
-  const usableWidth = innerWidth - colGap * (columnCount - 1);
+  const usableWidth = Math.max(0, innerWidth - colGap * (columnCount - 1));
   const columnWidth = Math.floor(usableWidth / columnCount);
 
   // Calculate column height, based on variant
@@ -599,8 +643,8 @@ const calculateDimensions = (
   const columnHeight = Math.ceil(imageHeight + titleHeight + subtitleHeight + ratingHeight + rowGap);
 
   return {
-    columnCount: Math.max(1, columnCount),
-    columnHeight: columnHeight,
+    columnCount,
+    columnHeight,
   };
 };
 
