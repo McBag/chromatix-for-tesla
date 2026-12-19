@@ -127,6 +127,7 @@ const resetBootState = () => {
   userInfoRetryCount = 0;
   userInfoUsingCache = false;
   clearArtistCache();
+  resetViewRecoveryState();
 };
 
 /** Reset in-memory boot/retry flags (for unit tests). */
@@ -139,6 +140,51 @@ export const resetBridgeBootStateForTest = () => {
   getAllAlbumsRunning = false;
   getRecentAlbumsRunning = false;
   getRandomAlbumsRunning = false;
+};
+
+// Fast-boot view prefetches that are still in flight, keyed by view kind. A view that mounts while
+// its prefetch runs chains onto it and re-checks afterwards, so a discarded/failed/aborted prefetch
+// (e.g. cached connection unreachable -> fallback) can never leave the view without data.
+const startupPrefetchPending = new Map();
+
+const trackStartupPrefetch = (kind, promise) => {
+  const tracked = promise.finally(() => {
+    if (startupPrefetchPending.get(kind) === tracked) startupPrefetchPending.delete(kind);
+  });
+  startupPrefetchPending.set(kind, tracked);
+  return tracked;
+};
+
+// Bounded automatic retry for primary library views after a failed cold-start fetch
+// (slow first handshake, token refresh, flaky mobile network), so no manual reload is needed.
+const viewRetryDelaysMs = [1000, 3000, 8000];
+const viewRetryState = new Map();
+
+const clearViewRetry = (key) => {
+  const entry = viewRetryState.get(key);
+  if (entry?.timer) clearTimeout(entry.timer);
+  viewRetryState.delete(key);
+};
+
+const scheduleViewRetry = (key, libraryId, retry) => {
+  const entry = viewRetryState.get(key) || { count: 0, timer: null };
+  if (entry.timer || entry.count >= viewRetryDelaysMs.length) return;
+  const delayMs = viewRetryDelaysMs[entry.count];
+  entry.count += 1;
+  entry.timer = setTimeout(() => {
+    entry.timer = null;
+    const { appModel, sessionModel } = store.getState();
+    if (!appModel.loggedIn || String(sessionModel.currentLibrary?.libraryId) !== String(libraryId)) return;
+    dlog('VIEW retry ' + key + ' #' + entry.count);
+    retry();
+  }, delayMs);
+  viewRetryState.set(key, entry);
+};
+
+const resetViewRecoveryState = () => {
+  startupPrefetchPending.clear();
+  viewRetryState.forEach((entry) => entry.timer && clearTimeout(entry.timer));
+  viewRetryState.clear();
 };
 
 const detectStartupPrefetchTarget = () => {
@@ -391,98 +437,110 @@ const startFastBootViewPrefetch = (gen, cachedServer, cachedLibrary, serverBaseU
 
   if (target.kind === 'artists' && !getAllArtistsRunning) {
     getAllArtistsRunning = true;
-    plexTools
-      .getAllArtists({ accessToken, libraryId, serverBaseUrl, signal })
-      .then(async (response) => {
-        const confirmed = await readyPromise;
-        if (!confirmed || bootGeneration !== gen) return;
-        const { appModel, sessionModel } = store.getState();
-        if (!appModel.loggedIn || sessionModel.currentLibrary?.libraryId !== libraryId) return;
-        lastStartupPrefetch = { kind: 'artists', libraryId, at: Date.now() };
-        markArtistCacheFresh(`allArtists-${libraryId}`);
-        bootLog('artists', `prefetch (${response?.length ?? 0})`);
-        store.dispatch.appModel.setAppState({
-          haveGotAllArtists: true,
-          allArtists: response,
-        });
-      })
-      .catch(() => {
-        // Ignored: if fast-path failed or aborted, the normal view mount will fetch after fallback.
-      })
-      .finally(() => {
-        getAllArtistsRunning = false;
-      });
+    trackStartupPrefetch(
+      'artists',
+      plexTools
+        .getAllArtists({ accessToken, libraryId, serverBaseUrl, signal })
+        .then(async (response) => {
+          const confirmed = await readyPromise;
+          if (!confirmed || bootGeneration !== gen) return;
+          const { appModel, sessionModel } = store.getState();
+          if (!appModel.loggedIn || sessionModel.currentLibrary?.libraryId !== libraryId) return;
+          lastStartupPrefetch = { kind: 'artists', libraryId, at: Date.now() };
+          markArtistCacheFresh(`allArtists-${libraryId}`);
+          bootLog('artists', `prefetch (${response?.length ?? 0})`);
+          store.dispatch.appModel.setAppState({
+            haveGotAllArtists: true,
+            allArtists: response,
+          });
+        })
+        .catch(() => {
+          // Ignored: if fast-path failed or aborted, the normal view mount will fetch after fallback.
+        })
+        .finally(() => {
+          getAllArtistsRunning = false;
+        })
+    );
   } else if (target.kind === 'albums' && !getAllAlbumsRunning) {
     getAllAlbumsRunning = true;
-    plexTools
-      .getAllAlbums({ accessToken, libraryId, serverBaseUrl, signal })
-      .then(async (response) => {
-        const confirmed = await readyPromise;
-        if (!confirmed || bootGeneration !== gen) return;
-        const { appModel, sessionModel } = store.getState();
-        if (!appModel.loggedIn || sessionModel.currentLibrary?.libraryId !== libraryId) return;
-        lastStartupPrefetch = { kind: 'albums', libraryId, at: Date.now() };
-        markCacheFresh(`allAlbums-${libraryId}`);
-        bootLog('albums', `prefetch (${response?.length ?? 0})`);
-        store.dispatch.appModel.setAppState({
-          haveGotAllAlbums: true,
-          allAlbums: response,
-        });
-      })
-      .catch(() => {
-        // Ignored: view mount will fetch after fallback.
-      })
-      .finally(() => {
-        getAllAlbumsRunning = false;
-      });
+    trackStartupPrefetch(
+      'albums',
+      plexTools
+        .getAllAlbums({ accessToken, libraryId, serverBaseUrl, signal })
+        .then(async (response) => {
+          const confirmed = await readyPromise;
+          if (!confirmed || bootGeneration !== gen) return;
+          const { appModel, sessionModel } = store.getState();
+          if (!appModel.loggedIn || sessionModel.currentLibrary?.libraryId !== libraryId) return;
+          lastStartupPrefetch = { kind: 'albums', libraryId, at: Date.now() };
+          markCacheFresh(`allAlbums-${libraryId}`);
+          bootLog('albums', `prefetch (${response?.length ?? 0})`);
+          store.dispatch.appModel.setAppState({
+            haveGotAllAlbums: true,
+            allAlbums: response,
+          });
+        })
+        .catch(() => {
+          // Ignored: view mount will fetch after fallback.
+        })
+        .finally(() => {
+          getAllAlbumsRunning = false;
+        })
+    );
   } else if (target.kind === 'recentAlbums' && !getRecentAlbumsRunning) {
     getRecentAlbumsRunning = true;
-    plexTools
-      .getRecentAlbums({ accessToken, libraryId, serverBaseUrl, limit: ALBUM_VIEW_LIMIT, signal })
-      .then(async (response) => {
-        const confirmed = await readyPromise;
-        if (!confirmed || bootGeneration !== gen) return;
-        const { appModel, sessionModel } = store.getState();
-        if (!appModel.loggedIn || sessionModel.currentLibrary?.libraryId !== libraryId) return;
-        const capped = Array.isArray(response) ? response.slice(0, ALBUM_VIEW_LIMIT) : [];
-        lastStartupPrefetch = { kind: 'recentAlbums', libraryId, at: Date.now() };
-        markCacheFresh(`recentAlbums-${libraryId}`);
-        bootLog('recentAlbums', `prefetch (${capped.length})`);
-        store.dispatch.appModel.setAppState({
-          haveGotRecentAlbums: true,
-          recentAlbums: capped,
-        });
-      })
-      .catch(() => {
-        // Ignored: view mount will fetch after fallback.
-      })
-      .finally(() => {
-        getRecentAlbumsRunning = false;
-      });
+    trackStartupPrefetch(
+      'recentAlbums',
+      plexTools
+        .getRecentAlbums({ accessToken, libraryId, serverBaseUrl, limit: ALBUM_VIEW_LIMIT, signal })
+        .then(async (response) => {
+          const confirmed = await readyPromise;
+          if (!confirmed || bootGeneration !== gen) return;
+          const { appModel, sessionModel } = store.getState();
+          if (!appModel.loggedIn || sessionModel.currentLibrary?.libraryId !== libraryId) return;
+          const capped = Array.isArray(response) ? response.slice(0, ALBUM_VIEW_LIMIT) : [];
+          lastStartupPrefetch = { kind: 'recentAlbums', libraryId, at: Date.now() };
+          markCacheFresh(`recentAlbums-${libraryId}`);
+          bootLog('recentAlbums', `prefetch (${capped.length})`);
+          store.dispatch.appModel.setAppState({
+            haveGotRecentAlbums: true,
+            recentAlbums: capped,
+          });
+        })
+        .catch(() => {
+          // Ignored: view mount will fetch after fallback.
+        })
+        .finally(() => {
+          getRecentAlbumsRunning = false;
+        })
+    );
   } else if (target.kind === 'randomAlbums' && !getRandomAlbumsRunning) {
     getRandomAlbumsRunning = true;
-    plexTools
-      .getRandomAlbums({ accessToken, libraryId, serverBaseUrl, limit: ALBUM_VIEW_LIMIT, signal })
-      .then(async (response) => {
-        const confirmed = await readyPromise;
-        if (!confirmed || bootGeneration !== gen) return;
-        const { appModel, sessionModel } = store.getState();
-        if (!appModel.loggedIn || sessionModel.currentLibrary?.libraryId !== libraryId) return;
-        const capped = Array.isArray(response) ? response.slice(0, ALBUM_VIEW_LIMIT) : [];
-        lastStartupPrefetch = { kind: 'randomAlbums', libraryId, at: Date.now() };
-        markCacheFresh(`randomAlbums-${libraryId}`);
-        bootLog('randomAlbums', `prefetch (${capped.length})`);
-        store.dispatch.appModel.setAppState({
-          haveGotRandomAlbums: true,
-          randomAlbums: capped,
-        });
-      })
-      .catch(() => {
-        // Ignored: view mount will fetch after fallback.
-      })
-      .finally(() => {
-        getRandomAlbumsRunning = false;
-      });
+    trackStartupPrefetch(
+      'randomAlbums',
+      plexTools
+        .getRandomAlbums({ accessToken, libraryId, serverBaseUrl, limit: ALBUM_VIEW_LIMIT, signal })
+        .then(async (response) => {
+          const confirmed = await readyPromise;
+          if (!confirmed || bootGeneration !== gen) return;
+          const { appModel, sessionModel } = store.getState();
+          if (!appModel.loggedIn || sessionModel.currentLibrary?.libraryId !== libraryId) return;
+          const capped = Array.isArray(response) ? response.slice(0, ALBUM_VIEW_LIMIT) : [];
+          lastStartupPrefetch = { kind: 'randomAlbums', libraryId, at: Date.now() };
+          markCacheFresh(`randomAlbums-${libraryId}`);
+          bootLog('randomAlbums', `prefetch (${capped.length})`);
+          store.dispatch.appModel.setAppState({
+            haveGotRandomAlbums: true,
+            randomAlbums: capped,
+          });
+        })
+        .catch(() => {
+          // Ignored: view mount will fetch after fallback.
+        })
+        .finally(() => {
+          getRandomAlbumsRunning = false;
+        })
+    );
   } else if (target.kind === 'artistDetail' && String(target.libraryId) === String(libraryId)) {
     const artistId = target.artistId;
     const detailsKey =
@@ -1040,6 +1098,10 @@ export const getAllArtists = ({ force = false } = {}) => {
   if (runningFetch) {
     return runningFetch;
   }
+  const pendingPrefetch = startupPrefetchPending.get('artists');
+  if (pendingPrefetch) {
+    return pendingPrefetch.then(() => getAllArtists({ force }));
+  }
   if (!getAllArtistsRunning) {
     const haveGotAllArtists = store.getState().appModel.haveGotAllArtists;
     if (
@@ -1068,6 +1130,7 @@ export const getAllArtists = ({ force = false } = {}) => {
           .then((response) => {
             // console.log(response);
             markCacheFresh(cacheKey);
+            clearViewRetry(cacheKey);
             bootLog('artists', `ok (${response?.length ?? 0})`);
             store.dispatch.appModel.setAppState({
               haveGotAllArtists: true,
@@ -1076,6 +1139,7 @@ export const getAllArtists = ({ force = false } = {}) => {
           })
           .catch((error) => {
             console.error(error);
+            scheduleViewRetry(cacheKey, libraryId, () => getAllArtists({ force: true }));
           })
           .finally(() => {
             getAllArtistsRunning = false;
@@ -1445,6 +1509,10 @@ export const getAllAlbums = ({ force = false } = {}) => {
   if (runningFetch) {
     return runningFetch;
   }
+  const pendingPrefetch = startupPrefetchPending.get('albums');
+  if (pendingPrefetch) {
+    return pendingPrefetch.then(() => getAllAlbums({ force }));
+  }
   if (!getAllAlbumsRunning) {
     const haveGotAllAlbums = store.getState().appModel.haveGotAllAlbums;
     if (
@@ -1473,6 +1541,7 @@ export const getAllAlbums = ({ force = false } = {}) => {
           .then((response) => {
             // console.log(response);
             markCacheFresh(cacheKey);
+            clearViewRetry(cacheKey);
             bootLog('albums', `ok (${response?.length ?? 0})`);
             store.dispatch.appModel.setAppState({
               haveGotAllAlbums: true,
@@ -1481,6 +1550,7 @@ export const getAllAlbums = ({ force = false } = {}) => {
           })
           .catch((error) => {
             console.error(error);
+            scheduleViewRetry(cacheKey, libraryId, () => getAllAlbums({ force: true }));
           })
           .finally(() => {
             getAllAlbumsRunning = false;
@@ -1506,6 +1576,10 @@ export const getRecentAlbums = ({ force = false, limit = ALBUM_VIEW_LIMIT } = {}
   const runningFetch = getRunningFetch(cacheKey);
   if (runningFetch) {
     return runningFetch;
+  }
+  const pendingPrefetch = startupPrefetchPending.get('recentAlbums');
+  if (pendingPrefetch) {
+    return pendingPrefetch.then(() => getRecentAlbums({ force, limit }));
   }
   if (!getRecentAlbumsRunning) {
     const haveGotRecentAlbums = store.getState().appModel.haveGotRecentAlbums;
@@ -1536,6 +1610,7 @@ export const getRecentAlbums = ({ force = false, limit = ALBUM_VIEW_LIMIT } = {}
           .then((response) => {
             const capped = Array.isArray(response) ? response.slice(0, effectiveLimit) : [];
             markCacheFresh(cacheKey);
+            clearViewRetry(cacheKey);
             bootLog('recentAlbums', `ok (${capped.length})`);
             store.dispatch.appModel.setAppState({
               haveGotRecentAlbums: true,
@@ -1544,6 +1619,7 @@ export const getRecentAlbums = ({ force = false, limit = ALBUM_VIEW_LIMIT } = {}
           })
           .catch((error) => {
             console.error(error);
+            scheduleViewRetry(cacheKey, libraryId, () => getRecentAlbums({ force: true }));
           })
           .finally(() => {
             getRecentAlbumsRunning = false;
@@ -1569,6 +1645,10 @@ export const getRandomAlbums = ({ force = false, limit = ALBUM_VIEW_LIMIT } = {}
   const runningFetch = getRunningFetch(cacheKey);
   if (runningFetch) {
     return runningFetch;
+  }
+  const pendingPrefetch = startupPrefetchPending.get('randomAlbums');
+  if (pendingPrefetch) {
+    return pendingPrefetch.then(() => getRandomAlbums({ force, limit }));
   }
   if (!getRandomAlbumsRunning) {
     const haveGotRandomAlbums = store.getState().appModel.haveGotRandomAlbums;
@@ -1599,6 +1679,7 @@ export const getRandomAlbums = ({ force = false, limit = ALBUM_VIEW_LIMIT } = {}
           .then((response) => {
             const capped = Array.isArray(response) ? response.slice(0, effectiveLimit) : [];
             markCacheFresh(cacheKey);
+            clearViewRetry(cacheKey);
             bootLog('randomAlbums', `ok (${capped.length})`);
             store.dispatch.appModel.setAppState({
               haveGotRandomAlbums: true,
@@ -1607,6 +1688,7 @@ export const getRandomAlbums = ({ force = false, limit = ALBUM_VIEW_LIMIT } = {}
           })
           .catch((error) => {
             console.error(error);
+            scheduleViewRetry(cacheKey, libraryId, () => getRandomAlbums({ force: true }));
           })
           .finally(() => {
             getRandomAlbumsRunning = false;

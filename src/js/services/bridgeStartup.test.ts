@@ -319,6 +319,55 @@ describe('Plex parallel SWR startup & fast-path', () => {
     expect(getLastConnection(SERVER.serverId)?.uri).toBe(REMOTE_URI);
   });
 
+  test('Cold start: Artists view mounted during a discarded fast-boot prefetch still loads without reload', async () => {
+    seedSavedSession();
+    saveLastConnection(SERVER.serverId, LOCAL_URI, { local: true, relay: false });
+
+    plex.getUserInfo.mockImplementation(() => delay(400, ACCOUNT));
+    plex.getAllUsers.mockImplementation(() => delay(400, [USER]));
+    plex.switchUser.mockImplementation(() => delay(400, 'user-tok-42'));
+    plex.getAllServers.mockImplementation(() => delay(400, [SERVER]));
+    plex.getAllLibraries.mockImplementation(({ serverBaseUrl }: { serverBaseUrl: string }) => {
+      if (serverBaseUrl === LOCAL_URI) return delay(1200, new Error('timeout'), true);
+      return delay(250, [LIBRARY]);
+    });
+    plex.getBestConnection.mockImplementation(() => delay(250, REMOTE_URI));
+    // Speculative prefetch against the stale cached connection is slow and then discarded.
+    plex.getAllArtists.mockImplementation(({ serverBaseUrl }: { serverBaseUrl: string }) =>
+      serverBaseUrl === LOCAL_URI ? delay(3000, ARTISTS) : delay(200, ARTISTS)
+    );
+
+    init();
+    // UI becomes ready on the fallback connection while the stale prefetch is still running;
+    // the Artists view mounts now and asks for data.
+    await vi.advanceTimersByTimeAsync(1800);
+    expect(store.getState().appModel.serverBaseUrl).toBe(REMOTE_URI);
+    expect(store.getState().appModel.haveGotAllArtists).toBe(false);
+    void getAllArtists();
+
+    await vi.runAllTimersAsync();
+    expect(store.getState().appModel.haveGotAllArtists).toBe(true);
+    expect(store.getState().appModel.allArtists).toHaveLength(2);
+    expect(plex.getAllArtists).toHaveBeenLastCalledWith(expect.objectContaining({ serverBaseUrl: REMOTE_URI }));
+  });
+
+  test('Cold start: a failed first Artists request is retried automatically', async () => {
+    seedSavedSession();
+    saveLastConnection(SERVER.serverId, REMOTE_URI, { local: false, relay: false });
+    plex.getAllArtists
+      .mockImplementationOnce(() => delay(100, new Error('network'), true))
+      .mockImplementationOnce(() => delay(100, new Error('network'), true))
+      .mockImplementation(() => delay(100, ARTISTS));
+
+    init();
+    // Fast-boot prefetch has failed; the Artists view mounts and its own first request fails too.
+    await vi.advanceTimersByTimeAsync(600);
+    void getAllArtists();
+    await vi.runAllTimersAsync();
+    expect(store.getState().appModel.haveGotAllArtists).toBe(true);
+    expect(store.getState().appModel.allArtists).toHaveLength(2);
+  });
+
   test('Defers error when cached server token/IP is stale and succeeds once plex.tv delivers refreshed server', async () => {
     seedSavedSession();
     saveLastConnection(SERVER.serverId, REMOTE_URI, { local: false, relay: false });

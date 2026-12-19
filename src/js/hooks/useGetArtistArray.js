@@ -14,6 +14,7 @@ const useGetArtistArray = ({ variant }) => {
 
   const currentLibrary = useSelector(({ sessionModel }) => sessionModel.currentLibrary);
   const currentLibraryId = currentLibrary?.libraryId;
+  const serverBaseUrl = useSelector(({ appModel }) => appModel.serverBaseUrl);
 
   // [NOTE] variant is 'Artists' or 'AlbumArtists', which matches the suffix used by this view's session state keys
   const viewArtists = useSelector(({ sessionModel }) => sessionModel[`view${variant}`]);
@@ -93,7 +94,9 @@ const useGetArtistArray = ({ variant }) => {
     } else if (variant === 'AlbumArtists') {
       bridge.getAllAlbumArtists();
     }
-  }, [variant]);
+    // Re-run once the server connection / library is (re)established during a cold start, so a mount
+    // that happened before boot finished (or during a connection fallback) still loads its data.
+  }, [variant, serverBaseUrl, currentLibraryId]);
 
   return {
     viewArtists,
