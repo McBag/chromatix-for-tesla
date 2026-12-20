@@ -354,4 +354,133 @@ describe('Gapless + Multi-Track Prebuffer integration through player.ts', () => 
     expect(m.player.getCurrentPlayerElement()?.src).toBe(localBlobUrl);
     expect(m.player.isActiveSourceLocal()).toBe(true);
   });
+
+  const makeTimeRanges = (ranges: Array<[number, number]>): TimeRanges => ({
+    length: ranges.length,
+    start: (i: number) => ranges[i][0],
+    end: (i: number) => ranges[i][1],
+  });
+
+  test('Active remote stream has bandwidth priority: no standby double-download and prebuffer waits for buffer lead', async () => {
+    const t1 = { src: 'https://music.example.invalid/t1.flac', duration: 180_000 };
+    const t2 = { src: 'https://music.example.invalid/t2.flac', duration: 180_000 };
+    const t3 = { src: 'https://music.example.invalid/t3.flac', duration: 180_000 };
+
+    m.player.loadTrack(t1, 0, true);
+    const audioEl = m.player.getCurrentPlayerElement() as unknown as MockHTMLAudioElement & { buffered?: TimeRanges };
+    audioEl.duration = 180;
+    audioEl.currentTime = 1;
+    audioEl.readyState = 3; // HAVE_FUTURE_DATA
+    audioEl.buffered = makeTimeRanges([[0, 3]]); // only 2s buffered ahead
+    audioEl.paused = false;
+
+    m.player.setUpcomingTracks(t1, [t2, t3]);
+    await flushMicrotasks(20);
+
+    // Prebuffer yields while active remote track only has 2s buffered
+    expect(m.prebuffer.isPrebufferYielded()).toBe(true);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // First timeupdate / maybeWarmStartNext must NOT assign remote URL to standby <audio>
+    audioEl.mockTriggerEvent('timeupdate');
+    m.player.maybeWarmStartNext();
+    expect(createdElements.some((el) => el !== audioEl && el.src === t2.src)).toBe(false);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Once active remote track builds a >= 15s forward buffer, prebuffer starts and buffers t2 + t3
+    audioEl.readyState = 4;
+    audioEl.buffered = makeTimeRanges([[0, 25]]);
+    audioEl.mockTriggerEvent('progress');
+    await flushMicrotasks(30);
+
+    expect(m.prebuffer.isPrebufferYielded()).toBe(false);
+    expect(m.prebuffer.hasPrebufferedTrack(t2.src)).toBe(true);
+    expect(m.prebuffer.hasPrebufferedTrack(t3.src)).toBe(true);
+    const t2BlobUrl = m.prebuffer.getPlayableSrc(t2.src);
+    expect(t2BlobUrl.startsWith('blob:')).toBe(true);
+    expect(createdElements.some((el) => el !== audioEl && el.src === t2BlobUrl)).toBe(true);
+  });
+
+  test('Waiting/stalled on active remote stream immediately aborts in-flight prebuffer fetch and resumes after recovery', async () => {
+    const t1 = { src: 'https://music.example.invalid/t1.flac', duration: 180_000 };
+    const t2 = { src: 'https://music.example.invalid/t2.flac', duration: 180_000 };
+    const t3 = { src: 'https://music.example.invalid/t3.flac', duration: 180_000 };
+
+    const signals: AbortSignal[] = [];
+    let callCount = 0;
+    fetchSpy.mockImplementation((_url: string, init?: RequestInit) => {
+      callCount += 1;
+      if (init?.signal) signals.push(init.signal);
+      if (callCount === 1) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+        });
+      }
+      return Promise.resolve(makeAudioResponse(180));
+    });
+
+    m.player.loadTrack(t1, 0, true);
+    const audioEl = m.player.getCurrentPlayerElement() as unknown as MockHTMLAudioElement & { buffered?: TimeRanges };
+    audioEl.duration = 180;
+    audioEl.currentTime = 5;
+    audioEl.readyState = 4;
+    audioEl.buffered = makeTimeRanges([[0, 30]]);
+    audioEl.paused = false;
+
+    m.player.setUpcomingTracks(t1, [t2, t3]);
+    await flushMicrotasks(5);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(signals[0]?.aborted).toBe(false);
+
+    // Active remote stream hits 'waiting' -> in-flight prebuffer fetch is aborted immediately
+    audioEl.readyState = 2;
+    audioEl.buffered = makeTimeRanges([[0, 5]]);
+    audioEl.mockTriggerEvent('waiting');
+    await flushMicrotasks(10);
+
+    expect(m.prebuffer.isPrebufferYielded()).toBe(true);
+    expect(signals[0]?.aborted).toBe(true);
+    // Standby must NOT fall back to remote t2.src on yield abort
+    expect(createdElements.some((el) => el !== audioEl && el.src === t2.src)).toBe(false);
+
+    // Active stream recovers -> prebuffer resumes without 15s failure backoff
+    audioEl.readyState = 4;
+    audioEl.buffered = makeTimeRanges([[0, 30]]);
+    audioEl.mockTriggerEvent('playing');
+    await flushMicrotasks(30);
+
+    expect(m.prebuffer.isPrebufferYielded()).toBe(false);
+    expect(m.prebuffer.hasPrebufferedTrack(t2.src)).toBe(true);
+    expect(m.prebuffer.hasPrebufferedTrack(t3.src)).toBe(true);
+  });
+
+  test('Manual pause allows pre-buffering up to 2 upcoming tracks even when current track was not yet buffered', async () => {
+    const t1 = { src: 'https://music.example.invalid/t1.flac', duration: 180_000 };
+    const t2 = { src: 'https://music.example.invalid/t2.flac', duration: 180_000 };
+    const t3 = { src: 'https://music.example.invalid/t3.flac', duration: 180_000 };
+
+    m.player.loadTrack(t1, 0, true);
+    const audioEl = m.player.getCurrentPlayerElement() as unknown as MockHTMLAudioElement & { buffered?: TimeRanges };
+    audioEl.duration = 180;
+    audioEl.currentTime = 0;
+    audioEl.readyState = 1;
+    audioEl.buffered = makeTimeRanges([]);
+    audioEl.paused = false;
+
+    m.player.setUpcomingTracks(t1, [t2, t3]);
+    await flushMicrotasks(15);
+
+    // While actively playing with 0s buffered, prebuffer yields to Track 1
+    expect(m.prebuffer.isPrebufferYielded()).toBe(true);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // User pauses -> no active-stream contention, so 2 upcoming tracks buffer right away
+    m.player.pause('user');
+    await flushMicrotasks(30);
+
+    expect(m.prebuffer.isPrebufferYielded()).toBe(false);
+    expect(m.prebuffer.hasPrebufferedTrack(t2.src)).toBe(true);
+    expect(m.prebuffer.hasPrebufferedTrack(t3.src)).toBe(true);
+    expect(m.prebuffer.getPrebufferStats().cachedCount).toBe(2);
+  });
 });

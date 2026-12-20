@@ -15,7 +15,9 @@ import {
   pinCurrentTrack,
   PREBUFFER_BUDGET_BYTES_EXTENDED,
   PREBUFFER_BUDGET_BYTES_STANDARD,
+  isPrebufferYielded,
   resetPrebufferForTest,
+  setPrebufferYielded,
   setQueueWindow,
 } from './trackPrebuffer';
 
@@ -298,5 +300,46 @@ describe('Testing "trackPrebuffer" multi-track FLAC pre-buffer manager', () => {
     expect(hasPrebufferedTrack('https://music.example.invalid/t3.flac')).toBe(false);
     expect(hasPrebufferedTrack('https://music.example.invalid/t4.flac')).toBe(false);
     expect(revokeObjectURLSpy).toHaveBeenCalledTimes(2);
+  });
+
+  test('Yielding for active stream aborts in-flight fetch without backoff and resumes immediately on release', async () => {
+    const signals: AbortSignal[] = [];
+    const onTrackFailed = vi.fn();
+    let callCount = 0;
+
+    fetchSpy.mockImplementation((_url: string, init?: RequestInit) => {
+      callCount += 1;
+      if (init?.signal) signals.push(init.signal);
+      if (callCount === 1) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+        });
+      }
+      return Promise.resolve(makeStreamResponse([new Uint8Array(256)], { contentType: 'audio/flac' }));
+    });
+
+    setQueueWindow({
+      currentSrc: 'https://music.example.invalid/t1.flac',
+      upcomingSrcs: ['https://music.example.invalid/t2.flac', 'https://music.example.invalid/t3.flac'],
+      onTrackFailed,
+    });
+    await flushMicrotasks(5);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(signals[0]?.aborted).toBe(false);
+
+    // Active stream stalls -> yield immediately aborts in-flight fetch without triggering onTrackFailed or backoff
+    setPrebufferYielded(true, 'waiting');
+    await flushMicrotasks(10);
+    expect(isPrebufferYielded()).toBe(true);
+    expect(signals[0]?.aborted).toBe(true);
+    expect(onTrackFailed).not.toHaveBeenCalled();
+    expect(getPrebufferStats().yielded).toBe(true);
+
+    // Releasing yield immediately resumes and buffers both upcoming tracks
+    setPrebufferYielded(false, 'playing');
+    await flushMicrotasks(30);
+    expect(isPrebufferYielded()).toBe(false);
+    expect(hasPrebufferedTrack('https://music.example.invalid/t2.flac')).toBe(true);
+    expect(hasPrebufferedTrack('https://music.example.invalid/t3.flac')).toBe(true);
   });
 });

@@ -76,8 +76,10 @@ import {
   getPrebufferStats,
   hasPrebufferedTrack,
   isPrebufferedBlobUrl,
+  isPrebufferYielded,
   pinCurrentTrack,
   resumePrebufferPump,
+  setPrebufferYielded,
   setQueueWindow,
 } from './trackPrebuffer';
 
@@ -100,6 +102,11 @@ const hiddenLoadRecoveryMaxMs = 180000;
 const reloadReadyTimeoutMs = 2000;
 const HAVE_CURRENT_DATA = 2;
 const HAVE_FUTURE_DATA = 3;
+const HAVE_ENOUGH_DATA = 4;
+/** Minimum forward buffer (seconds) an active remote <audio> stream needs before background pre-buffering starts. */
+const PREBUFFER_RESUME_BUFFER_LEAD_SEC = 15;
+/** Low-water buffer threshold (seconds): if a playing remote <audio> drops below this, yield pre-buffering immediately. */
+const PREBUFFER_YIELD_BUFFER_LEAD_SEC = 6;
 // Visible tabs sample frequently; hidden Tesla timers are coarser so use a wider stall window.
 const progressStallMsVisible = 1500;
 const progressStallMsHidden = 5000;
@@ -162,6 +169,8 @@ let expectedDurationSec = 0;
 let pendingSeekSec: number | null = null;
 let lastAdvancedToSrc: string | null = null;
 let activeRemoteSrc: string | null = null;
+let standbyDeferredForSrc: string | null = null;
+let activeRemoteBuffering = false;
 let gaplessHandoffArmedSrc: string | null = null;
 let gaplessTimerId: number | null = null;
 let gaplessGeneration = 0;
@@ -379,6 +388,63 @@ const appendPlayerElement = (element: HTMLAudioElement | null): void => {
 
 const isActivePlayer = (element: HTMLAudioElement): boolean => element === playerElement;
 
+const getBufferedAheadSec = (element: HTMLAudioElement): number | null => {
+  const ranges = element.buffered;
+  if (!ranges || typeof ranges.length !== 'number') return null;
+  const ct = Number.isFinite(element.currentTime) ? element.currentTime : 0;
+  for (let i = 0; i < ranges.length; i++) {
+    try {
+      const start = ranges.start(i);
+      const end = ranges.end(i);
+      if (start <= ct + 0.5 && end >= ct) {
+        return Math.max(0, end - ct);
+      }
+    } catch {
+      // ignore out-of-range
+    }
+  }
+  return 0;
+};
+
+/**
+ * Give an actively playing remote <audio> stream priority over background FLAC pre-buffering
+ * so multi-track pre-fetches cannot saturate cellular bandwidth and cause 3-4s dropouts.
+ * When paused (not hard-stopped) or playing from local memory, pre-buffering runs freely.
+ */
+const shouldYieldPrebufferForActiveStream = (): boolean => {
+  if (hardStopped) return true;
+  if (pausedByUser) return false;
+  if (isActiveSourceLocal()) return false;
+
+  const el = getCurrentPlayerElement();
+  if (!el?.src) return false;
+
+  if (activeRemoteBuffering || isNetworkStallActive() || isWatchdogRecovering()) {
+    return true;
+  }
+
+  const bufferedAhead = getBufferedAheadSec(el);
+  if (bufferedAhead !== null) {
+    const trusted = trustedDurationFor(el);
+    const ct = Number.isFinite(el.currentTime) ? el.currentTime : 0;
+    const bufferedToEnd = trusted > 0 && bufferedAhead > 0 && ct + bufferedAhead >= trusted - 1.5;
+    if (bufferedToEnd && el.readyState >= HAVE_CURRENT_DATA) {
+      return false;
+    }
+    const minLeadSec = isPrebufferYielded() ? PREBUFFER_RESUME_BUFFER_LEAD_SEC : PREBUFFER_YIELD_BUFFER_LEAD_SEC;
+    if (el.readyState < HAVE_FUTURE_DATA || bufferedAhead < minLeadSec) {
+      return true;
+    }
+    return false;
+  }
+
+  return el.readyState < HAVE_ENOUGH_DATA;
+};
+
+const syncPrebufferPriority = (reason: string): void => {
+  setPrebufferYielded(shouldYieldPrebufferForActiveStream(), reason);
+};
+
 // Buffer ran dry and nothing moves for this long (or the browser is offline): treat it as
 // a dead zone even if the element never pauses or errors.
 const waitingStallMs = 20000;
@@ -441,6 +507,16 @@ const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volu
     if (!isActivePlayer(element) || isGaplessActive()) return;
     applyPendingSeek(element);
     onCanPlayCb();
+    syncPrebufferPriority('canplay');
+  });
+  element.addEventListener('canplaythrough', () => {
+    if (!isActivePlayer(element) || isGaplessActive()) return;
+    activeRemoteBuffering = false;
+    syncPrebufferPriority('canplaythrough');
+  });
+  element.addEventListener('progress', () => {
+    if (!isActivePlayer(element) || isGaplessActive()) return;
+    syncPrebufferPriority('progress');
   });
   // A seek requested before metadata (resume mid-song after reload) lands as soon as it can.
   element.addEventListener('loadedmetadata', () => {
@@ -517,9 +593,11 @@ const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volu
       }
       return;
     }
+    activeRemoteBuffering = false;
     stopHiddenLoadRecovery();
     clearWaitingWatchdog();
     endNetworkStall('playing');
+    syncPrebufferPriority('playing');
     onCanPlayCb();
     ensureAudioKeepAlive();
     if (!trackEndPollId) {
@@ -537,11 +615,14 @@ const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volu
     if (waitingWatchdogId != null && ct > waitingWatchdogStartPos + 0.5) {
       clearWaitingWatchdog();
     }
+    syncPrebufferPriority('timeupdate');
     maybeWarmStartNext();
   });
   element.addEventListener('stalled', () => {
     lastWaitingAt.set(element, Date.now());
     if (isActivePlayer(element) && !isGaplessActive() && !pausedByUser) {
+      activeRemoteBuffering = true;
+      syncPrebufferPriority('stalled');
       noteWatchdogBufferingEvent('stalled', lastGoodPositionSec);
       armWaitingWatchdog(element);
       ensureHiddenLoadRecovery();
@@ -550,6 +631,8 @@ const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volu
   element.addEventListener('waiting', () => {
     lastWaitingAt.set(element, Date.now());
     if (isActivePlayer(element) && !isGaplessActive() && !pausedByUser) {
+      activeRemoteBuffering = true;
+      syncPrebufferPriority('waiting');
       noteWatchdogBufferingEvent('waiting', lastGoodPositionSec);
       armWaitingWatchdog(element);
       ensureHiddenLoadRecovery();
@@ -657,6 +740,10 @@ const swapToStandby = (): boolean => {
   standbyElement = prev;
   warmStartActive = false;
   preloadedSrc = null;
+  activeRemoteBuffering = false;
+  activeRemoteSrc = getCanonicalSrc(playerElement?.src);
+  pinCurrentTrack(activeRemoteSrc);
+  syncPrebufferPriority('standby-swap');
   lastKnownCurrentTime = 0;
   lastGoodPositionSec = 0;
   pendingSeekSec = null;
@@ -941,6 +1028,7 @@ export const setNextTrack = (trackSrc: string | null, opts?: { deferStandbyUntil
   setGaplessNextRemoteSrc(trackSrc);
   if (!trackSrc) {
     preloadedSrc = null;
+    standbyDeferredForSrc = null;
     clearGaplessTimer();
     if (standbyElement && standbyElement.paused) {
       try {
@@ -959,9 +1047,12 @@ export const setNextTrack = (trackSrc: string | null, opts?: { deferStandbyUntil
   // When trackPrebuffer is actively fetching this exact URL into a local Blob,
   // avoid double-downloading the full FLAC concurrently on standby <audio>.
   if (opts?.deferStandbyUntilPrebuffered && !hasPrebufferedTrack(trackSrc)) {
+    standbyDeferredForSrc = getCanonicalSrc(trackSrc);
     scheduleGaplessTimer();
     return;
   }
+
+  standbyDeferredForSrc = null;
 
   if (
     (sameSrc(preloadedSrc, trackSrc) && preloadedSrc === playableNextSrc) ||
@@ -987,6 +1078,7 @@ export const setUpcomingTracks = (
     firstNext && typeof fetch === 'function' && upcomingSrcs.some((src) => sameSrc(src, firstNext))
   );
   setNextTrack(firstNext, { deferStandbyUntilPrebuffered: firstWillPrebuffer });
+  syncPrebufferPriority('queue-window');
   setQueueWindow({
     currentSrc: currentSrc ?? activeRemoteSrc,
     upcomingSrcs,
@@ -994,6 +1086,7 @@ export const setUpcomingTracks = (
       // Once Track +1 finishes downloading, point standby <audio> at the local blob URL
       // and prepare Web Audio decoding if within the decode lead window.
       if (nextTrackSrc && sameSrc(remoteSrc, nextTrackSrc)) {
+        standbyDeferredForSrc = null;
         if (!standbyElement || (standbyElement.paused && standbyElement.src !== entry.blobUrl)) {
           assignStandbySrc(entry.blobUrl);
         }
@@ -1003,6 +1096,7 @@ export const setUpcomingTracks = (
     onTrackFailed: (remoteSrc) => {
       // If fetch() failed (e.g. CORS on a remote server), fall back to direct <audio> standby preload.
       if (nextTrackSrc && sameSrc(remoteSrc, nextTrackSrc)) {
+        standbyDeferredForSrc = null;
         assignStandbySrc(nextTrackSrc);
       }
     },
@@ -1122,7 +1216,13 @@ export const maybeWarmStartNext = (): void => {
   }
 
   if (!standbyReady) {
-    if (nextTrackSrc && !sameSrc(standbyElement?.src, nextTrackSrc)) {
+    const standbyDeferred = Boolean(
+      standbyDeferredForSrc &&
+      nextTrackSrc &&
+      sameSrc(standbyDeferredForSrc, nextTrackSrc) &&
+      !hasPrebufferedTrack(nextTrackSrc)
+    );
+    if (!standbyDeferred && nextTrackSrc && !sameSrc(standbyElement?.src, nextTrackSrc)) {
       setNextTrack(nextTrackSrc);
     }
     return;
@@ -1530,6 +1630,7 @@ export const recoverToSavedPosition = (play: boolean = true, opts?: { force?: bo
     const src = element.src;
     element.src = src;
     element.load();
+    syncPrebufferPriority('recovery-reload');
     if (target > 0) {
       pendingSeekSec = target;
       try {
@@ -1696,6 +1797,8 @@ export const unload = (opts?: { preserveKeepAlive?: boolean; keepMediaSessionPau
     standbyElement.load();
   }
   activeRemoteSrc = null;
+  standbyDeferredForSrc = null;
+  activeRemoteBuffering = false;
   gaplessHandoffArmedSrc = null;
   nextTrackSrc = null;
   preloadedSrc = null;
@@ -2012,6 +2115,7 @@ export const loadTrack = (
   pendingSeekSec = progress > 0 ? progress / 1000 : null;
   lastAdvancedToSrc = trackSrc;
   activeRemoteSrc = getCanonicalSrc(trackSrc);
+  activeRemoteBuffering = false;
   gaplessHandoffArmedSrc = null;
   pinCurrentTrack(trackSrc);
   const playToken = ++activePlayToken;
@@ -2039,6 +2143,7 @@ export const loadTrack = (
     // extend the silent gap and make Tesla drop Bluetooth audio focus.
     playerElement.src = srcToPlay;
     playerElement.load();
+    syncPrebufferPriority('load-track');
     if (progress) {
       playerElement.currentTime = progress / 1000;
     }
@@ -2113,6 +2218,7 @@ export const loadTrack = (
         expectedDurationSec = getGaplessDurationSec() || expectedDurationSec;
         pendingSeekSec = null;
         endNetworkStall('gapless-load');
+        syncPrebufferPriority('gapless-load');
         onCanPlayCb();
         if (play && !pausedByUser) {
           ensureAudioKeepAlive();
@@ -2183,9 +2289,11 @@ export const pause = (source: PauseSource = 'user'): void => {
   } else {
     snapshotElementPosition(playerElement);
   }
+  activeRemoteBuffering = false;
   setManualPause(true, source);
   pauseElementIntentionally(playerElement);
   pauseElementIntentionally(standbyElement);
+  syncPrebufferPriority('pause');
 };
 
 /**
@@ -2241,6 +2349,7 @@ export const resume = (reason: string = 'user-play'): void => {
   clearPauseLock(reason);
   clearIntentionalPauseMark(playerElement);
   noteWatchdogPlaybackStart(getPlaybackProgressMs() / 1000);
+  syncPrebufferPriority('resume');
   dlog(
     `MS/player resume reason=${reason} ${describeMediaSessionPausePolicy()} ${keepAliveDebugState()} active=${isGaplessActive() ? (isGaplessPlaying() ? 'gapless-playing' : 'gapless-paused') : playerElement?.paused ? 'paused' : 'playing'}`
   );
@@ -2435,6 +2544,7 @@ export const setProgress = (progress: number): void => {
   ) {
     pendingSeekSec = null;
   }
+  syncPrebufferPriority('seek');
   dlog(
     `SEEK native target=${target.toFixed(1)}s paused=${playerElement.paused ? 1 : 0} readyState=${readyState}${pendingSeekSec != null ? ' pending' : ''}`
   );

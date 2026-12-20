@@ -179,10 +179,10 @@ const readBlobArrayBuffer = async (blob: Blob): Promise<ArrayBuffer> => {
 };
 
 const decodeEntryBuffer = async (audioCtx: AudioContext, entry: PrebufferEntry): Promise<AudioBuffer> => {
+  // readBlobArrayBuffer() allocates a fresh ArrayBuffer per call, so detaching it
+  // in decodeAudioData cannot mutate entry.blob and avoids an extra 50-85 MB copy.
   const raw = await readBlobArrayBuffer(entry.blob);
-  // Copy buffer because decodeAudioData detaches the passed ArrayBuffer.
-  const copy = raw.slice(0);
-  return audioCtx.decodeAudioData(copy);
+  return audioCtx.decodeAudioData(raw);
 };
 
 const bindActiveSourceEnded = (source: AudioBufferSourceNode, gen: number): void => {

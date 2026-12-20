@@ -46,6 +46,7 @@ export interface PrebufferStats {
   cachedRemoteSrcs: string[];
   pinnedSrc: string | null;
   inFlightSrc: string | null;
+  yielded: boolean;
   revokedCount: number;
 }
 
@@ -119,6 +120,7 @@ const failedAt = new Map<string, number>();
 let windowGeneration = 0;
 let pumpRunning = false;
 let pumpPending = false;
+let yieldedForActiveStream = false;
 let revokedCount = 0;
 
 interface InFlightFetch {
@@ -369,6 +371,7 @@ const fetchTrackWithinBudget = async (
 };
 
 const pumpPrefetchQueue = async (): Promise<void> => {
+  if (yieldedForActiveStream) return;
   if (pumpRunning) {
     pumpPending = true;
     return;
@@ -378,11 +381,12 @@ const pumpPrefetchQueue = async (): Promise<void> => {
   try {
     do {
       pumpPending = false;
+      if (yieldedForActiveStream) break;
       const gen = windowGeneration;
       const budget = activeBudgetBytes();
 
       for (let slotIndex = 0; slotIndex < upcomingQueue.length; slotIndex++) {
-        if (gen !== windowGeneration) break;
+        if (gen !== windowGeneration || yieldedForActiveStream) break;
 
         const remoteSrc = upcomingQueue[slotIndex];
         if (!remoteSrc || !isFetchableAudioUrl(remoteSrc)) continue;
@@ -546,10 +550,35 @@ export const setQueueWindow = ({
   }
 };
 
+/**
+ * Yield background pre-buffering to the active remote audio stream.
+ * While yielded, any in-flight fetch is immediately aborted (without applying failure backoff)
+ * and no new pre-fetches start until released (active stream buffered, local source, or paused).
+ */
+export const setPrebufferYielded = (yielded: boolean, reason: string = 'priority'): void => {
+  const next = Boolean(yielded);
+  if (yieldedForActiveStream === next) return;
+  yieldedForActiveStream = next;
+  if (next) {
+    if (inFlight) {
+      abortInFlight(`yield:${reason}`);
+    }
+    dlog(`PREBUF yield on reason=${reason}`);
+  } else {
+    dlog(`PREBUF yield off reason=${reason}`);
+    if (upcomingQueue.length > 0) {
+      void pumpPrefetchQueue();
+    }
+  }
+};
+
+/** Return true while background pre-buffering is yielded to the active remote audio stream. */
+export const isPrebufferYielded = (): boolean => yieldedForActiveStream;
+
 /** Kick the sequential pre-buffer loop (e.g. when returning online after a dead zone). */
 export const resumePrebufferPump = (): void => {
   failedAt.clear();
-  if (upcomingQueue.length > 0) {
+  if (!yieldedForActiveStream && upcomingQueue.length > 0) {
     void pumpPrefetchQueue();
   }
 };
@@ -590,6 +619,7 @@ export const isPrebufferedBlobUrl = (src: string | null | undefined): boolean =>
 export const clearPrebuffer = (reason: string = 'clear'): void => {
   windowGeneration += 1;
   abortInFlight(reason);
+  yieldedForActiveStream = false;
   pinnedRemoteSrc = null;
   upcomingQueue = [];
   failedAt.clear();
@@ -614,6 +644,7 @@ export const getPrebufferStats = (): PrebufferStats => ({
   cachedRemoteSrcs: Array.from(entries.keys()),
   pinnedSrc: pinnedRemoteSrc,
   inFlightSrc: inFlight?.remoteSrc ?? null,
+  yielded: yieldedForActiveStream,
   revokedCount,
 });
 
