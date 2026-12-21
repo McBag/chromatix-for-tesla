@@ -1,0 +1,386 @@
+// Tests generated using AI
+
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+
+import type { PauseSource } from 'js/services/pauseLock';
+
+const { storeState, fakeAudio, fakePlayer, dlogMock, dispatchMock, playerXMock } = vi.hoisted(() => {
+  const storeState = {
+    playerModel: {
+      playerPlaying: true,
+    },
+    sessionModel: {
+      _manualPause: false,
+      optionPauseWhenHiddenOrClosed: true as boolean | undefined,
+      playingTrackIndex: 0,
+      playingTrackKeys: [0],
+      playingTrackList: [{ duration: 180000, albumId: 'album-1' }],
+      playingTrackCount: 1,
+      playingAlbumId: 'album-1',
+      autoPlayPreviousAlbumOnAlbumEnd: false,
+      _adjacentAlbumPrefetched: true,
+    },
+  };
+
+  const fakeAudio = {
+    paused: false,
+    currentTime: 42.5,
+    pause: vi.fn(() => {
+      fakeAudio.paused = true;
+    }),
+  };
+
+  const fakePlayer = {
+    manualPause: false,
+    hardStopped: false,
+    pauseSource: null as PauseSource | null,
+    audible: true,
+    progressMs: 42500,
+  };
+
+  const dlogMock = vi.fn();
+
+  const dispatchMock = {
+    playerModel: {
+      playerPause: vi.fn((source: PauseSource = 'user') => {
+        storeState.playerModel.playerPlaying = false;
+        storeState.sessionModel._manualPause = true;
+        fakePlayer.manualPause = true;
+        fakePlayer.pauseSource = source;
+        fakePlayer.audible = false;
+        fakeAudio.paused = true;
+      }),
+      playerResume: vi.fn((_reason?: string) => {
+        storeState.playerModel.playerPlaying = true;
+        storeState.sessionModel._manualPause = false;
+        fakePlayer.manualPause = false;
+        fakePlayer.hardStopped = false;
+        fakePlayer.pauseSource = null;
+        fakePlayer.audible = true;
+        fakeAudio.paused = false;
+      }),
+      updateNextTrack: vi.fn(),
+      prefetchAdjacentAlbum: vi.fn(),
+    },
+  };
+
+  const playerXMock = {
+    getSeekGeneration: vi.fn(() => 0),
+    getPlaybackProgressMs: vi.fn(() => fakePlayer.progressMs),
+    getCurrentDuration: vi.fn(() => 180),
+    getCurrentPlayerElement: vi.fn(() => fakeAudio as unknown as HTMLAudioElement),
+    getPauseSource: vi.fn(() => fakePlayer.pauseSource),
+    isManualPause: vi.fn(() => fakePlayer.manualPause),
+    isHardStopped: vi.fn(() => fakePlayer.hardStopped),
+    isActivePlaybackAudible: vi.fn(() => fakePlayer.audible),
+    isNetworkStallActive: vi.fn(() => false),
+    isStallRecoveryActive: vi.fn(() => false),
+    runBackgroundPlaybackTick: vi.fn(),
+    ensureAudioKeepAlive: vi.fn(),
+    handleBecameHidden: vi.fn(),
+    nudgeActivePlayback: vi.fn(),
+    ensureHiddenLoadRecovery: vi.fn(),
+    maybeWarmStartNext: vi.fn(),
+    requestTrackAdvance: vi.fn(),
+    logSuppressedPhantomPlay: vi.fn(),
+  };
+
+  return { storeState, fakeAudio, fakePlayer, dlogMock, dispatchMock, playerXMock };
+});
+
+vi.mock('react-redux', () => ({
+  useDispatch: () => dispatchMock,
+  useSelector: (selector: (state: typeof storeState) => unknown) => selector(storeState),
+}));
+
+vi.mock('js/debug/audioDebug', () => ({
+  dlog: (...args: unknown[]) => dlogMock(...args),
+}));
+
+vi.mock('js/services/player', () => playerXMock);
+
+import usePlaybackKeepAlive, { lifecycleHidePauseDebounceMs } from './usePlaybackKeepAlive';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const setDocumentVisibility = (state: 'visible' | 'hidden') => {
+  Object.defineProperty(document, 'visibilityState', {
+    configurable: true,
+    value: state,
+  });
+  Object.defineProperty(document, 'hidden', {
+    configurable: true,
+    value: state === 'hidden',
+  });
+};
+
+const HookHost = () => {
+  usePlaybackKeepAlive();
+  return null;
+};
+
+describe('Testing "usePlaybackKeepAlive" lifecycle pause and resume', () => {
+  let root: Root;
+  let container: HTMLDivElement;
+  let mediaSessionState: { playbackState: string };
+
+  const renderHost = () => {
+    act(() => {
+      root.render(createElement(HookHost));
+    });
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.clearAllMocks();
+
+    storeState.playerModel.playerPlaying = true;
+    storeState.sessionModel._manualPause = false;
+    storeState.sessionModel.optionPauseWhenHiddenOrClosed = true;
+    fakePlayer.manualPause = false;
+    fakePlayer.hardStopped = false;
+    fakePlayer.pauseSource = null;
+    fakePlayer.audible = true;
+    fakePlayer.progressMs = 42500;
+    fakeAudio.paused = false;
+    fakeAudio.currentTime = 42.5;
+
+    setDocumentVisibility('visible');
+
+    mediaSessionState = { playbackState: 'playing' };
+    Object.defineProperty(navigator, 'mediaSession', {
+      configurable: true,
+      value: mediaSessionState,
+    });
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    renderHost();
+  });
+
+  afterEach(() => {
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+    setDocumentVisibility('visible');
+    vi.useRealTimers();
+  });
+
+  test('pauses after debounce on visibilitychange(hidden) without keep-alive nudges when enabled', () => {
+    setDocumentVisibility('hidden');
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+
+    // Not paused yet before debounce completes, and no keep-alive nudges fired.
+    expect(dispatchMock.playerModel.playerPause).not.toHaveBeenCalled();
+    expect(playerXMock.ensureAudioKeepAlive).not.toHaveBeenCalled();
+    expect(playerXMock.handleBecameHidden).not.toHaveBeenCalled();
+    expect(playerXMock.nudgeActivePlayback).not.toHaveBeenCalled();
+
+    act(() => {
+      vi.advanceTimersByTime(lifecycleHidePauseDebounceMs);
+    });
+
+    expect(dispatchMock.playerModel.playerPause).toHaveBeenCalledTimes(1);
+    expect(dispatchMock.playerModel.playerPause).toHaveBeenCalledWith('lifecycle');
+    expect(playerXMock.ensureAudioKeepAlive).not.toHaveBeenCalled();
+    expect(playerXMock.handleBecameHidden).not.toHaveBeenCalled();
+    expect(playerXMock.nudgeActivePlayback).not.toHaveBeenCalled();
+    expect(dlogMock).toHaveBeenCalledWith(expect.stringContaining('LIFECYCLE visibilitychange visibility=hidden'));
+    expect(dlogMock).toHaveBeenCalledWith(expect.stringContaining('pausedByLifecycle=1'));
+  });
+
+  test('does not pause if visibility returns to visible within debounce window', () => {
+    setDocumentVisibility('hidden');
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+
+    act(() => {
+      vi.advanceTimersByTime(lifecycleHidePauseDebounceMs - 50);
+    });
+    expect(dispatchMock.playerModel.playerPause).not.toHaveBeenCalled();
+
+    setDocumentVisibility('visible');
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+
+    act(() => {
+      vi.advanceTimersByTime(lifecycleHidePauseDebounceMs * 2);
+    });
+
+    expect(dispatchMock.playerModel.playerPause).not.toHaveBeenCalled();
+    expect(dispatchMock.playerModel.playerResume).not.toHaveBeenCalled();
+  });
+
+  test('auto-resumes on visibilitychange(visible) and pageshow after lifecycle pause', () => {
+    setDocumentVisibility('hidden');
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      vi.advanceTimersByTime(lifecycleHidePauseDebounceMs);
+    });
+    renderHost();
+    expect(dispatchMock.playerModel.playerPause).toHaveBeenCalledWith('lifecycle');
+
+    setDocumentVisibility('visible');
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    renderHost();
+
+    expect(dispatchMock.playerModel.playerResume).toHaveBeenCalledTimes(1);
+    expect(dispatchMock.playerModel.playerResume).toHaveBeenCalledWith('lifecycle-resume');
+
+    // Now pause via pagehide and resume via pageshow
+    const pageHideEvent = new Event('pagehide') as PageTransitionEvent;
+    Object.defineProperty(pageHideEvent, 'persisted', { value: true });
+    act(() => {
+      window.dispatchEvent(pageHideEvent);
+    });
+    renderHost();
+
+    const pageShowEvent = new Event('pageshow') as PageTransitionEvent;
+    Object.defineProperty(pageShowEvent, 'persisted', { value: true });
+    act(() => {
+      window.dispatchEvent(pageShowEvent);
+    });
+
+    expect(dispatchMock.playerModel.playerResume).toHaveBeenCalledTimes(2);
+    expect(dispatchMock.playerModel.playerResume).toHaveBeenLastCalledWith('lifecycle-resume');
+  });
+
+  test('never auto-resumes a manual pause across hidden -> visible or pageshow', () => {
+    storeState.playerModel.playerPlaying = false;
+    storeState.sessionModel._manualPause = true;
+    fakePlayer.manualPause = true;
+    fakePlayer.pauseSource = 'user';
+    fakePlayer.audible = false;
+    fakeAudio.paused = true;
+    renderHost();
+
+    setDocumentVisibility('hidden');
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      vi.advanceTimersByTime(lifecycleHidePauseDebounceMs * 2);
+    });
+
+    expect(dispatchMock.playerModel.playerPause).not.toHaveBeenCalled();
+
+    setDocumentVisibility('visible');
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      window.dispatchEvent(new Event('pageshow'));
+    });
+
+    expect(dispatchMock.playerModel.playerResume).not.toHaveBeenCalled();
+  });
+
+  test('does not auto-resume if user pressed Stop or manually paused while hidden', () => {
+    setDocumentVisibility('hidden');
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      vi.advanceTimersByTime(lifecycleHidePauseDebounceMs);
+    });
+    renderHost();
+
+    // User triggers hard stop while hidden
+    fakePlayer.hardStopped = true;
+    fakePlayer.pauseSource = 'exit';
+
+    setDocumentVisibility('visible');
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+
+    expect(dispatchMock.playerModel.playerResume).not.toHaveBeenCalled();
+  });
+
+  test('pauses immediately and synchronously on pagehide (persisted false & true) and freeze', () => {
+    // 1. pagehide with persisted: false
+    const hideNonPersisted = new Event('pagehide') as PageTransitionEvent;
+    Object.defineProperty(hideNonPersisted, 'persisted', { value: false });
+    act(() => {
+      window.dispatchEvent(hideNonPersisted);
+    });
+
+    expect(fakeAudio.pause).toHaveBeenCalledTimes(1);
+    expect(mediaSessionState.playbackState).toBe('paused');
+    expect(dispatchMock.playerModel.playerPause).toHaveBeenCalledTimes(1);
+    expect(dispatchMock.playerModel.playerPause).toHaveBeenCalledWith('lifecycle');
+    expect(dlogMock).toHaveBeenCalledWith(expect.stringContaining('LIFECYCLE pagehide'));
+    expect(dlogMock).toHaveBeenCalledWith(expect.stringContaining('persisted=0'));
+
+    // Resume via pageshow
+    renderHost();
+    act(() => {
+      window.dispatchEvent(new Event('pageshow'));
+    });
+    renderHost();
+    mediaSessionState.playbackState = 'playing';
+
+    // 2. pagehide with persisted: true
+    const hidePersisted = new Event('pagehide') as PageTransitionEvent;
+    Object.defineProperty(hidePersisted, 'persisted', { value: true });
+    act(() => {
+      window.dispatchEvent(hidePersisted);
+    });
+
+    expect(fakeAudio.pause).toHaveBeenCalledTimes(2);
+    expect(mediaSessionState.playbackState).toBe('paused');
+    expect(dispatchMock.playerModel.playerPause).toHaveBeenCalledTimes(2);
+    expect(dlogMock).toHaveBeenCalledWith(expect.stringContaining('persisted=1'));
+
+    // Resume via pageshow
+    renderHost();
+    act(() => {
+      window.dispatchEvent(new Event('pageshow'));
+    });
+    renderHost();
+    mediaSessionState.playbackState = 'playing';
+
+    // 3. freeze -> immediate synchronous pause, resume -> auto-resume
+    act(() => {
+      document.dispatchEvent(new Event('freeze'));
+    });
+
+    expect(fakeAudio.pause).toHaveBeenCalledTimes(3);
+    expect(mediaSessionState.playbackState).toBe('paused');
+    expect(dispatchMock.playerModel.playerPause).toHaveBeenCalledTimes(3);
+    expect(dlogMock).toHaveBeenCalledWith(expect.stringContaining('LIFECYCLE freeze'));
+
+    renderHost();
+    act(() => {
+      document.dispatchEvent(new Event('resume'));
+    });
+    expect(dispatchMock.playerModel.playerResume).toHaveBeenLastCalledWith('lifecycle-resume');
+  });
+
+  test('preserves background keep-alive behavior when optionPauseWhenHiddenOrClosed is disabled', () => {
+    storeState.sessionModel.optionPauseWhenHiddenOrClosed = false;
+    renderHost();
+
+    setDocumentVisibility('hidden');
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      vi.advanceTimersByTime(lifecycleHidePauseDebounceMs * 2);
+    });
+
+    expect(dispatchMock.playerModel.playerPause).not.toHaveBeenCalled();
+    expect(playerXMock.ensureAudioKeepAlive).toHaveBeenCalled();
+    expect(playerXMock.handleBecameHidden).toHaveBeenCalled();
+    expect(playerXMock.nudgeActivePlayback).toHaveBeenCalled();
+
+    // pagehide and freeze also keep background keep-alive instead of pausing
+    act(() => {
+      window.dispatchEvent(new Event('pagehide'));
+      document.dispatchEvent(new Event('freeze'));
+    });
+    expect(dispatchMock.playerModel.playerPause).not.toHaveBeenCalled();
+    expect(fakeAudio.pause).not.toHaveBeenCalled();
+  });
+});

@@ -11,7 +11,7 @@ import { mediaSessionPausePolicy } from './mediaSessionPausePolicy';
 // ======================================================================
 
 /** Origin of the active pause lock. */
-export type PauseSource = 'user' | 'media-session' | 'external' | 'exit' | 'init';
+export type PauseSource = 'user' | 'media-session' | 'external' | 'exit' | 'init' | 'lifecycle';
 
 /** Snapshot of the persistent pause-lock state. */
 export type PauseLockSnapshot = {
@@ -40,7 +40,7 @@ export type MediaSessionPlayDecisionInput = {
 // ======================================================================
 
 const STORAGE_KEY = 'chromatix_pause_lock_v1';
-const VALID_SOURCES = new Set<PauseSource>(['user', 'media-session', 'external', 'exit', 'init']);
+const VALID_SOURCES = new Set<PauseSource>(['user', 'media-session', 'external', 'exit', 'init', 'lifecycle']);
 
 const state: PauseLockSnapshot = {
   userPaused: false,
@@ -172,8 +172,14 @@ export const engagePauseLock = (
 ): PauseLockSnapshot => {
   const now = opts?.now ?? Date.now();
 
-  // Never downgrade an existing user/media-session/external/exit pause to 'init'.
-  if (source === 'init' && state.userPaused && state.source && state.source !== 'init') {
+  // Never downgrade an existing user/media-session/external/exit pause to 'init' or 'lifecycle'.
+  if (
+    (source === 'init' || source === 'lifecycle') &&
+    state.userPaused &&
+    state.source &&
+    state.source !== 'init' &&
+    state.source !== 'lifecycle'
+  ) {
     return getPauseLockState();
   }
   // Never downgrade an active exit-signal pause to a weaker pause source.

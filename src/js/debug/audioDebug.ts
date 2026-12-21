@@ -153,6 +153,13 @@ const elLabel = (el: any): string => {
   return `#${id}:${role}`;
 };
 
+const activeAudioSummary = (): string => {
+  const el = activeElementGetter?.();
+  if (!el) return 'audio=none';
+  const ct = Number.isFinite(el.currentTime) ? el.currentTime.toFixed(1) : '?';
+  return `paused=${el.paused ? 1 : 0} t=${ct}`;
+};
+
 const elState = (el: any): string => {
   const ct = Number.isFinite(el?.currentTime) ? el.currentTime.toFixed(1) : '?';
   return `p=${el?.paused ? 1 : 0} rs=${el?.readyState} t=${ct}`;
@@ -282,7 +289,9 @@ const install = (): void => {
       if (typeof handler !== 'function') return origSetActionHandler(action, handler);
       return origSetActionHandler(action, (details: any) => {
         const extra = details?.seekTime != null ? ` seekTime=${details.seekTime}` : '';
-        dlog(`MS ACTION ${action}${extra} hidden=${document.hidden ? 1 : 0}`);
+        dlog(
+          `MS ACTION ${action}${extra} visibility=${document.visibilityState} hidden=${document.hidden ? 1 : 0} ${activeAudioSummary()}`
+        );
         return handler(details);
       });
     };
@@ -358,11 +367,25 @@ const install = (): void => {
   // PAGE LIFECYCLE / VIEWPORT
   // ----------------------------------------------------------------------
 
-  document.addEventListener('visibilitychange', () => dlog(`PAGE visibility=${document.visibilityState}`));
-  document.addEventListener('freeze', () => dlog('PAGE freeze'));
-  document.addEventListener('resume', () => dlog('PAGE resume'));
-  window.addEventListener('pagehide', () => dlog('PAGE pagehide'));
-  window.addEventListener('pageshow', (e: any) => dlog(`PAGE pageshow persisted=${e?.persisted ? 1 : 0}`));
+  document.addEventListener('visibilitychange', () =>
+    dlog(`PAGE visibility=${document.visibilityState} ${activeAudioSummary()}`)
+  );
+  document.addEventListener('freeze', () =>
+    dlog(`PAGE freeze visibility=${document.visibilityState} ${activeAudioSummary()}`)
+  );
+  document.addEventListener('resume', () =>
+    dlog(`PAGE resume visibility=${document.visibilityState} ${activeAudioSummary()}`)
+  );
+  window.addEventListener('pagehide', (e: any) =>
+    dlog(
+      `PAGE pagehide visibility=${document.visibilityState} persisted=${e?.persisted ? 1 : 0} ${activeAudioSummary()}`
+    )
+  );
+  window.addEventListener('pageshow', (e: any) =>
+    dlog(
+      `PAGE pageshow visibility=${document.visibilityState} persisted=${e?.persisted ? 1 : 0} ${activeAudioSummary()}`
+    )
+  );
   window.addEventListener('focus', () => dlog('PAGE focus'));
   window.addEventListener('blur', () => dlog('PAGE blur'));
   window.addEventListener('resize', () => dlog(`PAGE resize ${viewport()}`));
