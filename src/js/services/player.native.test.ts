@@ -636,10 +636,24 @@ describe('Player Service', () => {
       await Promise.resolve();
     });
 
-    test('defaults hold the session, keep the silent loop playing, and do not register stop', () => {
+    test('defaults hold the session, keep the silent loop playing, and register stop as pause', () => {
       expect(player.mediaSessionPausePolicy.keepMediaSessionOnManualPause).toBe(true);
       expect(player.mediaSessionPausePolicy.keepSilentKeepAlivePlayingOnPause).toBe(true);
-      expect(player.mediaSessionPausePolicy.registerMediaSessionStopAsPause).toBe(false);
+      expect(player.mediaSessionPausePolicy.registerMediaSessionStopAsPause).toBe(true);
+    });
+
+    test('lifecycle pause keeps Media Session claimed and the silent loop playing', () => {
+      const silent = silentEl();
+      expect(silent).toBeTruthy();
+      const silentSrc = silent!.src;
+
+      player.pause('lifecycle');
+
+      expect(elementA().paused).toBe(true);
+      expect(navigator.mediaSession.playbackState).toBe('paused');
+      expect(navigator.mediaSession.metadata?.title).toBe('Hungry for Life');
+      expect(lastCtx?.state).not.toBe('closed');
+      expect(silent!.src).toBe(silentSrc);
     });
 
     test('pause keeps Media Session claimed and the silent loop playing', async () => {

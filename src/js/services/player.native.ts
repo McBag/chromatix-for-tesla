@@ -2065,11 +2065,12 @@ export const setManualPause = (paused: boolean, source: PauseSource = 'user'): v
     return;
   }
   if (source === 'lifecycle') {
-    stopAudioKeepAlive();
+    holdAudioKeepAliveForPause();
+    syncHiddenMediaSession();
     if ('mediaSession' in navigator) {
       navigator.mediaSession.playbackState = 'paused';
     }
-    dlog(`MS pause lifecycle stopped keep-alive ${describeMediaSessionPausePolicy()} ${keepAliveDebugState()}`);
+    dlog(`MS pause lifecycle hold ${describeMediaSessionPausePolicy()} ${keepAliveDebugState()}`);
     return;
   }
   if (mediaSessionPausePolicy.keepMediaSessionOnManualPause) {

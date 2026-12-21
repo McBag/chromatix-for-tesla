@@ -10,7 +10,7 @@ export type MediaSessionPausePolicy = {
   keepSilentKeepAlivePlayingOnPause: boolean;
   /**
    * Map Media Session `stop` to a session-preserving pause.
-   * Off by default — registering it may change the Tesla centre icon.
+   * On by default so the Tesla media bar square toggles pause/resume; disable with ?msStop=0.
    */
   registerMediaSessionStopAsPause: boolean;
   /**
@@ -36,7 +36,7 @@ export type MediaSessionPausePolicy = {
 export const defaultMediaSessionPausePolicy: MediaSessionPausePolicy = {
   keepMediaSessionOnManualPause: true,
   keepSilentKeepAlivePlayingOnPause: true,
-  registerMediaSessionStopAsPause: false,
+  registerMediaSessionStopAsPause: true,
   pauseLockEnabled: true,
   exitPauseLockMinutes: 2,
   allowMediaSessionResumeAfterExitLock: true,
@@ -46,7 +46,7 @@ export const mediaSessionPausePolicy: MediaSessionPausePolicy = {
   ...defaultMediaSessionPausePolicy,
 };
 
-const STORAGE_KEY = 'chromatix_debug_ms_policy_v3';
+const STORAGE_KEY = 'chromatix_debug_ms_policy_v4';
 const DEBUG_FLAG_KEY = 'chromatix_debug';
 
 const searchBoolKeyMap = {

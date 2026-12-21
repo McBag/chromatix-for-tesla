@@ -23,7 +23,7 @@ describe('mediaSessionPausePolicy', () => {
     expect(mediaSessionPausePolicy.exitPauseLockMinutes).toBe(2);
     expect(mediaSessionPausePolicy.allowMediaSessionResumeAfterExitLock).toBe(true);
     expect(describeMediaSessionPausePolicy()).toBe(
-      'hold=1 silentPlaying=1 stopAsPause=0 pauseLock=1 lockMin=2 exitTapResume=1'
+      'hold=1 silentPlaying=1 stopAsPause=1 pauseLock=1 lockMin=2 exitTapResume=1'
     );
   });
 
@@ -50,6 +50,7 @@ describe('mediaSessionPausePolicy', () => {
   });
 
   test('parses debug URL flags', () => {
+    expect(parseMediaSessionPausePolicySearch('?msStop=0')).toEqual({ registerMediaSessionStopAsPause: false });
     expect(parseMediaSessionPausePolicySearch('?msSilent=1&msHold=0&msStop=1')).toEqual({
       keepMediaSessionOnManualPause: false,
       keepSilentKeepAlivePlayingOnPause: true,
