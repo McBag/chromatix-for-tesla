@@ -33,6 +33,7 @@ export interface GaplessCallbacks {
   onTrackPromoted: (newRemoteSrc: string) => void;
   onTrackEnded: (endedRemoteSrc: string) => void;
   onError: (remoteSrc: string, error: unknown) => void;
+  onInterrupted?: (state: string) => void;
 }
 
 export interface GaplessStateSnapshot {
@@ -88,6 +89,8 @@ let callbacks: GaplessCallbacks = {
 
 let ctx: AudioContext | null = null;
 let gainNode: GainNode | null = null;
+let lastGaplessCtxState: AudioContextState | null = null;
+let gaplessCtxStateHandler: (() => void) | null = null;
 
 let active: ActiveTrackState | null = null;
 let decodedNext: { remoteSrc: string; buffer: AudioBuffer } | null = null;
@@ -136,6 +139,20 @@ const ensureContext = (): AudioContext | null => {
       return null;
     }
     ctx = instance;
+    lastGaplessCtxState = ctx.state;
+    gaplessCtxStateHandler = () => {
+      if (!ctx) return;
+      const prevState = lastGaplessCtxState;
+      const nextState = ctx.state;
+      lastGaplessCtxState = nextState;
+      dlog(`AUDIO-CTX gapless statechange ${prevState ?? 'unknown'}->${nextState} active=${active ? 1 : 0}`);
+      const isInterrupted =
+        nextState === ('interrupted' as AudioContextState) || (nextState === 'suspended' && prevState === 'running');
+      if (isInterrupted && active) {
+        callbacks.onInterrupted?.(nextState);
+      }
+    };
+    ctx.addEventListener?.('statechange', gaplessCtxStateHandler);
     gainNode = ctx.createGain();
     gainNode.gain.value = volume01;
     gainNode.connect(ctx.destination);
@@ -764,6 +781,15 @@ export const stopGapless = (opts?: { closeContext?: boolean }): void => {
   desiredNextRemoteSrc = null;
 
   if (opts?.closeContext && ctx) {
+    if (gaplessCtxStateHandler) {
+      try {
+        ctx.removeEventListener?.('statechange', gaplessCtxStateHandler);
+      } catch {
+        // ignore
+      }
+      gaplessCtxStateHandler = null;
+    }
+    lastGaplessCtxState = null;
     try {
       gainNode?.disconnect();
     } catch {

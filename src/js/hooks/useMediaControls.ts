@@ -179,6 +179,7 @@ const useMediaControls = (handlers: MediaControlHandlers): null => {
           playIntentGuardMs: playIntentPauseGuardMs,
           isManualPause: playerX.isManualPause(),
           isMediaSessionManualPause: isMediaSessionManualPause(),
+          isLifecyclePause: playerX.getPauseSource() === 'lifecycle',
           msSinceLastMediaSessionPause: sinceLastPause,
           isHardStopped: playerX.isHardStopped() || playerX.getPauseSource() === 'exit',
           exitLockRemainingMs: playerX.exitLockRemainingMs(),

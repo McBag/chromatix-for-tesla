@@ -25,6 +25,7 @@ export type MediaSessionPauseActionInput = {
   playIntentGuardMs: number;
   isManualPause: boolean;
   isMediaSessionManualPause: boolean;
+  isLifecyclePause?: boolean;
   msSinceLastMediaSessionPause: number;
   duplicatePauseMs?: number;
   exitDuplicateGuardMs?: number;
@@ -49,6 +50,7 @@ export const resolveMediaSessionPauseAction = ({
   playIntentGuardMs,
   isManualPause,
   isMediaSessionManualPause,
+  isLifecyclePause = false,
   msSinceLastMediaSessionPause,
   duplicatePauseMs = mediaSessionDuplicatePauseMs,
   exitDuplicateGuardMs = mediaSessionExitDuplicateGuardMs,
@@ -69,6 +71,10 @@ export const resolveMediaSessionPauseAction = ({
   }
   if (isManualPause && isMediaSessionManualPause) {
     if (msSinceLastMediaSessionPause < duplicatePauseMs) return 'ignore-duplicate';
+    return 'resume';
+  }
+  if (isManualPause && isLifecyclePause) {
+    if (msSincePause < exitDuplicateGuardMs) return 'ignore-duplicate';
     return 'resume';
   }
   if (isManualPause) return 'ignore-in-app-pause';

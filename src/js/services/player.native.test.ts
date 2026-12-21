@@ -578,6 +578,8 @@ describe('Player Service', () => {
     let lastCtx: {
       state: string;
       close: () => Promise<void>;
+      resumeCount: number;
+      triggerStateChange: (nextState: string) => void;
     } | null;
 
     const silentEl = () => createdElements.find((el) => el.loop) ?? createdElements.find((el) => el.volume === 0.01);
@@ -585,10 +587,12 @@ describe('Player Service', () => {
     beforeEach(async () => {
       lastCtx = null;
       const FakeAudioContext = function FakeAudioContext() {
+        const stateListeners = new Set<() => void>();
         const ctx = {
           state: 'running',
           currentTime: 0,
           destination: {},
+          resumeCount: 0,
           createOscillator() {
             return {
               frequency: { value: 0 },
@@ -607,6 +611,7 @@ describe('Player Service', () => {
             };
           },
           resume() {
+            ctx.resumeCount += 1;
             ctx.state = 'running';
             return Promise.resolve();
           },
@@ -614,8 +619,16 @@ describe('Player Service', () => {
             ctx.state = 'closed';
             return Promise.resolve();
           },
-          addEventListener() {},
-          removeEventListener() {},
+          addEventListener(type: string, listener: () => void) {
+            if (type === 'statechange') stateListeners.add(listener);
+          },
+          removeEventListener(type: string, listener: () => void) {
+            if (type === 'statechange') stateListeners.delete(listener);
+          },
+          triggerStateChange(nextState: string) {
+            ctx.state = nextState;
+            stateListeners.forEach((listener) => listener());
+          },
         };
         lastCtx = ctx;
         return ctx;
@@ -852,6 +865,41 @@ describe('Player Service', () => {
       expect(silent!.src).toBe('');
       expect(lastCtx?.state).toBe('closed');
       expect(navigator.mediaSession.playbackState).toBe('paused');
+    });
+    test('AudioContext statechange to interrupted pauses active playback as external without fighting via resume()', async () => {
+      const pauseLock = await import('./pauseLock');
+      const onExternalPause = vi.fn();
+      player.setExternalPauseCallback(onExternalPause);
+      elementA().currentTime = 52;
+      elementA().mockTriggerEvent('timeupdate');
+      const resumesBefore = lastCtx!.resumeCount;
+
+      lastCtx!.triggerStateChange('interrupted');
+
+      expect(elementA().paused).toBe(true);
+      expect(onExternalPause).toHaveBeenCalledTimes(1);
+      expect(player.isManualPause()).toBe(true);
+      expect(pauseLock.getPauseSource()).toBe('external');
+      expect(lastCtx!.resumeCount).toBe(resumesBefore);
+      expect(lastCtx!.state).toBe('interrupted');
+      player.setExternalPauseCallback(null);
+    });
+
+    test('AudioContext statechange from running to suspended while visible pauses active playback as external', async () => {
+      const pauseLock = await import('./pauseLock');
+      const onExternalPause = vi.fn();
+      player.setExternalPauseCallback(onExternalPause);
+      Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+      elementA().currentTime = 33;
+      elementA().mockTriggerEvent('timeupdate');
+
+      lastCtx!.triggerStateChange('suspended');
+
+      expect(elementA().paused).toBe(true);
+      expect(onExternalPause).toHaveBeenCalledTimes(1);
+      expect(player.isManualPause()).toBe(true);
+      expect(pauseLock.getPauseSource()).toBe('external');
+      player.setExternalPauseCallback(null);
     });
   });
 });

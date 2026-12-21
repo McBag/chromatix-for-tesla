@@ -184,6 +184,7 @@ let onErrorCb: (params: { event: Event; playerElement: HTMLAudioElement }) => vo
 // 2) Looping near-silent HTMLAudioElement (claims the media/BT focus path)
 // Either alone can be suspended; together they survive much longer.
 let audioKeepAliveCtx: AudioContext | null = null;
+let lastAudioKeepAliveCtxState: AudioContextState | null = null;
 let audioKeepAliveOsc: OscillatorNode | null = null;
 let audioKeepAliveGain: GainNode | null = null;
 let silentLoopElement: HTMLAudioElement | null = null;
@@ -273,6 +274,11 @@ export const init = ({
     },
     onError: () => {
       // Caller handles transparent fallback to HTMLAudioElement.
+    },
+    onInterrupted: (state) => {
+      if (pausedByUser || hardStopped || !mediaSessionPausePolicy.pauseLockEnabled) return;
+      pauseGapless();
+      triggerExternalPause(`gapless-audio-context-${state}`);
     },
   });
 };
@@ -1293,9 +1299,41 @@ const bindAudioContextStateHandler = (ctx: AudioContext): void => {
       // ignore
     }
   }
+  lastAudioKeepAliveCtxState = ctx.state;
   keepAliveStateHandler = () => {
+    const prevState = lastAudioKeepAliveCtxState;
+    const nextState = ctx.state;
+    lastAudioKeepAliveCtxState = nextState;
+    dlog(`AUDIO-CTX keepAlive statechange ${prevState ?? 'unknown'}->${nextState} paused=${pausedByUser ? 1 : 0}`);
+
+    const isOsInterrupt =
+      nextState === ('interrupted' as AudioContextState) ||
+      (nextState === 'suspended' && prevState === 'running' && !isInMinimizePauseGrace());
+
+    if (isOsInterrupt) {
+      if (
+        !pausedByUser &&
+        !hardStopped &&
+        mediaSessionPausePolicy.pauseLockEnabled &&
+        (Boolean(playerElement?.src) || isGaplessActive())
+      ) {
+        if (playerElement) {
+          snapshotElementPosition(playerElement);
+          pauseElementIntentionally(playerElement);
+        }
+        if (isGaplessActive()) {
+          pauseGapless();
+        }
+        triggerExternalPause(`audio-context-${nextState}`);
+        return;
+      }
+      if (nextState === ('interrupted' as AudioContextState)) {
+        return;
+      }
+    }
+
     if (pausedByUser && !shouldHoldKeepAliveWhilePaused()) return;
-    if (ctx.state === 'suspended' || ctx.state === 'interrupted') {
+    if (nextState === 'suspended') {
       void ctx.resume().catch(() => null);
     }
   };
@@ -1314,7 +1352,10 @@ const ensureWebAudioKeepAlive = (): void => {
       bindAudioContextStateHandler(audioKeepAliveCtx);
     }
 
-    if (audioKeepAliveCtx.state === 'suspended' || audioKeepAliveCtx.state === 'interrupted') {
+    if (
+      audioKeepAliveCtx.state === 'suspended' ||
+      (!pausedByUser && audioKeepAliveCtx.state === ('interrupted' as AudioContextState))
+    ) {
       void audioKeepAliveCtx.resume().catch(() => null);
     }
 
@@ -1466,6 +1507,7 @@ export const stopAudioKeepAlive = (): void => {
   audioKeepAliveOsc = null;
   audioKeepAliveGain = null;
   audioKeepAliveCtx = null;
+  lastAudioKeepAliveCtxState = null;
 
   try {
     if (silentLoopElement) {

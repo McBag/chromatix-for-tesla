@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
 import { dlog } from 'js/debug/audioDebug';
@@ -12,6 +12,8 @@ const hiddenMainFallbackMs = 500;
 const wallClockEndEpsilonMs = 100;
 // Brief debounce on visibilitychange(hidden) so a momentary focus flash does not interrupt playback.
 export const lifecycleHidePauseDebounceMs = 250;
+// Brief debounce on window blur (e.g. voice assistant overlay stealing focus while page stays visible).
+export const lifecycleBlurPauseDebounceMs = 200;
 // Long recovery window after track change / minimize — Tesla re-kills streams late.
 const hiddenRecoveryBurstMs = [0, 100, 250, 500, 1000, 2000, 4000, 8000, 15000, 30000, 45000, 60000, 90000, 120000];
 
@@ -92,25 +94,39 @@ const usePlaybackKeepAlive = (): null => {
   const optionPauseWhenHiddenOrClosedRef = useRef(optionPauseWhenHiddenOrClosed);
   const pausedByLifecycleRef = useRef(false);
   const hidePauseTimerRef = useRef<number | null>(null);
+  const blurPauseTimerRef = useRef<number | null>(null);
+  const windowBlurredRef = useRef(false);
 
   playerPlayingRef.current = playerPlaying;
   manualPauseRef.current = manualPause;
   optionPauseWhenHiddenOrClosedRef.current = optionPauseWhenHiddenOrClosed;
 
-  const clearHidePauseTimer = () => {
+  const clearHidePauseTimer = useCallback(() => {
     if (hidePauseTimerRef.current != null) {
       window.clearTimeout(hidePauseTimerRef.current);
       hidePauseTimerRef.current = null;
     }
-  };
+  }, []);
+
+  const clearBlurPauseTimer = useCallback(() => {
+    if (blurPauseTimerRef.current != null) {
+      window.clearTimeout(blurPauseTimerRef.current);
+      blurPauseTimerRef.current = null;
+    }
+  }, []);
+
+  const clearPendingPauseTimers = useCallback(() => {
+    clearHidePauseTimer();
+    clearBlurPauseTimer();
+  }, [clearBlurPauseTimer, clearHidePauseTimer]);
 
   useEffect(() => {
     if (!optionPauseWhenHiddenOrClosed) {
-      clearHidePauseTimer();
+      clearPendingPauseTimers();
     }
-  }, [optionPauseWhenHiddenOrClosed]);
+  }, [clearPendingPauseTimers, optionPauseWhenHiddenOrClosed]);
 
-  useEffect(() => () => clearHidePauseTimer(), []);
+  useEffect(() => () => clearPendingPauseTimers(), [clearPendingPauseTimers]);
 
   const wasPausedRef = useRef(true);
 
@@ -197,7 +213,7 @@ const usePlaybackKeepAlive = (): null => {
     };
 
     const pauseForLifecycle = (eventName: string, opts: { immediate: boolean; persisted?: boolean }) => {
-      clearHidePauseTimer();
+      clearPendingPauseTimers();
       if (!optionPauseWhenHiddenOrClosedRef.current) return;
       if (!playerPlayingRef.current || isPausedNow()) {
         logLifecycle(eventName, { persisted: opts.persisted, action: 'skip-already-paused' });
@@ -230,7 +246,7 @@ const usePlaybackKeepAlive = (): null => {
     };
 
     const resumeFromLifecycleIfNeeded = (eventName: string, opts?: { persisted?: boolean }): boolean => {
-      clearHidePauseTimer();
+      clearPendingPauseTimers();
       if (!pausedByLifecycleRef.current) return false;
 
       const pauseSource = playerX.getPauseSource?.();
@@ -255,7 +271,13 @@ const usePlaybackKeepAlive = (): null => {
     };
 
     const runTick = () => {
-      if (!playerPlayingRef.current || isPausedNow() || hidePauseTimerRef.current != null) return;
+      if (
+        !playerPlayingRef.current ||
+        isPausedNow() ||
+        hidePauseTimerRef.current != null ||
+        blurPauseTimerRef.current != null
+      )
+        return;
       if (isDocumentHidden() && optionPauseWhenHiddenOrClosedRef.current) return;
 
       // Deduplicate ticks when worker + main interval fire close together.
@@ -533,14 +555,42 @@ const usePlaybackKeepAlive = (): null => {
       }
     };
 
-    // Keep MediaSession play/pause handlers from dropping us while hidden.
+    const handleBlur = () => {
+      windowBlurredRef.current = true;
+      if (optionPauseWhenHiddenOrClosedRef.current) {
+        if (!isPausedNow() && playerPlayingRef.current) {
+          clearBlurPauseTimer();
+          logLifecycle('blur', { action: 'debounce-pause' });
+          blurPauseTimerRef.current = window.setTimeout(() => {
+            blurPauseTimerRef.current = null;
+            if (!windowBlurredRef.current || !optionPauseWhenHiddenOrClosedRef.current) return;
+            pauseForLifecycle('blur', { immediate: false });
+          }, lifecycleBlurPauseDebounceMs);
+        } else {
+          logLifecycle('blur', { action: 'blur-while-paused' });
+        }
+      } else {
+        logLifecycle('blur', { action: 'keep-alive-blur' });
+      }
+    };
+
+    // Keep MediaSession play/pause handlers from dropping us while hidden,
+    // and auto-resume when returning from a lifecycle/blur pause.
     const handleFocus = () => {
+      windowBlurredRef.current = false;
+      clearBlurPauseTimer();
+      if (!isDocumentHidden() && resumeFromLifecycleIfNeeded('focus')) {
+        schedulePoll();
+        return;
+      }
       if (isPausedNow()) {
+        logLifecycle('focus', { action: 'stay-paused' });
         if (playerPlayingRef.current) {
           playerX.logSuppressedPhantomPlay('focus');
         }
         return;
       }
+      logLifecycle('focus', { action: playerPlayingRef.current ? 'focus-playing' : 'focus-idle' });
       if (playerPlayingRef.current) {
         playerX.ensureAudioKeepAlive();
         playerX.nudgeActivePlayback();
@@ -550,6 +600,7 @@ const usePlaybackKeepAlive = (): null => {
     schedulePoll();
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('pageshow', handlePageShow);
+    window.addEventListener('blur', handleBlur);
     window.addEventListener('focus', handleFocus);
     document.addEventListener('freeze', handleFreeze);
     document.addEventListener('resume', handleResume);
@@ -569,6 +620,7 @@ const usePlaybackKeepAlive = (): null => {
       }
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('pageshow', handlePageShow);
+      window.removeEventListener('blur', handleBlur);
       window.removeEventListener('focus', handleFocus);
       document.removeEventListener('freeze', handleFreeze);
       document.removeEventListener('resume', handleResume);
@@ -577,6 +629,9 @@ const usePlaybackKeepAlive = (): null => {
   }, [
     adjacentAlbumPrefetched,
     autoPlayPreviousAlbumOnAlbumEnd,
+    clearBlurPauseTimer,
+    clearHidePauseTimer,
+    clearPendingPauseTimers,
     dispatch,
     manualPause,
     playerPlaying,

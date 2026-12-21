@@ -100,7 +100,10 @@ vi.mock('js/debug/audioDebug', () => ({
 
 vi.mock('js/services/player', () => playerXMock);
 
-import usePlaybackKeepAlive, { lifecycleHidePauseDebounceMs } from './usePlaybackKeepAlive';
+import usePlaybackKeepAlive, {
+  lifecycleBlurPauseDebounceMs,
+  lifecycleHidePauseDebounceMs,
+} from './usePlaybackKeepAlive';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -382,5 +385,78 @@ describe('Testing "usePlaybackKeepAlive" lifecycle pause and resume', () => {
     });
     expect(dispatchMock.playerModel.playerPause).not.toHaveBeenCalled();
     expect(fakeAudio.pause).not.toHaveBeenCalled();
+  });
+
+  test('pauses on window blur after debounce and auto-resumes on window focus (voice overlay)', () => {
+    act(() => {
+      window.dispatchEvent(new Event('blur'));
+    });
+
+    expect(dispatchMock.playerModel.playerPause).not.toHaveBeenCalled();
+
+    act(() => {
+      vi.advanceTimersByTime(lifecycleBlurPauseDebounceMs);
+    });
+    renderHost();
+
+    expect(dispatchMock.playerModel.playerPause).toHaveBeenCalledTimes(1);
+    expect(dispatchMock.playerModel.playerPause).toHaveBeenCalledWith('lifecycle');
+    expect(dlogMock).toHaveBeenCalledWith(expect.stringContaining('LIFECYCLE blur'));
+
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    renderHost();
+
+    expect(dispatchMock.playerModel.playerResume).toHaveBeenCalledTimes(1);
+    expect(dispatchMock.playerModel.playerResume).toHaveBeenCalledWith('lifecycle-resume');
+    expect(dlogMock).toHaveBeenCalledWith(expect.stringContaining('LIFECYCLE focus'));
+  });
+
+  test('does not pause on a brief blur -> focus flash shorter than the debounce window', () => {
+    act(() => {
+      window.dispatchEvent(new Event('blur'));
+      vi.advanceTimersByTime(lifecycleBlurPauseDebounceMs - 40);
+    });
+    expect(dispatchMock.playerModel.playerPause).not.toHaveBeenCalled();
+
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+      vi.advanceTimersByTime(lifecycleBlurPauseDebounceMs * 2);
+    });
+
+    expect(dispatchMock.playerModel.playerPause).not.toHaveBeenCalled();
+    expect(dispatchMock.playerModel.playerResume).not.toHaveBeenCalled();
+  });
+
+  test('never auto-resumes a manual pause across window blur -> focus', () => {
+    storeState.playerModel.playerPlaying = false;
+    storeState.sessionModel._manualPause = true;
+    fakePlayer.manualPause = true;
+    fakePlayer.pauseSource = 'user';
+    fakePlayer.audible = false;
+    fakeAudio.paused = true;
+    renderHost();
+
+    act(() => {
+      window.dispatchEvent(new Event('blur'));
+      vi.advanceTimersByTime(lifecycleBlurPauseDebounceMs * 2);
+      window.dispatchEvent(new Event('focus'));
+    });
+
+    expect(dispatchMock.playerModel.playerPause).not.toHaveBeenCalled();
+    expect(dispatchMock.playerModel.playerResume).not.toHaveBeenCalled();
+  });
+
+  test('does not pause on window blur when optionPauseWhenHiddenOrClosed is disabled', () => {
+    storeState.sessionModel.optionPauseWhenHiddenOrClosed = false;
+    renderHost();
+
+    act(() => {
+      window.dispatchEvent(new Event('blur'));
+      vi.advanceTimersByTime(lifecycleBlurPauseDebounceMs * 2);
+    });
+
+    expect(dispatchMock.playerModel.playerPause).not.toHaveBeenCalled();
   });
 });

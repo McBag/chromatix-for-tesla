@@ -316,4 +316,19 @@ describe('Testing "useMediaControls" Tesla-bar square taps and pause lock', () =
     expect(playerX.setProgress).toHaveBeenCalledTimes(2);
     expect(fake.suppressed).toEqual(['ms-seekto', 'ms-seekbackward', 'ms-seekto']);
   });
+
+  test('after a lifecycle pause (blur/hide), a deliberate Tesla-bar tap resumes playback after the duplicate guard', () => {
+    handlers.pause('lifecycle');
+
+    // Immediate echo within 700ms is ignored
+    wait(200);
+    tap();
+    expect(handlers.play).not.toHaveBeenCalled();
+
+    // Deliberate tap after duplicate guard resumes cleanly
+    wait(1000);
+    tap();
+    expect(handlers.play).toHaveBeenCalledTimes(1);
+    expect(fake.manualPause).toBe(false);
+  });
 });
