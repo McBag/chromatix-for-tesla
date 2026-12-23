@@ -393,7 +393,11 @@ const effects = (dispatch) => {
       dispatch.appModel.setAppState({
         errorFastestConnection: false,
       });
-      dispatch.sessionModel.unsetCurrentServer();
+      if (rootState.sessionModel.currentServer) {
+        bridge.retryServerConnection();
+      } else {
+        dispatch.sessionModel.unsetCurrentServer();
+      }
     },
 
     dismissErrorLibraries(payload, rootState) {
@@ -471,6 +475,7 @@ const effects = (dispatch) => {
     clearUserState(payload, rootState) {
       console.log('%c--- clearUserState ---', 'color:#07a098');
       bridge.clearArtistCache();
+      bridge.clearServerConnectRetry();
       dispatch.appModel.setAppState({
         ...Object.assign({}, userState),
         ...Object.assign({}, serverState),
@@ -494,6 +499,7 @@ const effects = (dispatch) => {
     clearServerState(payload, rootState) {
       console.log('%c--- clearServerState ---', 'color:#07a098');
       bridge.clearArtistCache();
+      bridge.clearServerConnectRetry();
       dispatch.appModel.setAppState({
         ...Object.assign({}, serverState),
         ...Object.assign({}, libraryState),

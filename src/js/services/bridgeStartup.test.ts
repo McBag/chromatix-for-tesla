@@ -584,4 +584,187 @@ describe('Plex parallel SWR startup & fast-path', () => {
     await vi.runAllTimersAsync();
     expect(store.getState().appModel.errorSwitchUser).toBe(true);
   });
+
+  test('Auto-reconnects with backoff on startup connection failure and cleans up once connected', async () => {
+    seedSavedSession();
+    saveLastConnection(SERVER.serverId, REMOTE_URI, { local: false, relay: false });
+
+    plex.getUserInfo.mockResolvedValue(ACCOUNT);
+    plex.getAllUsers.mockResolvedValue([USER]);
+    plex.switchUser.mockResolvedValue('user-tok-42');
+    plex.getAllServers.mockResolvedValue([SERVER]);
+
+    // Fast-path cached URI fails; initial probes (fast-boot #1 + post-refresh #2) and 2s retry (#3) fail,
+    // then the 5s retry (#4) succeeds.
+    let bestConnCalls = 0;
+    plex.getAllLibraries.mockImplementation(({ serverBaseUrl }: { serverBaseUrl: string }) => {
+      if (bestConnCalls < 4 && serverBaseUrl === REMOTE_URI) {
+        return Promise.reject(new Error('network blip'));
+      }
+      return Promise.resolve([LIBRARY]);
+    });
+    plex.getBestConnection.mockImplementation(() => {
+      bestConnCalls += 1;
+      if (bestConnCalls <= 3) return Promise.reject(new Error('No active connection found'));
+      return Promise.resolve(REMOTE_URI);
+    });
+
+    init();
+    await vi.advanceTimersByTimeAsync(100);
+
+    // Initial connection attempts failed, but error screen is suppressed and saved server is kept.
+    expect(bestConnCalls).toBe(2);
+    expect(store.getState().appModel.errorFastestConnection).toBe(false);
+    expect(store.getState().sessionModel.currentServer?.serverId).toBe(SERVER.serverId);
+    expect(isUiReady()).toBe(false);
+
+    // After 2s backoff: retry #1 runs and still fails -> stays in loading state.
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(bestConnCalls).toBe(3);
+    expect(store.getState().appModel.errorFastestConnection).toBe(false);
+    expect(isUiReady()).toBe(false);
+
+    // After 5s backoff: retry #2 runs and succeeds!
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(bestConnCalls).toBe(4);
+    expect(store.getState().appModel.errorFastestConnection).toBe(false);
+    expect(store.getState().appModel.serverBaseUrl).toBe(REMOTE_URI);
+    expect(isUiReady()).toBe(true);
+
+    // Advancing timers and firing online/visibilitychange after success triggers no further retries.
+    await vi.advanceTimersByTimeAsync(60000);
+    window.dispatchEvent(new Event('online'));
+    document.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(bestConnCalls).toBe(4);
+  });
+
+  test('Waits for online event without burning retries while navigator.onLine is false, and retries immediately on visibilitychange', async () => {
+    seedSavedSession();
+    saveLastConnection(SERVER.serverId, REMOTE_URI, { local: false, relay: false });
+
+    plex.getUserInfo.mockResolvedValue(ACCOUNT);
+    plex.getAllUsers.mockResolvedValue([USER]);
+    plex.switchUser.mockResolvedValue('user-tok-42');
+    plex.getAllServers.mockResolvedValue([SERVER]);
+
+    const onLineSpy = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+    let bestConnCalls = 0;
+    plex.getAllLibraries.mockImplementation(() => {
+      if (bestConnCalls < 4) return Promise.reject(new Error('offline'));
+      return Promise.resolve([LIBRARY]);
+    });
+    plex.getBestConnection.mockImplementation(() => {
+      bestConnCalls += 1;
+      if (bestConnCalls <= 3) return Promise.reject(new Error('No active connection found'));
+      return Promise.resolve(REMOTE_URI);
+    });
+
+    init();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(bestConnCalls).toBe(2);
+    expect(store.getState().appModel.errorFastestConnection).toBe(false);
+
+    // While offline, even 60s passing must not burn any retry attempts or show the error screen.
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(bestConnCalls).toBe(2);
+    expect(store.getState().appModel.errorFastestConnection).toBe(false);
+
+    // Come back online -> immediate retry #3 (fails, schedules 2s backoff as first online retry).
+    onLineSpy.mockReturnValue(true);
+    window.dispatchEvent(new Event('online'));
+    await vi.advanceTimersByTimeAsync(50);
+    expect(bestConnCalls).toBe(3);
+    expect(store.getState().appModel.errorFastestConnection).toBe(false);
+
+    // Foreground visibilitychange before 2s elapses triggers immediate retry #4 -> succeeds.
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(50);
+    expect(bestConnCalls).toBe(4);
+    expect(isUiReady()).toBe(true);
+    expect(store.getState().appModel.errorFastestConnection).toBe(false);
+  });
+
+  test('Shows errorFastestConnection only after all online retries are exhausted, and dismissErrorFastestConnection preserves currentServer and retries', async () => {
+    seedSavedSession();
+    saveLastConnection(SERVER.serverId, REMOTE_URI, { local: false, relay: false });
+
+    plex.getUserInfo.mockResolvedValue(ACCOUNT);
+    plex.getAllUsers.mockResolvedValue([USER]);
+    plex.switchUser.mockResolvedValue('user-tok-42');
+    plex.getAllServers.mockResolvedValue([SERVER]);
+
+    let shouldSucceed = false;
+    let bestConnCalls = 0;
+    plex.getAllLibraries.mockImplementation(() => {
+      if (!shouldSucceed) return Promise.reject(new Error('offline'));
+      return Promise.resolve([LIBRARY]);
+    });
+    plex.getBestConnection.mockImplementation(() => {
+      bestConnCalls += 1;
+      if (!shouldSucceed) return Promise.reject(new Error('No active connection found'));
+      return Promise.resolve(REMOTE_URI);
+    });
+
+    init();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(bestConnCalls).toBe(2);
+    expect(store.getState().appModel.errorFastestConnection).toBe(false);
+
+    // Backoff schedule: 2s, 5s, 10s, 20s (4 online retries)
+    for (const delayMs of [2000, 5000, 10000]) {
+      await vi.advanceTimersByTimeAsync(delayMs);
+      expect(store.getState().appModel.errorFastestConnection).toBe(false);
+    }
+    expect(bestConnCalls).toBe(5);
+
+    // Final 20s retry fails -> retries exhausted -> errorFastestConnection is shown, server still kept.
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(bestConnCalls).toBe(6);
+    expect(store.getState().appModel.errorFastestConnection).toBe(true);
+    expect(store.getState().sessionModel.currentServer?.serverId).toBe(SERVER.serverId);
+
+    // Clicking "Ok" (dismissErrorFastestConnection) keeps currentServer and immediately retries.
+    shouldSucceed = true;
+    store.dispatch.appModel.dismissErrorFastestConnection();
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(store.getState().appModel.errorFastestConnection).toBe(false);
+    expect(store.getState().sessionModel.currentServer?.serverId).toBe(SERVER.serverId);
+    expect(bestConnCalls).toBe(7);
+    expect(isUiReady()).toBe(true);
+
+    // Fallback: when no currentServer is set, dismissErrorFastestConnection still clears server state safely.
+    store.dispatch.sessionModel.setSessionState({ currentServer: null });
+    store.dispatch.appModel.setAppState({ errorFastestConnection: true });
+    store.dispatch.appModel.dismissErrorFastestConnection();
+    expect(store.getState().appModel.errorFastestConnection).toBe(false);
+    expect(store.getState().sessionModel.currentServer).toBeNull();
+  });
+
+  test('Cleans up pending server reconnect timers and listeners on server unset or logout', async () => {
+    seedSavedSession();
+    saveLastConnection(SERVER.serverId, REMOTE_URI, { local: false, relay: false });
+
+    plex.getUserInfo.mockResolvedValue(ACCOUNT);
+    plex.getAllUsers.mockResolvedValue([USER]);
+    plex.switchUser.mockResolvedValue('user-tok-42');
+    plex.getAllServers.mockResolvedValue([SERVER]);
+    plex.getAllLibraries.mockRejectedValue(new Error('offline'));
+    plex.getBestConnection.mockRejectedValue(new Error('No active connection found'));
+
+    init();
+    await vi.advanceTimersByTimeAsync(100);
+    const callsBeforeUnset = plex.getBestConnection.mock.calls.length;
+    expect(callsBeforeUnset).toBe(2);
+
+    // Explicitly unsetting server cancels pending retry timer & listeners.
+    store.dispatch.sessionModel.unsetCurrentServer();
+    await vi.advanceTimersByTimeAsync(60000);
+    window.dispatchEvent(new Event('online'));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(plex.getBestConnection).toHaveBeenCalledTimes(callsBeforeUnset);
+    expect(store.getState().appModel.errorFastestConnection).toBe(false);
+  });
 });

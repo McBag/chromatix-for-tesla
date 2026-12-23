@@ -128,6 +128,7 @@ const resetBootState = () => {
   userInfoUsingCache = false;
   clearArtistCache();
   resetViewRecoveryState();
+  clearServerConnectRetry();
 };
 
 /** Reset in-memory boot/retry flags (for unit tests). */
@@ -187,6 +188,152 @@ const resetViewRecoveryState = () => {
   viewRetryState.clear();
 };
 
+// Bounded automatic reconnect with backoff for startup/reload server connection failures
+// (brief cellular dead zones, network handovers). While offline, waits for the `online`
+// event instead of burning retry attempts; also retries immediately on `visibilitychange`
+// when returning to the foreground while a retry is pending.
+const serverConnectRetryDelaysMs = [2000, 5000, 10000, 20000];
+let serverConnectRetryCount = 0;
+let serverConnectRetryTimer = null;
+let serverConnectRetryPending = false;
+let serverConnectRetryGen = null;
+let serverConnectRetryServerId = null;
+let serverConnectListenersAttached = false;
+
+const isBrowserOffline = () => typeof navigator !== 'undefined' && navigator.onLine === false;
+
+const detachServerConnectListeners = () => {
+  if (!serverConnectListenersAttached) return;
+  serverConnectListenersAttached = false;
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('online', onServerConnectOnline);
+  }
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', onServerConnectVisibility);
+  }
+};
+
+const cancelPendingServerConnectTimer = () => {
+  if (serverConnectRetryTimer) {
+    clearTimeout(serverConnectRetryTimer);
+    serverConnectRetryTimer = null;
+  }
+  serverConnectRetryPending = false;
+  detachServerConnectListeners();
+};
+
+export const clearServerConnectRetry = () => {
+  cancelPendingServerConnectTimer();
+  serverConnectRetryCount = 0;
+  serverConnectRetryGen = null;
+  serverConnectRetryServerId = null;
+};
+
+const triggerPendingServerConnectRetry = (reason) => {
+  if (!serverConnectRetryPending) return;
+  if (isBrowserOffline()) return;
+  if (typeof document !== 'undefined' && reason === 'visibilitychange' && document.hidden) return;
+
+  const gen = serverConnectRetryGen;
+  const serverId = serverConnectRetryServerId;
+  cancelPendingServerConnectTimer();
+
+  const { appModel, sessionModel } = store.getState();
+  if (
+    bootGeneration !== gen ||
+    !appModel.loggedIn ||
+    appModel.allLibraries ||
+    !sessionModel.currentServer ||
+    String(sessionModel.currentServer.serverId) !== String(serverId)
+  ) {
+    clearServerConnectRetry();
+    return;
+  }
+
+  dlog(`SERVER connect retry (${reason}) #${serverConnectRetryCount}`);
+  getAllLibraries();
+};
+
+function onServerConnectOnline() {
+  triggerPendingServerConnectRetry('online');
+}
+
+function onServerConnectVisibility() {
+  if (typeof document !== 'undefined' && !document.hidden) {
+    triggerPendingServerConnectRetry('visibilitychange');
+  }
+}
+
+const attachServerConnectListeners = () => {
+  if (serverConnectListenersAttached) return;
+  serverConnectListenersAttached = true;
+  if (typeof window !== 'undefined') {
+    window.addEventListener('online', onServerConnectOnline);
+  }
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onServerConnectVisibility);
+  }
+};
+
+const scheduleServerConnectRetry = (gen, serverId) => {
+  const { appModel, sessionModel } = store.getState();
+  if (
+    bootGeneration !== gen ||
+    !appModel.loggedIn ||
+    appModel.allLibraries ||
+    !serverId ||
+    !sessionModel.currentServer ||
+    String(sessionModel.currentServer.serverId) !== String(serverId)
+  ) {
+    clearServerConnectRetry();
+    return false;
+  }
+
+  if (isBrowserOffline()) {
+    if (serverConnectRetryTimer) {
+      clearTimeout(serverConnectRetryTimer);
+      serverConnectRetryTimer = null;
+    }
+    serverConnectRetryPending = true;
+    serverConnectRetryGen = gen;
+    serverConnectRetryServerId = serverId;
+    attachServerConnectListeners();
+    dlog('SERVER connect offline -> waiting for online');
+    return true;
+  }
+
+  if (serverConnectRetryCount >= serverConnectRetryDelaysMs.length) {
+    clearServerConnectRetry();
+    return false;
+  }
+
+  const delayMs = serverConnectRetryDelaysMs[serverConnectRetryCount];
+  serverConnectRetryCount += 1;
+  serverConnectRetryPending = true;
+  serverConnectRetryGen = gen;
+  serverConnectRetryServerId = serverId;
+  attachServerConnectListeners();
+
+  if (serverConnectRetryTimer) {
+    clearTimeout(serverConnectRetryTimer);
+  }
+  dlog(`SERVER connect retry scheduled #${serverConnectRetryCount} in ${delayMs}ms`);
+  serverConnectRetryTimer = setTimeout(() => {
+    serverConnectRetryTimer = null;
+    if (isBrowserOffline()) {
+      dlog('SERVER connect timer fired while offline -> waiting for online');
+      return;
+    }
+    triggerPendingServerConnectRetry('backoff');
+  }, delayMs);
+  return true;
+};
+
+export const retryServerConnection = () => {
+  clearServerConnectRetry();
+  getAllLibraries();
+};
+
 const detectStartupPrefetchTarget = () => {
   if (typeof window === 'undefined') return { kind: 'artists' };
   const path = stripBasePath(window.location.pathname);
@@ -219,6 +366,7 @@ const detectStartupPrefetchTarget = () => {
 // ======================================================================
 
 export const abortAllRequests = () => {
+  clearServerConnectRetry();
   lastStartupPrefetch = { kind: null, libraryId: null, at: 0 };
   serviceTools.jellyfin?.abortAllRequests();
   plexTools.abortAllRequests();
@@ -409,6 +557,7 @@ const enterWithCachedAccount = (service) => {
  * so the full-screen loading spinner can clear immediately.
  */
 const commitFastBootLibraries = (serverBaseUrl, libraries, cachedUser, cachedServer) => {
+  clearServerConnectRetry();
   const state = store.getState().appModel;
   const patch = { serverBaseUrl };
   if (state.allUsers === null && cachedUser) {
@@ -717,10 +866,14 @@ const startPlexFastServerConnect = async (gen, cachedUser, cachedServer, cachedL
     if (!bootServersSettled) {
       return;
     }
-    console.error(error);
     if (failedStage === 'connection') {
+      const activeServerId = store.getState().sessionModel.currentServer?.serverId;
+      if (String(activeServerId) !== String(cachedServer.serverId)) return;
+      if (scheduleServerConnectRetry(gen, cachedServer.serverId)) return;
+      console.error(error);
       store.dispatch.appModel.setAppState({ errorFastestConnection: true });
     } else {
+      console.error(error);
       store.dispatch.appModel.setAppState({ errorLibraries: true });
     }
   }
@@ -1002,23 +1155,19 @@ export const getAllServers = () => {
 
 const getBestConnection = async (currentServer, currentService, currentAccount) => {
   let serverBaseUrl;
-  try {
-    if (currentAccount?.serverBaseUrl) {
-      serverBaseUrl = currentAccount.serverBaseUrl;
+  if (currentAccount?.serverBaseUrl) {
+    serverBaseUrl = currentAccount.serverBaseUrl;
+    clearServerConnectRetry();
+    store.dispatch.appModel.setAppState({ serverBaseUrl });
+  } else {
+    console.log('%c--- bridge - getBestConnection ---', 'color:#f9743b;');
+    await plexTools.getBestConnection({ server: currentServer }).then((response) => {
+      console.log('Established connection', response);
+      bootLog('connection', 'ok');
+      serverBaseUrl = response;
+      clearServerConnectRetry();
       store.dispatch.appModel.setAppState({ serverBaseUrl });
-    } else {
-      console.log('%c--- bridge - getBestConnection ---', 'color:#f9743b;');
-      await plexTools.getBestConnection({ server: currentServer }).then((response) => {
-        console.log('Established connection', response);
-        bootLog('connection', 'ok');
-        serverBaseUrl = response;
-        store.dispatch.appModel.setAppState({ serverBaseUrl });
-      });
-    }
-  } catch (error) {
-    console.error(error);
-    store.dispatch.appModel.setAppState({ errorFastestConnection: true });
-    throw error;
+    });
   }
   return serverBaseUrl;
 };
@@ -1037,6 +1186,7 @@ export const getAllLibraries = async () => {
       if (currentServer) {
         console.log('%c--- bridge - getAllLibraries ---', 'color:#f9743b;');
         getUserLibrariesRunning = true;
+        cancelPendingServerConnectTimer();
         const gen = bootGeneration;
 
         const currentService = store.getState().appModel.currentService;
@@ -1048,6 +1198,17 @@ export const getAllLibraries = async () => {
           serverBaseUrl = await getBestConnection(currentServer, currentService, currentAccount);
         } catch (error) {
           getUserLibrariesRunning = false;
+          if (bootGeneration !== gen || !store.getState().appModel.loggedIn) {
+            return;
+          }
+          const activeServerId = store.getState().sessionModel.currentServer?.serverId;
+          if (String(activeServerId) !== String(currentServer.serverId)) {
+            return;
+          }
+          if (!scheduleServerConnectRetry(gen, currentServer.serverId)) {
+            console.error(error);
+            store.dispatch.appModel.setAppState({ errorFastestConnection: true });
+          }
           return;
         }
         if (bootGeneration !== gen) {
@@ -1067,6 +1228,13 @@ export const getAllLibraries = async () => {
           .then((response) => {
             if (bootGeneration !== gen) return;
             bootLog('libraries', `ok (${response?.length ?? 0})`);
+            if (fastBootActive) {
+              const { appModel, sessionModel } = store.getState();
+              if (appModel.allUsers === null || appModel.allServers === null) {
+                commitFastBootLibraries(serverBaseUrl, response, sessionModel.currentUser, sessionModel.currentServer);
+                return;
+              }
+            }
             store.dispatch.appModel.storeAllLibraries(response);
           })
           .catch((error) => {

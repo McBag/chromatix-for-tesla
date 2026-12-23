@@ -774,6 +774,7 @@ const effects = (dispatch) => ({
 
   setCurrentServer(payload, rootState) {
     console.log('%c--- setCurrentServer ---', 'color:#439c08');
+    bridge.clearServerConnectRetry();
     dispatch.sessionModel.setSessionState({
       currentServer: payload,
     });
