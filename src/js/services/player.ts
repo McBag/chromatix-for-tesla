@@ -329,6 +329,10 @@ export const maybeWarmStartNext = (): void => {
 // ======================================================================
 
 export const pause = (source: PauseSource = 'user'): void => {
+  if (onlineRecoveryTimerId != null) {
+    window.clearTimeout(onlineRecoveryTimerId);
+    onlineRecoveryTimerId = null;
+  }
   // The pause flag lives on the native module. DASH used to skip it, so a
   // minimized tab or a reconnect resumed a track the user had paused.
   nativeX.setManualPause(true, source);
@@ -554,6 +558,9 @@ export const noteWindowBlurOrHide = (now?: number): void => {
 export const subscribeAudioContextRunning = (listener: () => void): (() => void) =>
   nativeX.subscribeAudioContextRunning(listener);
 
+export const subscribePause = (listener: (source: PauseSource) => void): (() => void) =>
+  nativeX.subscribePause(listener);
+
 export const resumeAudioContexts = (): Promise<void> => nativeX.resumeAudioContexts();
 
 export const ensureHiddenLoadRecovery = (): void => {
@@ -680,6 +687,11 @@ export const nudgeActivePlayback = (): void => {
 export const isActivePlaybackAudible = (): boolean => {
   if (activePlayer === 'dash') return dashX.isActivePlaybackAudible();
   return nativeX.isActivePlaybackAudible();
+};
+
+export const wasPlaybackRecentlyActive = (windowMs: number = 1500): boolean => {
+  if (activePlayer === 'dash') return dashX.isActivePlaybackAudible();
+  return nativeX.wasPlaybackRecentlyActive(windowMs);
 };
 
 export const getPlaybackProgressMs = (): number => {

@@ -235,6 +235,27 @@ describe('Testing "pauseLock" module', () => {
     expect(getPauseSource()).toBe('exit');
   });
 
+  test('priority hierarchy: lifecycle upgrades interruption, and lifecycle never downgrades to interruption or init', () => {
+    engagePauseLock('interruption');
+    expect(getPauseSource()).toBe('interruption');
+
+    // Hiding/locking upgrades an interruption pause to lifecycle
+    engagePauseLock('lifecycle');
+    expect(getPauseSource()).toBe('lifecycle');
+
+    // Lifecycle never downgrades to interruption or init
+    engagePauseLock('interruption');
+    expect(getPauseSource()).toBe('lifecycle');
+    engagePauseLock('init');
+    expect(getPauseSource()).toBe('lifecycle');
+
+    // Manual/exit pauses still upgrade lifecycle
+    engagePauseLock('media-session');
+    expect(getPauseSource()).toBe('media-session');
+    engagePauseLock('lifecycle');
+    expect(getPauseSource()).toBe('media-session');
+  });
+
   test('logSuppressedPhantomPlay does not throw when paused or idle', () => {
     expect(() => logSuppressedPhantomPlay('ms-play')).not.toThrow();
     engagePauseLock('exit');

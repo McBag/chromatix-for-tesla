@@ -191,8 +191,12 @@ export const engagePauseLock = (
   ) {
     return getPauseLockState();
   }
-  // Never downgrade an active 'interruption' pause to 'init' or 'lifecycle'.
-  if ((source === 'init' || source === 'lifecycle') && state.userPaused && state.source === 'interruption') {
+  // Never downgrade an active 'lifecycle' pause to 'init' or 'interruption'.
+  if ((source === 'init' || source === 'interruption') && state.userPaused && state.source === 'lifecycle') {
+    return getPauseLockState();
+  }
+  // Never downgrade an active 'interruption' pause to 'init' (upgrading to 'lifecycle' is allowed).
+  if (source === 'init' && state.userPaused && state.source === 'interruption') {
     return getPauseLockState();
   }
   // Never downgrade an active exit-signal pause to a weaker pause source.

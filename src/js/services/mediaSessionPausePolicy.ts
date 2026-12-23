@@ -33,7 +33,7 @@ export type MediaSessionPausePolicy = {
   allowMediaSessionResumeAfterExitLock: boolean;
   /**
    * Automatically resume playback after a brief audio-focus / voice-assistant interruption
-   * once focus or AudioContext returns (within 10 minutes). Disable with `?msIntResume=0`.
+   * once focus or AudioContext returns while visible (within 2 minutes). Disable with `?msIntResume=0`.
    */
   autoResumeAfterInterruption: boolean;
 };

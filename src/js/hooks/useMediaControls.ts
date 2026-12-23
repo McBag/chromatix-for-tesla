@@ -31,7 +31,7 @@ interface SeekDetails {
   seekTime?: number;
 }
 
-const hiddenPauseGraceMs = 4000;
+const hiddenPauseDebounceMs = 300;
 // After an interruption by another source, the Tesla answers every new start of
 // our audio with a media-session pause within ~30 ms, although it never pauses
 // the element itself. A pause that close to an explicit play is not the user.
@@ -50,7 +50,6 @@ const useMediaControls = (handlers: MediaControlHandlers): null => {
   const handlersRef = useRef(handlers);
   handlersRef.current = handlers;
   const hiddenAtRef = useRef(0);
-  const lastSystemPauseAtRef = useRef(0);
   const [policyTick, setPolicyTick] = useState(0);
 
   useEffect(() => subscribeMediaSessionPausePolicy(() => setPolicyTick((tick) => tick + 1)), []);
@@ -157,16 +156,14 @@ const useMediaControls = (handlers: MediaControlHandlers): null => {
         if (typeof document !== 'undefined' && document.hidden && !playerX.isManualPause()) {
           if (!playerX.isPlaybackExpected()) return;
           const now = Date.now();
-          const sinceHide = hiddenAtRef.current ? now - hiddenAtRef.current : hiddenPauseGraceMs;
-          const sinceSystem = now - lastSystemPauseAtRef.current;
-          const settled = sinceHide >= hiddenPauseGraceMs && sinceSystem >= hiddenPauseGraceMs;
-          if (settled && playerX.isActivePlaybackAudible()) {
+          const sinceHide = hiddenAtRef.current ? now - hiddenAtRef.current : hiddenPauseDebounceMs;
+          const recentlyActive = playerX.wasPlaybackRecentlyActive?.(1500) ?? playerX.isActivePlaybackAudible();
+          if (recentlyActive && sinceHide >= hiddenPauseDebounceMs) {
             noteMediaSessionPause();
-            dlog(`MS ${source} accepted (hidden, settled) -> playerPause (hold session)`);
+            dlog(`MS ${source} accepted (hidden, active) -> playerPause (hold session)`);
             handlersRef.current.pause('media-session');
             return;
           }
-          lastSystemPauseAtRef.current = now;
           setMediaSessionPlaybackState('playing');
           playerX.nudgeActivePlayback();
           playerX.ensureAudioKeepAlive();
@@ -181,6 +178,7 @@ const useMediaControls = (handlers: MediaControlHandlers): null => {
           isManualPause: playerX.isManualPause(),
           isMediaSessionManualPause: isMediaSessionManualPause(),
           isLifecyclePause: playerX.getPauseSource() === 'lifecycle' || playerX.getPauseSource() === 'interruption',
+          isPlaybackAudible: playerX.isActivePlaybackAudible(),
           msSinceLastMediaSessionPause: sinceLastPause,
           isHardStopped: playerX.isHardStopped() || playerX.getPauseSource() === 'exit',
           exitLockRemainingMs: playerX.exitLockRemainingMs(),
@@ -275,7 +273,6 @@ const useMediaControls = (handlers: MediaControlHandlers): null => {
     const handleVisibility = (): void => {
       if (document.hidden) {
         hiddenAtRef.current = Date.now();
-        lastSystemPauseAtRef.current = Date.now();
       }
     };
     document.addEventListener('visibilitychange', handleVisibility);

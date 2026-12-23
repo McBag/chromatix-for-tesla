@@ -42,6 +42,7 @@ vi.mock('js/services/player', () => ({
   },
   isPlaybackExpected: () => !fake.manualPause,
   isActivePlaybackAudible: () => !fake.manualPause,
+  wasPlaybackRecentlyActive: () => !fake.manualPause,
   clearManualPauseFlag: () => {
     fake.manualPause = false;
     fake.hardStopped = false;
@@ -330,5 +331,33 @@ describe('Testing "useMediaControls" Tesla-bar square taps and pause lock', () =
     tap();
     expect(handlers.play).toHaveBeenCalledTimes(1);
     expect(fake.manualPause).toBe(false);
+  });
+
+  test('hidden pause tap pauses immediately after brief 300ms hide debounce without nudges or hidden-burst', async () => {
+    const playerX = await import('js/services/player');
+    vi.mocked(playerX.nudgeActivePlayback).mockClear();
+    vi.mocked(playerX.handleBecameHidden).mockClear();
+
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    try {
+      document.dispatchEvent(new Event('visibilitychange'));
+
+      // Tap inside brief 300ms minimize debounce is treated as system minimize auto-pause
+      wait(150);
+      tap();
+      expect(handlers.pause).not.toHaveBeenCalled();
+
+      // Next tap at 350ms after hide (only 200ms after previous tap) must NOT have reset the timer
+      vi.mocked(playerX.nudgeActivePlayback).mockClear();
+      vi.mocked(playerX.handleBecameHidden).mockClear();
+      wait(200);
+      tap();
+      expect(handlers.pause).toHaveBeenCalledTimes(1);
+      expect(handlers.pause).toHaveBeenCalledWith('media-session');
+      expect(playerX.nudgeActivePlayback).not.toHaveBeenCalled();
+      expect(playerX.handleBecameHidden).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+    }
   });
 });

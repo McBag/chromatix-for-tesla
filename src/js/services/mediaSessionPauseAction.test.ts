@@ -29,6 +29,21 @@ describe('resolveMediaSessionPauseAction', () => {
     ).toBe('ignore-play-intent');
   });
 
+  test('always pauses when playback is audible even if pause state says lifecycle/interruption', () => {
+    expect(
+      resolveMediaSessionPauseAction({
+        ...base,
+        sincePlayIntentMs: 5000,
+        isManualPause: true,
+        isMediaSessionManualPause: false,
+        isLifecyclePause: true,
+        isPlaybackAudible: true,
+        msSinceLastMediaSessionPause: Infinity,
+        msSincePause: 2000,
+      })
+    ).toBe('pause');
+  });
+
   test('pauses when playback is running', () => {
     expect(
       resolveMediaSessionPauseAction({

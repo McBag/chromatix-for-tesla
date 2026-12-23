@@ -744,7 +744,7 @@ export const isGaplessActive = (): boolean => active !== null;
 export const isGaplessPlaying = (): boolean => Boolean(active && active.playing && !active.ended);
 
 export const isGaplessAudible = (): boolean =>
-  Boolean(active && active.playing && !active.ended && ctx && ctx.state === 'running');
+  Boolean(active && active.playing && !active.ended && active.source && ctx && ctx.state === 'running');
 
 export const isGaplessEnded = (): boolean => Boolean(active && active.ended);
 

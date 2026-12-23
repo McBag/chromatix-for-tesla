@@ -190,6 +190,20 @@ let lastAudioKeepAliveCtxState: AudioContextState | null = null;
 let lastKeepAliveGainNudgeAt = 0;
 let lastBlurOrHideAt = 0;
 const audioContextRunningListeners = new Set<() => void>();
+const pauseListeners = new Set<(source: PauseSource) => void>();
+let hiddenBurstTimerIds: number[] = [];
+let pauseReassertTimerIds: number[] = [];
+
+const clearPendingPlaybackRecoveryTimers = (): void => {
+  if (hiddenBurstTimerIds.length > 0) {
+    hiddenBurstTimerIds.forEach((id) => window.clearTimeout(id));
+    hiddenBurstTimerIds = [];
+  }
+  if (pauseReassertTimerIds.length > 0) {
+    pauseReassertTimerIds.forEach((id) => window.clearTimeout(id));
+    pauseReassertTimerIds = [];
+  }
+};
 
 export const noteWindowBlurOrHide = (now: number = Date.now()): void => {
   lastBlurOrHideAt = now;
@@ -209,6 +223,23 @@ const notifyAudioContextRunning = (): void => {
   audioContextRunningListeners.forEach((listener) => {
     try {
       listener();
+    } catch {
+      // ignore listener errors
+    }
+  });
+};
+
+export const subscribePause = (listener: (source: PauseSource) => void): (() => void) => {
+  pauseListeners.add(listener);
+  return () => {
+    pauseListeners.delete(listener);
+  };
+};
+
+const notifyPause = (source: PauseSource): void => {
+  pauseListeners.forEach((listener) => {
+    try {
+      listener(source);
     } catch {
       // ignore listener errors
     }
@@ -742,8 +773,13 @@ const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volu
     // a long window — Tesla often re-pauses several times after hide.
     setMediaSessionPlaying();
     ensureAudioKeepAlive();
+    if (pauseReassertTimerIds.length > 0) {
+      pauseReassertTimerIds.forEach((id) => window.clearTimeout(id));
+      pauseReassertTimerIds = [];
+    }
     pauseReassertDelaysMs.forEach((delayMs) => {
-      window.setTimeout(() => {
+      const id = window.setTimeout(() => {
+        pauseReassertTimerIds = pauseReassertTimerIds.filter((t) => t !== id);
         if (pausedByUser) return;
         const el = getCurrentPlayerElement();
         if (!el?.src || shouldTreatAsTrackEnd(el)) return;
@@ -754,6 +790,7 @@ const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volu
         ensureAudioKeepAlive();
         setMediaSessionPlaying();
       }, delayMs);
+      pauseReassertTimerIds.push(id);
     });
   });
 };
@@ -1407,9 +1444,14 @@ const ensureWebAudioKeepAlive = (): void => {
       bindAudioContextStateHandler(audioKeepAliveCtx);
     }
 
+    const isHidden = typeof document !== 'undefined' && document.hidden;
+    const pauseSource = getPauseSource();
+    const suppressHiddenContextWake =
+      isHidden && pausedByUser && (pauseSource === 'interruption' || pauseSource === 'lifecycle');
     if (
-      audioKeepAliveCtx.state === 'suspended' ||
-      (!pausedByUser && audioKeepAliveCtx.state === ('interrupted' as AudioContextState))
+      !suppressHiddenContextWake &&
+      (audioKeepAliveCtx.state === 'suspended' ||
+        (!pausedByUser && audioKeepAliveCtx.state === ('interrupted' as AudioContextState)))
     ) {
       void audioKeepAliveCtx.resume().catch(() => null);
     }
@@ -1531,6 +1573,11 @@ const holdAudioKeepAliveForPause = (): void => {
 export const ensureAudioKeepAlive = (): void => {
   if (typeof window === 'undefined' || hardStopped) return;
   if (pausedByUser && !shouldHoldKeepAliveWhilePaused()) return;
+  const isHidden = typeof document !== 'undefined' && document.hidden;
+  const pauseSource = getPauseSource();
+  if (isHidden && pausedByUser && (pauseSource === 'interruption' || pauseSource === 'lifecycle')) {
+    return;
+  }
 
   ensureWebAudioKeepAlive();
   ensureSilentLoopKeepAlive();
@@ -1893,6 +1940,7 @@ export const ensureHiddenLoadRecovery = (): void => {
 
 export const unload = (opts?: { preserveKeepAlive?: boolean; keepMediaSessionPaused?: boolean }): void => {
   console.log('%c--- player - unload ---', 'color:#a18507');
+  clearPendingPlaybackRecoveryTimers();
   stopHiddenLoadRecovery();
   clearWaitingWatchdog();
   if (!opts?.preserveKeepAlive) {
@@ -2143,9 +2191,11 @@ const playWhenReady = (element: HTMLAudioElement, playToken: number): void => {
 
 export const setManualPause = (paused: boolean, source: PauseSource = 'user'): void => {
   if (paused) {
+    clearPendingPlaybackRecoveryTimers();
     cancelNetworkStall(`pause-${source}`);
     clearWaitingWatchdog();
     resetWatchdog(`pause-${source}`);
+    notifyPause(source);
   }
   if (paused && hardStopped) {
     pausedByUser = true;
@@ -2434,6 +2484,8 @@ export const hardStop = (): void => {
 
   pausedByUser = true;
   hardStopped = true;
+  clearPendingPlaybackRecoveryTimers();
+  notifyPause('exit');
   cancelNetworkStall('stop');
   clearWaitingWatchdog();
   resetWatchdog('stop');
@@ -2817,6 +2869,17 @@ export const isActivePlaybackAudible = (): boolean => {
   return Boolean(element && isElementAudible(element));
 };
 
+export const wasPlaybackRecentlyActive = (windowMs: number = 1500): boolean => {
+  if (isActivePlaybackAudible()) return true;
+  if (isGaplessActive()) {
+    return isGaplessPlaying() && getGaplessCurrentTimeSec() > 0;
+  }
+  const element = getCurrentPlayerElement();
+  if (!element || element.paused || element.ended || element.error) return false;
+  samplePlaybackProgress(element);
+  return lastProgressSampleTime > 0 && Date.now() - lastProgressSampleTime <= windowMs;
+};
+
 export const getPlaybackProgressMs = (): number => {
   if (isGaplessActive()) {
     const ct = getGaplessCurrentTimeSec();
@@ -2845,6 +2908,11 @@ export const handleBecameHidden = (): void => {
   lastHiddenAt = Date.now();
   if (pausedByUser) return;
 
+  if (hiddenBurstTimerIds.length > 0) {
+    hiddenBurstTimerIds.forEach((id) => window.clearTimeout(id));
+    hiddenBurstTimerIds = [];
+  }
+
   ensureAudioKeepAlive();
   setMediaSessionPlaying();
   maybeWarmStartNext();
@@ -2855,7 +2923,8 @@ export const handleBecameHidden = (): void => {
     }
     syncHiddenMediaSession();
     becameHiddenBurstMs.forEach((delayMs) => {
-      window.setTimeout(() => {
+      const id = window.setTimeout(() => {
+        hiddenBurstTimerIds = hiddenBurstTimerIds.filter((t) => t !== id);
         if (pausedByUser || !isGaplessActive()) return;
         tickGapless();
         if (!isGaplessAudible() && !isGaplessEnded()) {
@@ -2864,6 +2933,7 @@ export const handleBecameHidden = (): void => {
         syncHiddenMediaSession();
         ensureAudioKeepAlive();
       }, delayMs);
+      hiddenBurstTimerIds.push(id);
     });
     return;
   }
@@ -2889,7 +2959,8 @@ export const handleBecameHidden = (): void => {
   // Long burst of re-play attempts — Tesla often pauses right after hide and
   // again after tens of seconds when background throttling kicks in harder.
   becameHiddenBurstMs.forEach((delayMs) => {
-    window.setTimeout(() => {
+    const id = window.setTimeout(() => {
+      hiddenBurstTimerIds = hiddenBurstTimerIds.filter((t) => t !== id);
       if (pausedByUser) return;
       if (isGaplessActive()) {
         tickGapless();
@@ -2917,5 +2988,6 @@ export const handleBecameHidden = (): void => {
       syncHiddenMediaSession();
       ensureAudioKeepAlive();
     }, delayMs);
+    hiddenBurstTimerIds.push(id);
   });
 };

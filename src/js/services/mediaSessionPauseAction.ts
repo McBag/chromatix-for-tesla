@@ -26,6 +26,7 @@ export type MediaSessionPauseActionInput = {
   isManualPause: boolean;
   isMediaSessionManualPause: boolean;
   isLifecyclePause?: boolean;
+  isPlaybackAudible?: boolean;
   msSinceLastMediaSessionPause: number;
   duplicatePauseMs?: number;
   exitDuplicateGuardMs?: number;
@@ -51,6 +52,7 @@ export const resolveMediaSessionPauseAction = ({
   isManualPause,
   isMediaSessionManualPause,
   isLifecyclePause = false,
+  isPlaybackAudible = false,
   msSinceLastMediaSessionPause,
   duplicatePauseMs = mediaSessionDuplicatePauseMs,
   exitDuplicateGuardMs = mediaSessionExitDuplicateGuardMs,
@@ -60,6 +62,7 @@ export const resolveMediaSessionPauseAction = ({
   allowResumeAfterExitLock = false,
 }: MediaSessionPauseActionInput): MediaSessionPauseDecision => {
   if (sincePlayIntentMs < playIntentGuardMs) return 'ignore-play-intent';
+  if (isPlaybackAudible) return 'pause';
   if (isManualPause && isHardStopped) {
     if (exitLockRemainingMs > 0) return 'ignore-exit-lock';
     if (allowResumeAfterExitLock) {

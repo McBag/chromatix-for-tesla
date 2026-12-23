@@ -5,100 +5,117 @@ import { createRoot, type Root } from 'react-dom/client';
 
 import type { PauseSource } from 'js/services/pauseLock';
 
-const { storeState, fakeAudio, fakePlayer, audioCtxListeners, dlogMock, dispatchMock, playerXMock } = vi.hoisted(() => {
-  const audioCtxListeners = new Set<() => void>();
-  const storeState = {
-    playerModel: {
-      playerPlaying: true,
-    },
-    sessionModel: {
-      _manualPause: false,
-      optionPauseWhenHiddenOrClosed: true as boolean | undefined,
-      playingTrackIndex: 0,
-      playingTrackKeys: [0],
-      playingTrackList: [{ duration: 180000, albumId: 'album-1' }],
-      playingTrackCount: 1,
-      playingAlbumId: 'album-1',
-      autoPlayPreviousAlbumOnAlbumEnd: false,
-      _adjacentAlbumPrefetched: true,
-    },
-  };
+const { storeState, fakeAudio, fakePlayer, audioCtxListeners, pauseListeners, dlogMock, dispatchMock, playerXMock } =
+  vi.hoisted(() => {
+    const audioCtxListeners = new Set<() => void>();
+    const pauseListeners = new Set<(source: PauseSource) => void>();
+    const storeState = {
+      playerModel: {
+        playerPlaying: true,
+      },
+      sessionModel: {
+        _manualPause: false,
+        optionPauseWhenHiddenOrClosed: true as boolean | undefined,
+        playingTrackIndex: 0,
+        playingTrackKeys: [0],
+        playingTrackList: [{ duration: 180000, albumId: 'album-1' }],
+        playingTrackCount: 1,
+        playingAlbumId: 'album-1',
+        autoPlayPreviousAlbumOnAlbumEnd: false,
+        _adjacentAlbumPrefetched: true,
+      },
+    };
 
-  const fakeAudio = {
-    paused: false,
-    currentTime: 42.5,
-    pause: vi.fn(() => {
-      fakeAudio.paused = true;
-    }),
-  };
-
-  const fakePlayer = {
-    manualPause: false,
-    hardStopped: false,
-    pauseSource: null as PauseSource | null,
-    audible: true,
-    progressMs: 42500,
-    sincePauseMs: 500,
-  };
-
-  const dlogMock = vi.fn();
-
-  const dispatchMock = {
-    playerModel: {
-      playerPause: vi.fn((source: PauseSource = 'user') => {
-        storeState.playerModel.playerPlaying = false;
-        storeState.sessionModel._manualPause = true;
-        fakePlayer.manualPause = true;
-        fakePlayer.pauseSource = source;
-        fakePlayer.audible = false;
+    const fakeAudio = {
+      paused: false,
+      currentTime: 42.5,
+      pause: vi.fn(() => {
         fakeAudio.paused = true;
       }),
-      playerResume: vi.fn((_reason?: string) => {
-        storeState.playerModel.playerPlaying = true;
-        storeState.sessionModel._manualPause = false;
-        fakePlayer.manualPause = false;
-        fakePlayer.hardStopped = false;
-        fakePlayer.pauseSource = null;
-        fakePlayer.audible = true;
-        fakeAudio.paused = false;
+    };
+
+    const fakePlayer = {
+      manualPause: false,
+      hardStopped: false,
+      pauseSource: null as PauseSource | null,
+      audible: true,
+      progressMs: 42500,
+      sincePauseMs: 500,
+    };
+
+    const dlogMock = vi.fn();
+
+    const dispatchMock = {
+      playerModel: {
+        playerPause: vi.fn((source: PauseSource = 'user') => {
+          storeState.playerModel.playerPlaying = false;
+          storeState.sessionModel._manualPause = true;
+          fakePlayer.manualPause = true;
+          fakePlayer.pauseSource = source;
+          fakePlayer.audible = false;
+          fakeAudio.paused = true;
+        }),
+        playerResume: vi.fn((_reason?: string) => {
+          storeState.playerModel.playerPlaying = true;
+          storeState.sessionModel._manualPause = false;
+          fakePlayer.manualPause = false;
+          fakePlayer.hardStopped = false;
+          fakePlayer.pauseSource = null;
+          fakePlayer.audible = true;
+          fakeAudio.paused = false;
+        }),
+        updateNextTrack: vi.fn(),
+        prefetchAdjacentAlbum: vi.fn(),
+      },
+    };
+
+    const playerXMock = {
+      getSeekGeneration: vi.fn(() => 0),
+      getPlaybackProgressMs: vi.fn(() => fakePlayer.progressMs),
+      getCurrentDuration: vi.fn(() => 180),
+      getCurrentPlayerElement: vi.fn(() => fakeAudio as unknown as HTMLAudioElement),
+      getPauseSource: vi.fn(() => fakePlayer.pauseSource),
+      isManualPause: vi.fn(() => fakePlayer.manualPause),
+      isHardStopped: vi.fn(() => fakePlayer.hardStopped),
+      isActivePlaybackAudible: vi.fn(() => fakePlayer.audible),
+      isNetworkStallActive: vi.fn(() => false),
+      isStallRecoveryActive: vi.fn(() => false),
+      runBackgroundPlaybackTick: vi.fn(),
+      ensureAudioKeepAlive: vi.fn(),
+      handleBecameHidden: vi.fn(),
+      nudgeActivePlayback: vi.fn(),
+      ensureHiddenLoadRecovery: vi.fn(),
+      maybeWarmStartNext: vi.fn(),
+      requestTrackAdvance: vi.fn(),
+      msSinceUserPause: vi.fn(() => fakePlayer.sincePauseMs),
+      noteWindowBlurOrHide: vi.fn(),
+      resumeAudioContexts: vi.fn(() => Promise.resolve()),
+      subscribeAudioContextRunning: vi.fn((cb: () => void) => {
+        audioCtxListeners.add(cb);
+        return () => {
+          audioCtxListeners.delete(cb);
+        };
       }),
-      updateNextTrack: vi.fn(),
-      prefetchAdjacentAlbum: vi.fn(),
-    },
-  };
+      subscribePause: vi.fn((cb: (source: PauseSource) => void) => {
+        pauseListeners.add(cb);
+        return () => {
+          pauseListeners.delete(cb);
+        };
+      }),
+      logSuppressedPhantomPlay: vi.fn(),
+    };
 
-  const playerXMock = {
-    getSeekGeneration: vi.fn(() => 0),
-    getPlaybackProgressMs: vi.fn(() => fakePlayer.progressMs),
-    getCurrentDuration: vi.fn(() => 180),
-    getCurrentPlayerElement: vi.fn(() => fakeAudio as unknown as HTMLAudioElement),
-    getPauseSource: vi.fn(() => fakePlayer.pauseSource),
-    isManualPause: vi.fn(() => fakePlayer.manualPause),
-    isHardStopped: vi.fn(() => fakePlayer.hardStopped),
-    isActivePlaybackAudible: vi.fn(() => fakePlayer.audible),
-    isNetworkStallActive: vi.fn(() => false),
-    isStallRecoveryActive: vi.fn(() => false),
-    runBackgroundPlaybackTick: vi.fn(),
-    ensureAudioKeepAlive: vi.fn(),
-    handleBecameHidden: vi.fn(),
-    nudgeActivePlayback: vi.fn(),
-    ensureHiddenLoadRecovery: vi.fn(),
-    maybeWarmStartNext: vi.fn(),
-    requestTrackAdvance: vi.fn(),
-    msSinceUserPause: vi.fn(() => fakePlayer.sincePauseMs),
-    noteWindowBlurOrHide: vi.fn(),
-    resumeAudioContexts: vi.fn(() => Promise.resolve()),
-    subscribeAudioContextRunning: vi.fn((cb: () => void) => {
-      audioCtxListeners.add(cb);
-      return () => {
-        audioCtxListeners.delete(cb);
-      };
-    }),
-    logSuppressedPhantomPlay: vi.fn(),
-  };
-
-  return { storeState, fakeAudio, fakePlayer, audioCtxListeners, dlogMock, dispatchMock, playerXMock };
-});
+    return {
+      storeState,
+      fakeAudio,
+      fakePlayer,
+      audioCtxListeners,
+      pauseListeners,
+      dlogMock,
+      dispatchMock,
+      playerXMock,
+    };
+  });
 
 vi.mock('react-redux', () => ({
   useDispatch: () => dispatchMock,
@@ -533,13 +550,13 @@ describe('Testing "usePlaybackKeepAlive" lifecycle pause and resume', () => {
     expect(dispatchMock.playerModel.playerResume).toHaveBeenCalledWith('interruption-resume');
   });
 
-  test('does not auto-resume an expired interruption (>10 min) or a manual/external pause on focus', () => {
+  test('does not auto-resume an expired interruption (>2 min) or a manual/external pause on focus', () => {
     storeState.playerModel.playerPlaying = false;
     storeState.sessionModel._manualPause = true;
     fakePlayer.manualPause = true;
     fakePlayer.pauseSource = 'interruption';
     fakePlayer.audible = false;
-    fakePlayer.sincePauseMs = 11 * 60 * 1000;
+    fakePlayer.sincePauseMs = 3 * 60 * 1000;
     fakeAudio.paused = true;
 
     renderHost();
@@ -558,5 +575,107 @@ describe('Testing "usePlaybackKeepAlive" lifecycle pause and resume', () => {
       vi.advanceTimersByTime(4000);
     });
     expect(dispatchMock.playerModel.playerResume).not.toHaveBeenCalled();
+  });
+
+  test('upgrades interruption pause to lifecycle on hide/lock and blocks AudioContext running resume while hidden', () => {
+    // Playing -> Grok (interruption) -> car locks / tab hides -> AudioContext wakes to running
+    storeState.playerModel.playerPlaying = false;
+    storeState.sessionModel._manualPause = true;
+    fakePlayer.manualPause = true;
+    fakePlayer.pauseSource = 'interruption';
+    fakePlayer.audible = false;
+    fakePlayer.sincePauseMs = 800;
+    fakeAudio.paused = true;
+
+    renderHost();
+
+    // Car locks / browser hides
+    setDocumentVisibility('hidden');
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    renderHost();
+
+    expect(dispatchMock.playerModel.playerPause).toHaveBeenCalledWith('lifecycle');
+    expect(fakePlayer.pauseSource).toBe('lifecycle');
+
+    // Keep-alive or OS wakes AudioContext to running while still hidden -> MUST stay paused
+    act(() => {
+      audioCtxListeners.forEach((cb) => cb());
+      vi.advanceTimersByTime(4000);
+    });
+    expect(dispatchMock.playerModel.playerResume).not.toHaveBeenCalled();
+  });
+
+  test('blocks AudioContext running auto-resume while document is hidden even if source is still interruption', () => {
+    storeState.playerModel.playerPlaying = false;
+    storeState.sessionModel._manualPause = true;
+    fakePlayer.manualPause = true;
+    fakePlayer.pauseSource = 'interruption';
+    fakePlayer.audible = false;
+    fakePlayer.sincePauseMs = 500;
+    fakeAudio.paused = true;
+
+    setDocumentVisibility('hidden');
+    renderHost();
+
+    act(() => {
+      audioCtxListeners.forEach((cb) => cb());
+      vi.advanceTimersByTime(4000);
+    });
+    expect(dispatchMock.playerModel.playerResume).not.toHaveBeenCalled();
+  });
+
+  test('manual pause -> Grok blur + AudioContext running -> stays paused', () => {
+    storeState.playerModel.playerPlaying = false;
+    storeState.sessionModel._manualPause = true;
+    fakePlayer.manualPause = true;
+    fakePlayer.pauseSource = 'media-session';
+    fakePlayer.audible = false;
+    fakePlayer.sincePauseMs = 1000;
+    fakeAudio.paused = true;
+
+    renderHost();
+
+    act(() => {
+      window.dispatchEvent(new Event('blur'));
+      vi.advanceTimersByTime(lifecycleBlurPauseDebounceMs * 2);
+      audioCtxListeners.forEach((cb) => cb());
+      window.dispatchEvent(new Event('focus'));
+      vi.advanceTimersByTime(4000);
+    });
+
+    expect(dispatchMock.playerModel.playerResume).not.toHaveBeenCalled();
+  });
+
+  test('manual pause synchronously cancels pending interruption resume retries', () => {
+    storeState.playerModel.playerPlaying = false;
+    storeState.sessionModel._manualPause = true;
+    fakePlayer.manualPause = true;
+    fakePlayer.pauseSource = 'interruption';
+    fakePlayer.audible = false;
+    fakePlayer.sincePauseMs = 500;
+    fakeAudio.paused = true;
+
+    let attempts = 0;
+    dispatchMock.playerModel.playerResume.mockImplementation(() => {
+      attempts += 1;
+    });
+
+    renderHost();
+
+    // Focus triggers attempt 1 (0ms) and schedules retries at 300/800/1500/3000ms
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    expect(attempts).toBe(1);
+
+    // User pauses before 300ms retry fires
+    fakePlayer.pauseSource = 'user';
+    act(() => {
+      pauseListeners.forEach((cb) => cb('user'));
+      vi.advanceTimersByTime(4000);
+    });
+    expect(attempts).toBe(1);
   });
 });

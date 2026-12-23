@@ -17,7 +17,7 @@ export const lifecycleHidePauseDebounceMs = 250;
 // Brief debounce on window blur (e.g. voice assistant overlay stealing focus while page stays visible).
 export const lifecycleBlurPauseDebounceMs = 200;
 // Maximum age of an audio-focus / voice-assistant interruption eligible for auto-resume.
-export const interruptionAutoResumeMaxAgeMs = 10 * 60 * 1000;
+export const interruptionAutoResumeMaxAgeMs = 2 * 60 * 1000;
 // Retry schedule after focus/visibility/AudioContext returns so a trailing voice assistant release is caught.
 export const interruptionResumeRetryDelaysMs = [0, 300, 800, 1500, 3000];
 // Long recovery window after track change / minimize — Tesla re-kills streams late.
@@ -102,6 +102,7 @@ const usePlaybackKeepAlive = (): null => {
   const hidePauseTimerRef = useRef<number | null>(null);
   const blurPauseTimerRef = useRef<number | null>(null);
   const interruptionRetryTimersRef = useRef<number[]>([]);
+  const hiddenRecoveryTimersRef = useRef<number[]>([]);
   const windowBlurredRef = useRef(false);
 
   playerPlayingRef.current = playerPlaying;
@@ -129,17 +130,32 @@ const usePlaybackKeepAlive = (): null => {
     }
   }, []);
 
+  const clearHiddenRecoveryTimers = useCallback(() => {
+    if (hiddenRecoveryTimersRef.current.length > 0) {
+      hiddenRecoveryTimersRef.current.forEach((id) => window.clearTimeout(id));
+      hiddenRecoveryTimersRef.current = [];
+    }
+  }, []);
+
   const clearPendingPauseTimers = useCallback(() => {
     clearHidePauseTimer();
     clearBlurPauseTimer();
     clearInterruptionRetryTimers();
-  }, [clearBlurPauseTimer, clearHidePauseTimer, clearInterruptionRetryTimers]);
+    clearHiddenRecoveryTimers();
+  }, [clearBlurPauseTimer, clearHidePauseTimer, clearHiddenRecoveryTimers, clearInterruptionRetryTimers]);
 
   useEffect(() => {
     if (!optionPauseWhenHiddenOrClosed) {
       clearPendingPauseTimers();
     }
   }, [clearPendingPauseTimers, optionPauseWhenHiddenOrClosed]);
+
+  useEffect(() => {
+    if (manualPause) {
+      clearInterruptionRetryTimers();
+      clearHiddenRecoveryTimers();
+    }
+  }, [clearHiddenRecoveryTimers, clearInterruptionRetryTimers, manualPause]);
 
   useEffect(() => () => clearPendingPauseTimers(), [clearPendingPauseTimers]);
 
@@ -174,8 +190,10 @@ const usePlaybackKeepAlive = (): null => {
       ) {
         playerX.ensureAudioKeepAlive();
         playerX.handleBecameHidden();
+        clearHiddenRecoveryTimers();
         hiddenRecoveryBurstMs.forEach((delayMs) => {
-          window.setTimeout(() => {
+          const id = window.setTimeout(() => {
+            hiddenRecoveryTimersRef.current = hiddenRecoveryTimersRef.current.filter((t) => t !== id);
             if (
               optionPauseWhenHiddenOrClosedRef.current ||
               manualPauseRef.current ||
@@ -190,6 +208,7 @@ const usePlaybackKeepAlive = (): null => {
               playerX.ensureHiddenLoadRecovery();
             }
           }, delayMs);
+          hiddenRecoveryTimersRef.current.push(id);
         });
       }
 
@@ -205,6 +224,7 @@ const usePlaybackKeepAlive = (): null => {
   }, [
     adjacentAlbumPrefetched,
     autoPlayPreviousAlbumOnAlbumEnd,
+    clearHiddenRecoveryTimers,
     dispatch,
     manualPause,
     playerPlaying,
@@ -230,6 +250,29 @@ const usePlaybackKeepAlive = (): null => {
     const pauseForLifecycle = (eventName: string, opts: { immediate: boolean; persisted?: boolean }) => {
       clearPendingPauseTimers();
       if (!optionPauseWhenHiddenOrClosedRef.current) return;
+      const currentSource = playerX.getPauseSource?.();
+      const isHideOrLockEvent =
+        eventName === 'visibilitychange' || eventName === 'pagehide' || eventName === 'freeze' || isDocumentHidden();
+      if (currentSource === 'interruption' && !playerX.isHardStopped?.() && isHideOrLockEvent) {
+        pausedByLifecycleRef.current = true;
+        if (opts.immediate) {
+          const el = playerX.getCurrentPlayerElement?.();
+          if (el && !el.paused) {
+            try {
+              el.pause();
+            } catch {
+              // ignore
+            }
+          }
+          setMediaSessionPlaybackState('paused');
+        }
+        dispatch.playerModel.playerPause('lifecycle');
+        logLifecycle(eventName, {
+          persisted: opts.persisted,
+          action: 'upgrade-interruption-to-lifecycle',
+        });
+        return;
+      }
       if (!playerPlayingRef.current || isPausedNow()) {
         logLifecycle(eventName, { persisted: opts.persisted, action: 'skip-already-paused' });
         return;
@@ -256,6 +299,11 @@ const usePlaybackKeepAlive = (): null => {
 
     const resumeFromInterruptionIfNeeded = (eventName: string, opts?: { persisted?: boolean }): boolean => {
       if (!mediaSessionPausePolicy.autoResumeAfterInterruption) return false;
+      if (isDocumentHidden()) {
+        clearInterruptionRetryTimers();
+        logLifecycle(eventName, { persisted: opts?.persisted, action: 'skip-interruption-hidden' });
+        return false;
+      }
       const pauseSource = playerX.getPauseSource?.();
       const hardStopped = Boolean(playerX.isHardStopped?.());
       if (hardStopped || pauseSource !== 'interruption') return false;
@@ -270,6 +318,11 @@ const usePlaybackKeepAlive = (): null => {
       pausedByLifecycleRef.current = false;
 
       const attemptResume = (attempt: number) => {
+        if (isDocumentHidden()) {
+          clearInterruptionRetryTimers();
+          logLifecycle(eventName, { persisted: opts?.persisted, action: 'abort-resume-hidden' });
+          return;
+        }
         if (playerX.isHardStopped?.()) {
           clearInterruptionRetryTimers();
           return;
@@ -279,7 +332,8 @@ const usePlaybackKeepAlive = (): null => {
           currentSource === 'user' ||
           currentSource === 'media-session' ||
           currentSource === 'exit' ||
-          currentSource === 'external'
+          currentSource === 'external' ||
+          currentSource === 'lifecycle'
         ) {
           clearInterruptionRetryTimers();
           logLifecycle(eventName, { persisted: opts?.persisted, action: `skip-resume-source-${currentSource}` });
@@ -516,7 +570,10 @@ const usePlaybackKeepAlive = (): null => {
       if (isDocumentHidden()) {
         playerX.noteWindowBlurOrHide?.();
         if (optionPauseWhenHiddenOrClosedRef.current) {
-          if (!isPausedNow() && playerPlayingRef.current) {
+          const isInterruptionPause = playerX.getPauseSource?.() === 'interruption' && !playerX.isHardStopped?.();
+          if (isInterruptionPause) {
+            pauseForLifecycle('visibilitychange', { immediate: false });
+          } else if (!isPausedNow() && playerPlayingRef.current) {
             clearHidePauseTimer();
             logLifecycle('visibilitychange', { action: 'debounce-pause' });
             hidePauseTimerRef.current = window.setTimeout(() => {
@@ -534,8 +591,10 @@ const usePlaybackKeepAlive = (): null => {
             playerX.ensureAudioKeepAlive();
             playerX.handleBecameHidden();
             playerX.nudgeActivePlayback();
+            clearHiddenRecoveryTimers();
             hiddenRecoveryBurstMs.forEach((delayMs) => {
-              window.setTimeout(() => {
+              const id = window.setTimeout(() => {
+                hiddenRecoveryTimersRef.current = hiddenRecoveryTimersRef.current.filter((t) => t !== id);
                 if (optionPauseWhenHiddenOrClosedRef.current || isPausedNow() || !playerPlayingRef.current) return;
                 playerX.ensureAudioKeepAlive();
                 playerX.nudgeActivePlayback();
@@ -543,6 +602,7 @@ const usePlaybackKeepAlive = (): null => {
                   playerX.ensureHiddenLoadRecovery();
                 }
               }, delayMs);
+              hiddenRecoveryTimersRef.current.push(id);
             });
           }
         }
@@ -680,14 +740,21 @@ const usePlaybackKeepAlive = (): null => {
     document.addEventListener('resume', handleResume);
     window.addEventListener('pagehide', handlePageHide);
     const unsubscribeAudioCtxRunning = playerX.subscribeAudioContextRunning?.(() => {
+      if (isDocumentHidden()) return;
       if (resumeFromInterruptionIfNeeded('audio-context-running')) {
         schedulePoll();
       }
     });
+    const unsubscribePause = playerX.subscribePause?.(() => {
+      clearInterruptionRetryTimers();
+      clearHiddenRecoveryTimers();
+    });
 
     return () => {
       unsubscribeAudioCtxRunning?.();
+      unsubscribePause?.();
       clearInterruptionRetryTimers();
+      clearHiddenRecoveryTimers();
       clearMainPoll();
       clearChainTimeout();
       stopWorker();
@@ -711,6 +778,7 @@ const usePlaybackKeepAlive = (): null => {
     adjacentAlbumPrefetched,
     autoPlayPreviousAlbumOnAlbumEnd,
     clearBlurPauseTimer,
+    clearHiddenRecoveryTimers,
     clearInterruptionRetryTimers,
     clearHidePauseTimer,
     clearPendingPauseTimers,
