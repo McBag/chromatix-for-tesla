@@ -3,6 +3,7 @@ import {
   enqueueRemoteLog,
   isDebugLogStarted,
   isImageDebugMessage,
+  isNoisyDebugMessage,
   logAlbumChange,
   logMediaSessionArtwork,
   redactUrl,
@@ -103,5 +104,45 @@ describe('debugLog', () => {
     expect(body).toContain('sizes=512x512');
     expect(body).not.toContain('sekrit');
     expect(body).toContain('REDACTED');
+  });
+
+  test('isNoisyDebugMessage filters MS setPositionState and silent keep-alive loop events while keeping errors', () => {
+    expect(isNoisyDebugMessage('MS setPositionState')).toBe(true);
+    expect(isNoisyDebugMessage('EV seeking #4:silent p=0 rs=4 t=0.0')).toBe(true);
+    expect(isNoisyDebugMessage('EV waiting #4:silent p=0 rs=2 t=0.0')).toBe(true);
+    expect(isNoisyDebugMessage('EV seeked #4:silent p=0 rs=4 t=0.0')).toBe(true);
+    expect(isNoisyDebugMessage('EV canplay #4:silent p=0 rs=4 t=0.0')).toBe(true);
+    expect(isNoisyDebugMessage('EV playing #4:silent p=0 rs=4 t=0.0')).toBe(true);
+
+    // Real errors on the silent element and normal active-element events must remain visible.
+    expect(isNoisyDebugMessage('EV error #4:silent p=1 rs=0 t=0.0 code=4 MEDIA_ERR')).toBe(false);
+    expect(isNoisyDebugMessage('EV pause #4:silent p=1 rs=4 t=0.2')).toBe(false);
+    expect(isNoisyDebugMessage('CALL play() #4:silent wasPaused=1 from keepAlive')).toBe(false);
+    expect(isNoisyDebugMessage('EV seeking #1:ACTIVE p=0 rs=4 t=12.3')).toBe(false);
+    expect(isNoisyDebugMessage('MS playbackState = playing from setMediaSessionPlaybackState')).toBe(false);
+  });
+
+  test('enqueueRemoteLog drops noisy lines while keeping silent errors and normal events', async () => {
+    startDebugLogging();
+    enqueueRemoteLog('MS setPositionState');
+    enqueueRemoteLog('EV seeking #4:silent p=0 rs=4 t=0.0');
+    enqueueRemoteLog('EV waiting #4:silent p=0 rs=2 t=0.0');
+    enqueueRemoteLog('EV seeked #4:silent p=0 rs=4 t=0.0');
+    enqueueRemoteLog('EV canplay #4:silent p=0 rs=4 t=0.0');
+    enqueueRemoteLog('EV playing #4:silent p=0 rs=4 t=0.0');
+    enqueueRemoteLog('EV error #4:silent p=1 rs=0 t=0.0 code=4 MEDIA_ERR');
+    for (let i = 0; i < 11; i += 1) {
+      enqueueRemoteLog(`IMG load kind=cover url=https://example/${i}.jpg`);
+    }
+    await Promise.resolve();
+    expect(globalThis.fetch).toHaveBeenCalled();
+    const body = (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls[0][1].body as string;
+    expect(body).not.toContain('MS setPositionState');
+    expect(body).not.toContain('EV seeking #4:silent');
+    expect(body).not.toContain('EV waiting #4:silent');
+    expect(body).not.toContain('EV seeked #4:silent');
+    expect(body).not.toContain('EV canplay #4:silent');
+    expect(body).not.toContain('EV playing #4:silent');
+    expect(body).toContain('EV error #4:silent');
   });
 });

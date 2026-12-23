@@ -78,8 +78,6 @@ const sessionState = {
   // Multi-track FLAC pre-buffering (1..3 tracks ahead, default 2) & Web Audio gapless playback.
   prebufferTrackCount: 2,
   optionGaplessPlayback: true,
-  // Pause playback when the app/browser is minimized, hidden, or closed, and resume on return.
-  optionPauseWhenHiddenOrClosed: true,
 
   optionShowFullTitles_Deprecated: false,
 

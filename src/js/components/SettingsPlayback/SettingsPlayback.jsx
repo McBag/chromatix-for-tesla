@@ -32,9 +32,6 @@ const GeneralSettings = () => {
     ({ sessionModel }) => sessionModel.autoPlayPreviousAlbumOnAlbumEnd
   );
   const autoPlayNextAlbumByReleaseYear = useSelector(({ sessionModel }) => sessionModel.autoPlayNextAlbumByReleaseYear);
-  const optionPauseWhenHiddenOrClosed = useSelector(
-    ({ sessionModel }) => sessionModel.optionPauseWhenHiddenOrClosed !== false
-  );
 
   const menuItems = [
     {
@@ -56,13 +53,6 @@ const GeneralSettings = () => {
       description: '',
       state: autoPlayNextAlbumByReleaseYear,
       disabled: !autoPlayPreviousAlbumOnAlbumEnd,
-    },
-    {
-      key: 'optionPauseWhenHiddenOrClosed',
-      label: 'Pause playback when hidden or closed.',
-      description:
-        'Automatically pauses playback when the app or browser is minimized, hidden, or closed, and resumes when you return. Manual pauses are preserved.',
-      state: optionPauseWhenHiddenOrClosed,
     },
   ];
 

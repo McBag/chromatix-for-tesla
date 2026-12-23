@@ -22,6 +22,12 @@ export const redactUrl = (url?: string | null): string => {
 
 export const isImageDebugMessage = (msg: string): boolean => /^(IMG|ALBUM|MS artwork)\b/.test(msg);
 
+const SILENT_LOOP_NOISE_RE = /^EV (?:seeking|waiting|seeked|canplay|playing) #\d+:silent\b/;
+const POSITION_STATE_NOISE_RE = /^MS setPositionState\b/;
+
+export const isNoisyDebugMessage = (msg: string): boolean =>
+  POSITION_STATE_NOISE_RE.test(msg) || SILENT_LOOP_NOISE_RE.test(msg);
+
 type ImageLogKind = 'cover' | 'thumb' | 'preview' | 'other';
 
 type AlbumRef = {
@@ -51,7 +57,7 @@ const emit = (msg: string): void => {
 };
 
 export const enqueueRemoteLog = (msg: string): void => {
-  if (!started) return;
+  if (!started || isNoisyDebugMessage(msg)) return;
   queue.push(`${formatStamp(Date.now())} ${msg}`);
   if (queue.length >= DEBUG_LOG_BATCH_LINES) {
     void flushRemoteLog();

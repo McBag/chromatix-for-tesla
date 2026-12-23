@@ -3,7 +3,6 @@ import { useDispatch, useSelector } from 'react-redux';
 
 import { dlog } from 'js/debug/audioDebug';
 import { mediaSessionPausePolicy } from 'js/services/mediaSessionPausePolicy';
-import { setMediaSessionPlaybackState } from 'js/services/mediaSessionState';
 import * as playerX from 'js/services/player';
 import { resolveTrustedDurationMs } from 'js/utils/trustedDuration';
 
@@ -12,10 +11,6 @@ const visiblePollMs = 500;
 // Main-thread fallback while hidden — Tesla throttles intervals hard; keep a slow pulse.
 const hiddenMainFallbackMs = 500;
 const wallClockEndEpsilonMs = 100;
-// Brief debounce on visibilitychange(hidden) so a momentary focus flash does not interrupt playback.
-export const lifecycleHidePauseDebounceMs = 250;
-// Brief debounce on window blur (e.g. voice assistant overlay stealing focus while page stays visible).
-export const lifecycleBlurPauseDebounceMs = 200;
 // Maximum age of an audio-focus / voice-assistant interruption eligible for auto-resume.
 export const interruptionAutoResumeMaxAgeMs = 2 * 60 * 1000;
 // Retry schedule after focus/visibility/AudioContext returns so a trailing voice assistant release is caught.
@@ -79,9 +74,6 @@ const usePlaybackKeepAlive = (): null => {
 
   const playerPlaying = useSelector(({ playerModel }: any) => playerModel.playerPlaying);
   const manualPause = useSelector(({ sessionModel }: any) => sessionModel._manualPause);
-  const optionPauseWhenHiddenOrClosed = useSelector(
-    ({ sessionModel }: any) => sessionModel.optionPauseWhenHiddenOrClosed !== false
-  );
   const playingTrackIndex = useSelector(({ sessionModel }: any) => sessionModel.playingTrackIndex);
   const playingTrackKeys = useSelector(({ sessionModel }: any) => sessionModel.playingTrackKeys);
   const playingTrackList = useSelector(({ sessionModel }: any) => sessionModel.playingTrackList);
@@ -97,31 +89,11 @@ const usePlaybackKeepAlive = (): null => {
   const seekGenerationRef = useRef(playerX.getSeekGeneration());
   const playerPlayingRef = useRef(playerPlaying);
   const manualPauseRef = useRef(manualPause);
-  const optionPauseWhenHiddenOrClosedRef = useRef(optionPauseWhenHiddenOrClosed);
-  const pausedByLifecycleRef = useRef(false);
-  const hidePauseTimerRef = useRef<number | null>(null);
-  const blurPauseTimerRef = useRef<number | null>(null);
   const interruptionRetryTimersRef = useRef<number[]>([]);
   const hiddenRecoveryTimersRef = useRef<number[]>([]);
-  const windowBlurredRef = useRef(false);
 
   playerPlayingRef.current = playerPlaying;
   manualPauseRef.current = manualPause;
-  optionPauseWhenHiddenOrClosedRef.current = optionPauseWhenHiddenOrClosed;
-
-  const clearHidePauseTimer = useCallback(() => {
-    if (hidePauseTimerRef.current != null) {
-      window.clearTimeout(hidePauseTimerRef.current);
-      hidePauseTimerRef.current = null;
-    }
-  }, []);
-
-  const clearBlurPauseTimer = useCallback(() => {
-    if (blurPauseTimerRef.current != null) {
-      window.clearTimeout(blurPauseTimerRef.current);
-      blurPauseTimerRef.current = null;
-    }
-  }, []);
 
   const clearInterruptionRetryTimers = useCallback(() => {
     if (interruptionRetryTimersRef.current.length > 0) {
@@ -137,27 +109,18 @@ const usePlaybackKeepAlive = (): null => {
     }
   }, []);
 
-  const clearPendingPauseTimers = useCallback(() => {
-    clearHidePauseTimer();
-    clearBlurPauseTimer();
+  const clearPendingRecoveryTimers = useCallback(() => {
     clearInterruptionRetryTimers();
     clearHiddenRecoveryTimers();
-  }, [clearBlurPauseTimer, clearHidePauseTimer, clearHiddenRecoveryTimers, clearInterruptionRetryTimers]);
-
-  useEffect(() => {
-    if (!optionPauseWhenHiddenOrClosed) {
-      clearPendingPauseTimers();
-    }
-  }, [clearPendingPauseTimers, optionPauseWhenHiddenOrClosed]);
+  }, [clearHiddenRecoveryTimers, clearInterruptionRetryTimers]);
 
   useEffect(() => {
     if (manualPause) {
-      clearInterruptionRetryTimers();
-      clearHiddenRecoveryTimers();
+      clearPendingRecoveryTimers();
     }
-  }, [clearHiddenRecoveryTimers, clearInterruptionRetryTimers, manualPause]);
+  }, [clearPendingRecoveryTimers, manualPause]);
 
-  useEffect(() => () => clearPendingPauseTimers(), [clearPendingPauseTimers]);
+  useEffect(() => () => clearPendingRecoveryTimers(), [clearPendingRecoveryTimers]);
 
   const wasPausedRef = useRef(true);
 
@@ -181,25 +144,14 @@ const usePlaybackKeepAlive = (): null => {
       trackStartRef.current = null; // defer wall-clock seed until we have actual playback progress (prevents premature advance after buffering delay on track switch)
       trackChangedAtRef.current = Date.now();
 
-      if (
-        isDocumentHidden() &&
-        !optionPauseWhenHiddenOrClosedRef.current &&
-        playerPlaying &&
-        !manualPause &&
-        !playerX.isManualPause()
-      ) {
+      if (isDocumentHidden() && playerPlaying && !manualPause && !playerX.isManualPause()) {
         playerX.ensureAudioKeepAlive();
         playerX.handleBecameHidden();
         clearHiddenRecoveryTimers();
         hiddenRecoveryBurstMs.forEach((delayMs) => {
           const id = window.setTimeout(() => {
             hiddenRecoveryTimersRef.current = hiddenRecoveryTimersRef.current.filter((t) => t !== id);
-            if (
-              optionPauseWhenHiddenOrClosedRef.current ||
-              manualPauseRef.current ||
-              playerX.isManualPause() ||
-              !playerPlayingRef.current
-            ) {
+            if (manualPauseRef.current || playerX.isManualPause() || !playerPlayingRef.current) {
               return;
             }
             playerX.ensureAudioKeepAlive();
@@ -243,58 +195,8 @@ const usePlaybackKeepAlive = (): null => {
       const persistedPart = typeof opts?.persisted === 'boolean' ? ` persisted=${opts.persisted ? 1 : 0}` : '';
       const actionPart = opts?.action ? ` action=${opts.action}` : '';
       dlog(
-        `LIFECYCLE ${eventName} visibility=${document.visibilityState}${persistedPart} pausedByLifecycle=${pausedByLifecycleRef.current ? 1 : 0} pauseOnHide=${optionPauseWhenHiddenOrClosedRef.current ? 1 : 0} paused=${audioPaused} currentTime=${currentTime}${actionPart}`
+        `LIFECYCLE ${eventName} visibility=${document.visibilityState}${persistedPart} paused=${audioPaused} currentTime=${currentTime}${actionPart}`
       );
-    };
-
-    const pauseForLifecycle = (eventName: string, opts: { immediate: boolean; persisted?: boolean }) => {
-      clearPendingPauseTimers();
-      if (!optionPauseWhenHiddenOrClosedRef.current) return;
-      const currentSource = playerX.getPauseSource?.();
-      const isHideOrLockEvent =
-        eventName === 'visibilitychange' || eventName === 'pagehide' || eventName === 'freeze' || isDocumentHidden();
-      if (currentSource === 'interruption' && !playerX.isHardStopped?.() && isHideOrLockEvent) {
-        pausedByLifecycleRef.current = true;
-        if (opts.immediate) {
-          const el = playerX.getCurrentPlayerElement?.();
-          if (el && !el.paused) {
-            try {
-              el.pause();
-            } catch {
-              // ignore
-            }
-          }
-          setMediaSessionPlaybackState('paused');
-        }
-        dispatch.playerModel.playerPause('lifecycle');
-        logLifecycle(eventName, {
-          persisted: opts.persisted,
-          action: 'upgrade-interruption-to-lifecycle',
-        });
-        return;
-      }
-      if (!playerPlayingRef.current || isPausedNow()) {
-        logLifecycle(eventName, { persisted: opts.persisted, action: 'skip-already-paused' });
-        return;
-      }
-
-      pausedByLifecycleRef.current = true;
-      if (opts.immediate) {
-        const el = playerX.getCurrentPlayerElement?.();
-        if (el && !el.paused) {
-          try {
-            el.pause();
-          } catch {
-            // ignore
-          }
-        }
-        setMediaSessionPlaybackState('paused');
-      }
-      dispatch.playerModel.playerPause('lifecycle');
-      logLifecycle(eventName, {
-        persisted: opts.persisted,
-        action: opts.immediate ? 'pause-immediate' : 'pause-debounced',
-      });
     };
 
     const resumeFromInterruptionIfNeeded = (eventName: string, opts?: { persisted?: boolean }): boolean => {
@@ -314,8 +216,7 @@ const usePlaybackKeepAlive = (): null => {
         return false;
       }
 
-      clearPendingPauseTimers();
-      pausedByLifecycleRef.current = false;
+      clearPendingRecoveryTimers();
 
       const attemptResume = (attempt: number) => {
         if (isDocumentHidden()) {
@@ -367,44 +268,8 @@ const usePlaybackKeepAlive = (): null => {
       return true;
     };
 
-    const resumeFromLifecycleIfNeeded = (eventName: string, opts?: { persisted?: boolean }): boolean => {
-      if (resumeFromInterruptionIfNeeded(eventName, opts)) {
-        return true;
-      }
-
-      clearPendingPauseTimers();
-      if (!pausedByLifecycleRef.current) return false;
-
-      const pauseSource = playerX.getPauseSource?.();
-      const hardStopped = Boolean(playerX.isHardStopped?.());
-      if (hardStopped || (pauseSource != null && pauseSource !== 'lifecycle')) {
-        pausedByLifecycleRef.current = false;
-        logLifecycle(eventName, {
-          persisted: opts?.persisted,
-          action: `skip-resume-source-${hardStopped ? 'hard-stop' : pauseSource}`,
-        });
-        return true;
-      }
-
-      pausedByLifecycleRef.current = false;
-      if (!playerPlayingRef.current) {
-        logLifecycle(eventName, { persisted: opts?.persisted, action: 'resume' });
-        dispatch.playerModel.playerResume('lifecycle-resume');
-      } else {
-        logLifecycle(eventName, { persisted: opts?.persisted, action: 'already-playing' });
-      }
-      return true;
-    };
-
     const runTick = () => {
-      if (
-        !playerPlayingRef.current ||
-        isPausedNow() ||
-        hidePauseTimerRef.current != null ||
-        blurPauseTimerRef.current != null
-      )
-        return;
-      if (isDocumentHidden() && optionPauseWhenHiddenOrClosedRef.current) return;
+      if (!playerPlayingRef.current || isPausedNow()) return;
 
       // Deduplicate ticks when worker + main interval fire close together.
       const now = Date.now();
@@ -532,10 +397,6 @@ const usePlaybackKeepAlive = (): null => {
       clearChainTimeout();
       stopWorker();
 
-      if (isDocumentHidden() && optionPauseWhenHiddenOrClosedRef.current) {
-        return;
-      }
-
       const ms = isDocumentHidden() ? hiddenPollMs : visiblePollMs;
 
       // Prefer worker timer when hidden — less throttled than main thread.
@@ -569,47 +430,30 @@ const usePlaybackKeepAlive = (): null => {
     const handleVisibilityChange = () => {
       if (isDocumentHidden()) {
         playerX.noteWindowBlurOrHide?.();
-        if (optionPauseWhenHiddenOrClosedRef.current) {
-          const isInterruptionPause = playerX.getPauseSource?.() === 'interruption' && !playerX.isHardStopped?.();
-          if (isInterruptionPause) {
-            pauseForLifecycle('visibilitychange', { immediate: false });
-          } else if (!isPausedNow() && playerPlayingRef.current) {
-            clearHidePauseTimer();
-            logLifecycle('visibilitychange', { action: 'debounce-pause' });
-            hidePauseTimerRef.current = window.setTimeout(() => {
-              hidePauseTimerRef.current = null;
-              if (!isDocumentHidden() || !optionPauseWhenHiddenOrClosedRef.current) return;
-              pauseForLifecycle('visibilitychange', { immediate: false });
-            }, lifecycleHidePauseDebounceMs);
-          } else {
-            logLifecycle('visibilitychange', { action: 'hidden-while-paused' });
-          }
-        } else {
-          logLifecycle('visibilitychange', { action: 'keep-alive-hidden' });
-          runTick();
-          if (!isPausedNow() && playerPlayingRef.current) {
-            playerX.ensureAudioKeepAlive();
-            playerX.handleBecameHidden();
-            playerX.nudgeActivePlayback();
-            clearHiddenRecoveryTimers();
-            hiddenRecoveryBurstMs.forEach((delayMs) => {
-              const id = window.setTimeout(() => {
-                hiddenRecoveryTimersRef.current = hiddenRecoveryTimersRef.current.filter((t) => t !== id);
-                if (optionPauseWhenHiddenOrClosedRef.current || isPausedNow() || !playerPlayingRef.current) return;
-                playerX.ensureAudioKeepAlive();
-                playerX.nudgeActivePlayback();
-                if (!playerX.isActivePlaybackAudible()) {
-                  playerX.ensureHiddenLoadRecovery();
-                }
-              }, delayMs);
-              hiddenRecoveryTimersRef.current.push(id);
-            });
-          }
+        clearInterruptionRetryTimers();
+        logLifecycle('visibilitychange', { action: 'keep-alive-hidden' });
+        runTick();
+        if (!isPausedNow() && playerPlayingRef.current) {
+          playerX.ensureAudioKeepAlive();
+          playerX.handleBecameHidden();
+          playerX.nudgeActivePlayback();
+          clearHiddenRecoveryTimers();
+          hiddenRecoveryBurstMs.forEach((delayMs) => {
+            const id = window.setTimeout(() => {
+              hiddenRecoveryTimersRef.current = hiddenRecoveryTimersRef.current.filter((t) => t !== id);
+              if (isPausedNow() || !playerPlayingRef.current) return;
+              playerX.ensureAudioKeepAlive();
+              playerX.nudgeActivePlayback();
+              if (!playerX.isActivePlaybackAudible()) {
+                playerX.ensureHiddenLoadRecovery();
+              }
+            }, delayMs);
+            hiddenRecoveryTimersRef.current.push(id);
+          });
         }
       } else {
-        clearHidePauseTimer();
-        if (resumeFromLifecycleIfNeeded('visibilitychange')) {
-          // resumed (or skipped due to manual pause override)
+        if (resumeFromInterruptionIfNeeded('visibilitychange')) {
+          // resumed from audio-focus interruption
         } else if (isPausedNow()) {
           logLifecycle('visibilitychange', { action: 'stay-paused' });
           if (playerPlayingRef.current) {
@@ -630,8 +474,7 @@ const usePlaybackKeepAlive = (): null => {
     };
 
     const handlePageShow = (event?: PageTransitionEvent) => {
-      clearHidePauseTimer();
-      if (resumeFromLifecycleIfNeeded('pageshow', { persisted: event?.persisted })) {
+      if (resumeFromInterruptionIfNeeded('pageshow', { persisted: event?.persisted })) {
         schedulePoll();
         return;
       }
@@ -648,8 +491,7 @@ const usePlaybackKeepAlive = (): null => {
     };
 
     const handleResume = () => {
-      clearHidePauseTimer();
-      if (resumeFromLifecycleIfNeeded('resume')) {
+      if (resumeFromInterruptionIfNeeded('resume')) {
         schedulePoll();
         return;
       }
@@ -657,11 +499,6 @@ const usePlaybackKeepAlive = (): null => {
     };
 
     const handlePageHide = (event?: PageTransitionEvent) => {
-      if (optionPauseWhenHiddenOrClosedRef.current) {
-        pauseForLifecycle('pagehide', { immediate: true, persisted: event?.persisted });
-        schedulePoll();
-        return;
-      }
       logLifecycle('pagehide', { persisted: event?.persisted, action: 'keep-alive-pagehide' });
       if (isDocumentHidden()) {
         runTick();
@@ -673,11 +510,6 @@ const usePlaybackKeepAlive = (): null => {
     };
 
     const handleFreeze = () => {
-      if (optionPauseWhenHiddenOrClosedRef.current) {
-        pauseForLifecycle('freeze', { immediate: true });
-        schedulePoll();
-        return;
-      }
       logLifecycle('freeze', { action: 'keep-alive-freeze' });
       if (isDocumentHidden()) {
         runTick();
@@ -689,31 +521,14 @@ const usePlaybackKeepAlive = (): null => {
     };
 
     const handleBlur = () => {
-      windowBlurredRef.current = true;
       playerX.noteWindowBlurOrHide?.();
-      if (optionPauseWhenHiddenOrClosedRef.current) {
-        if (!isPausedNow() && playerPlayingRef.current) {
-          clearBlurPauseTimer();
-          logLifecycle('blur', { action: 'debounce-pause' });
-          blurPauseTimerRef.current = window.setTimeout(() => {
-            blurPauseTimerRef.current = null;
-            if (!windowBlurredRef.current || !optionPauseWhenHiddenOrClosedRef.current) return;
-            pauseForLifecycle('blur', { immediate: false });
-          }, lifecycleBlurPauseDebounceMs);
-        } else {
-          logLifecycle('blur', { action: 'blur-while-paused' });
-        }
-      } else {
-        logLifecycle('blur', { action: 'keep-alive-blur' });
-      }
+      logLifecycle('blur', { action: 'keep-alive-blur' });
     };
 
     // Keep MediaSession play/pause handlers from dropping us while hidden,
-    // and auto-resume when returning from a lifecycle/blur pause.
+    // and auto-resume when returning from an audio-focus interruption.
     const handleFocus = () => {
-      windowBlurredRef.current = false;
-      clearBlurPauseTimer();
-      if (!isDocumentHidden() && resumeFromLifecycleIfNeeded('focus')) {
+      if (!isDocumentHidden() && resumeFromInterruptionIfNeeded('focus')) {
         schedulePoll();
         return;
       }
@@ -746,26 +561,16 @@ const usePlaybackKeepAlive = (): null => {
       }
     });
     const unsubscribePause = playerX.subscribePause?.(() => {
-      clearInterruptionRetryTimers();
-      clearHiddenRecoveryTimers();
+      clearPendingRecoveryTimers();
     });
 
     return () => {
       unsubscribeAudioCtxRunning?.();
       unsubscribePause?.();
-      clearInterruptionRetryTimers();
-      clearHiddenRecoveryTimers();
+      clearPendingRecoveryTimers();
       clearMainPoll();
       clearChainTimeout();
       stopWorker();
-      if (workerRef.current) {
-        try {
-          workerRef.current.terminate();
-        } catch {
-          // ignore
-        }
-        workerRef.current = null;
-      }
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('pageshow', handlePageShow);
       window.removeEventListener('blur', handleBlur);
@@ -777,11 +582,9 @@ const usePlaybackKeepAlive = (): null => {
   }, [
     adjacentAlbumPrefetched,
     autoPlayPreviousAlbumOnAlbumEnd,
-    clearBlurPauseTimer,
     clearHiddenRecoveryTimers,
     clearInterruptionRetryTimers,
-    clearHidePauseTimer,
-    clearPendingPauseTimers,
+    clearPendingRecoveryTimers,
     dispatch,
     manualPause,
     playerPlaying,

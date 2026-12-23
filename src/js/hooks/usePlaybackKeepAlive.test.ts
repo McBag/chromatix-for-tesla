@@ -15,7 +15,6 @@ const { storeState, fakeAudio, fakePlayer, audioCtxListeners, pauseListeners, dl
       },
       sessionModel: {
         _manualPause: false,
-        optionPauseWhenHiddenOrClosed: true as boolean | undefined,
         playingTrackIndex: 0,
         playingTrackKeys: [0],
         playingTrackList: [{ duration: 180000, albumId: 'album-1' }],
@@ -128,10 +127,7 @@ vi.mock('js/debug/audioDebug', () => ({
 
 vi.mock('js/services/player', () => playerXMock);
 
-import usePlaybackKeepAlive, {
-  lifecycleBlurPauseDebounceMs,
-  lifecycleHidePauseDebounceMs,
-} from './usePlaybackKeepAlive';
+import usePlaybackKeepAlive from './usePlaybackKeepAlive';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -151,7 +147,7 @@ const HookHost = () => {
   return null;
 };
 
-describe('Testing "usePlaybackKeepAlive" lifecycle pause and resume', () => {
+describe('Testing "usePlaybackKeepAlive" background keep-alive and interruption resume', () => {
   let root: Root;
   let container: HTMLDivElement;
   let mediaSessionState: { playbackState: string };
@@ -168,7 +164,6 @@ describe('Testing "usePlaybackKeepAlive" lifecycle pause and resume', () => {
 
     storeState.playerModel.playerPlaying = true;
     storeState.sessionModel._manualPause = false;
-    storeState.sessionModel.optionPauseWhenHiddenOrClosed = true;
     fakePlayer.manualPause = false;
     fakePlayer.hardStopped = false;
     fakePlayer.pauseSource = null;
@@ -200,264 +195,34 @@ describe('Testing "usePlaybackKeepAlive" lifecycle pause and resume', () => {
     vi.useRealTimers();
   });
 
-  test('pauses after debounce on visibilitychange(hidden) without keep-alive nudges when enabled', () => {
+  test('does not pause on visibilitychange(hidden) and keeps background keep-alive running', () => {
     setDocumentVisibility('hidden');
     act(() => {
       document.dispatchEvent(new Event('visibilitychange'));
+      vi.advanceTimersByTime(1000);
     });
 
-    // Not paused yet before debounce completes, and no keep-alive nudges fired.
-    expect(dispatchMock.playerModel.playerPause).not.toHaveBeenCalled();
-    expect(playerXMock.ensureAudioKeepAlive).not.toHaveBeenCalled();
-    expect(playerXMock.handleBecameHidden).not.toHaveBeenCalled();
-    expect(playerXMock.nudgeActivePlayback).not.toHaveBeenCalled();
-
-    act(() => {
-      vi.advanceTimersByTime(lifecycleHidePauseDebounceMs);
-    });
-
-    expect(dispatchMock.playerModel.playerPause).toHaveBeenCalledTimes(1);
-    expect(dispatchMock.playerModel.playerPause).toHaveBeenCalledWith('lifecycle');
-    expect(playerXMock.ensureAudioKeepAlive).not.toHaveBeenCalled();
-    expect(playerXMock.handleBecameHidden).not.toHaveBeenCalled();
-    expect(playerXMock.nudgeActivePlayback).not.toHaveBeenCalled();
-    expect(dlogMock).toHaveBeenCalledWith(expect.stringContaining('LIFECYCLE visibilitychange visibility=hidden'));
-    expect(dlogMock).toHaveBeenCalledWith(expect.stringContaining('pausedByLifecycle=1'));
-  });
-
-  test('does not pause if visibility returns to visible within debounce window', () => {
-    setDocumentVisibility('hidden');
-    act(() => {
-      document.dispatchEvent(new Event('visibilitychange'));
-    });
-
-    act(() => {
-      vi.advanceTimersByTime(lifecycleHidePauseDebounceMs - 50);
-    });
-    expect(dispatchMock.playerModel.playerPause).not.toHaveBeenCalled();
-
-    setDocumentVisibility('visible');
-    act(() => {
-      document.dispatchEvent(new Event('visibilitychange'));
-    });
-
-    act(() => {
-      vi.advanceTimersByTime(lifecycleHidePauseDebounceMs * 2);
-    });
-
-    expect(dispatchMock.playerModel.playerPause).not.toHaveBeenCalled();
-    expect(dispatchMock.playerModel.playerResume).not.toHaveBeenCalled();
-  });
-
-  test('auto-resumes on visibilitychange(visible) and pageshow after lifecycle pause', () => {
-    setDocumentVisibility('hidden');
-    act(() => {
-      document.dispatchEvent(new Event('visibilitychange'));
-      vi.advanceTimersByTime(lifecycleHidePauseDebounceMs);
-    });
-    renderHost();
-    expect(dispatchMock.playerModel.playerPause).toHaveBeenCalledWith('lifecycle');
-
-    setDocumentVisibility('visible');
-    act(() => {
-      document.dispatchEvent(new Event('visibilitychange'));
-    });
-    renderHost();
-
-    expect(dispatchMock.playerModel.playerResume).toHaveBeenCalledTimes(1);
-    expect(dispatchMock.playerModel.playerResume).toHaveBeenCalledWith('lifecycle-resume');
-
-    // Now pause via pagehide and resume via pageshow
-    const pageHideEvent = new Event('pagehide') as PageTransitionEvent;
-    Object.defineProperty(pageHideEvent, 'persisted', { value: true });
-    act(() => {
-      window.dispatchEvent(pageHideEvent);
-    });
-    renderHost();
-
-    const pageShowEvent = new Event('pageshow') as PageTransitionEvent;
-    Object.defineProperty(pageShowEvent, 'persisted', { value: true });
-    act(() => {
-      window.dispatchEvent(pageShowEvent);
-    });
-
-    expect(dispatchMock.playerModel.playerResume).toHaveBeenCalledTimes(2);
-    expect(dispatchMock.playerModel.playerResume).toHaveBeenLastCalledWith('lifecycle-resume');
-  });
-
-  test('never auto-resumes a manual pause across hidden -> visible or pageshow', () => {
-    storeState.playerModel.playerPlaying = false;
-    storeState.sessionModel._manualPause = true;
-    fakePlayer.manualPause = true;
-    fakePlayer.pauseSource = 'user';
-    fakePlayer.audible = false;
-    fakeAudio.paused = true;
-    renderHost();
-
-    setDocumentVisibility('hidden');
-    act(() => {
-      document.dispatchEvent(new Event('visibilitychange'));
-      vi.advanceTimersByTime(lifecycleHidePauseDebounceMs * 2);
-    });
-
-    expect(dispatchMock.playerModel.playerPause).not.toHaveBeenCalled();
-
-    setDocumentVisibility('visible');
-    act(() => {
-      document.dispatchEvent(new Event('visibilitychange'));
-      window.dispatchEvent(new Event('pageshow'));
-    });
-
-    expect(dispatchMock.playerModel.playerResume).not.toHaveBeenCalled();
-  });
-
-  test('does not auto-resume if user pressed Stop or manually paused while hidden', () => {
-    setDocumentVisibility('hidden');
-    act(() => {
-      document.dispatchEvent(new Event('visibilitychange'));
-      vi.advanceTimersByTime(lifecycleHidePauseDebounceMs);
-    });
-    renderHost();
-
-    // User triggers hard stop while hidden
-    fakePlayer.hardStopped = true;
-    fakePlayer.pauseSource = 'exit';
-
-    setDocumentVisibility('visible');
-    act(() => {
-      document.dispatchEvent(new Event('visibilitychange'));
-    });
-
-    expect(dispatchMock.playerModel.playerResume).not.toHaveBeenCalled();
-  });
-
-  test('pauses immediately and synchronously on pagehide (persisted false & true) and freeze', () => {
-    // 1. pagehide with persisted: false
-    const hideNonPersisted = new Event('pagehide') as PageTransitionEvent;
-    Object.defineProperty(hideNonPersisted, 'persisted', { value: false });
-    act(() => {
-      window.dispatchEvent(hideNonPersisted);
-    });
-
-    expect(fakeAudio.pause).toHaveBeenCalledTimes(1);
-    expect(mediaSessionState.playbackState).toBe('paused');
-    expect(dispatchMock.playerModel.playerPause).toHaveBeenCalledTimes(1);
-    expect(dispatchMock.playerModel.playerPause).toHaveBeenCalledWith('lifecycle');
-    expect(dlogMock).toHaveBeenCalledWith(expect.stringContaining('LIFECYCLE pagehide'));
-    expect(dlogMock).toHaveBeenCalledWith(expect.stringContaining('persisted=0'));
-
-    // Resume via pageshow
-    renderHost();
-    act(() => {
-      window.dispatchEvent(new Event('pageshow'));
-    });
-    renderHost();
-    mediaSessionState.playbackState = 'playing';
-
-    // 2. pagehide with persisted: true
-    const hidePersisted = new Event('pagehide') as PageTransitionEvent;
-    Object.defineProperty(hidePersisted, 'persisted', { value: true });
-    act(() => {
-      window.dispatchEvent(hidePersisted);
-    });
-
-    expect(fakeAudio.pause).toHaveBeenCalledTimes(2);
-    expect(mediaSessionState.playbackState).toBe('paused');
-    expect(dispatchMock.playerModel.playerPause).toHaveBeenCalledTimes(2);
-    expect(dlogMock).toHaveBeenCalledWith(expect.stringContaining('persisted=1'));
-
-    // Resume via pageshow
-    renderHost();
-    act(() => {
-      window.dispatchEvent(new Event('pageshow'));
-    });
-    renderHost();
-    mediaSessionState.playbackState = 'playing';
-
-    // 3. freeze -> immediate synchronous pause, resume -> auto-resume
-    act(() => {
-      document.dispatchEvent(new Event('freeze'));
-    });
-
-    expect(fakeAudio.pause).toHaveBeenCalledTimes(3);
-    expect(mediaSessionState.playbackState).toBe('paused');
-    expect(dispatchMock.playerModel.playerPause).toHaveBeenCalledTimes(3);
-    expect(dlogMock).toHaveBeenCalledWith(expect.stringContaining('LIFECYCLE freeze'));
-
-    renderHost();
-    act(() => {
-      document.dispatchEvent(new Event('resume'));
-    });
-    expect(dispatchMock.playerModel.playerResume).toHaveBeenLastCalledWith('lifecycle-resume');
-  });
-
-  test('preserves background keep-alive behavior when optionPauseWhenHiddenOrClosed is disabled', () => {
-    storeState.sessionModel.optionPauseWhenHiddenOrClosed = false;
-    renderHost();
-
-    setDocumentVisibility('hidden');
-    act(() => {
-      document.dispatchEvent(new Event('visibilitychange'));
-      vi.advanceTimersByTime(lifecycleHidePauseDebounceMs * 2);
-    });
-
-    expect(dispatchMock.playerModel.playerPause).not.toHaveBeenCalled();
-    expect(playerXMock.ensureAudioKeepAlive).toHaveBeenCalled();
-    expect(playerXMock.handleBecameHidden).toHaveBeenCalled();
-    expect(playerXMock.nudgeActivePlayback).toHaveBeenCalled();
-
-    // pagehide and freeze also keep background keep-alive instead of pausing
-    act(() => {
-      window.dispatchEvent(new Event('pagehide'));
-      document.dispatchEvent(new Event('freeze'));
-    });
     expect(dispatchMock.playerModel.playerPause).not.toHaveBeenCalled();
     expect(fakeAudio.pause).not.toHaveBeenCalled();
+    expect(playerXMock.handleBecameHidden).toHaveBeenCalled();
+    expect(playerXMock.ensureAudioKeepAlive).toHaveBeenCalled();
+    expect(playerXMock.nudgeActivePlayback).toHaveBeenCalled();
   });
 
-  test('pauses on window blur after debounce and auto-resumes on window focus (voice overlay)', () => {
+  test('does not pause on window blur, pagehide, or freeze', () => {
     act(() => {
       window.dispatchEvent(new Event('blur'));
+      window.dispatchEvent(new Event('pagehide'));
+      document.dispatchEvent(new Event('freeze'));
+      vi.advanceTimersByTime(1000);
     });
 
     expect(dispatchMock.playerModel.playerPause).not.toHaveBeenCalled();
-
-    act(() => {
-      vi.advanceTimersByTime(lifecycleBlurPauseDebounceMs);
-    });
-    renderHost();
-
-    expect(dispatchMock.playerModel.playerPause).toHaveBeenCalledTimes(1);
-    expect(dispatchMock.playerModel.playerPause).toHaveBeenCalledWith('lifecycle');
-    expect(dlogMock).toHaveBeenCalledWith(expect.stringContaining('LIFECYCLE blur'));
-
-    act(() => {
-      window.dispatchEvent(new Event('focus'));
-    });
-    renderHost();
-
-    expect(dispatchMock.playerModel.playerResume).toHaveBeenCalledTimes(1);
-    expect(dispatchMock.playerModel.playerResume).toHaveBeenCalledWith('lifecycle-resume');
-    expect(dlogMock).toHaveBeenCalledWith(expect.stringContaining('LIFECYCLE focus'));
+    expect(fakeAudio.pause).not.toHaveBeenCalled();
+    expect(playerXMock.noteWindowBlurOrHide).toHaveBeenCalled();
   });
 
-  test('does not pause on a brief blur -> focus flash shorter than the debounce window', () => {
-    act(() => {
-      window.dispatchEvent(new Event('blur'));
-      vi.advanceTimersByTime(lifecycleBlurPauseDebounceMs - 40);
-    });
-    expect(dispatchMock.playerModel.playerPause).not.toHaveBeenCalled();
-
-    act(() => {
-      window.dispatchEvent(new Event('focus'));
-      vi.advanceTimersByTime(lifecycleBlurPauseDebounceMs * 2);
-    });
-
-    expect(dispatchMock.playerModel.playerPause).not.toHaveBeenCalled();
-    expect(dispatchMock.playerModel.playerResume).not.toHaveBeenCalled();
-  });
-
-  test('never auto-resumes a manual pause across window blur -> focus', () => {
+  test('never auto-resumes a manual pause across hidden -> visible, pageshow, or blur -> focus', () => {
     storeState.playerModel.playerPlaying = false;
     storeState.sessionModel._manualPause = true;
     fakePlayer.manualPause = true;
@@ -466,30 +231,26 @@ describe('Testing "usePlaybackKeepAlive" lifecycle pause and resume', () => {
     fakeAudio.paused = true;
     renderHost();
 
+    setDocumentVisibility('hidden');
     act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
       window.dispatchEvent(new Event('blur'));
-      vi.advanceTimersByTime(lifecycleBlurPauseDebounceMs * 2);
+      vi.advanceTimersByTime(1000);
+    });
+
+    setDocumentVisibility('visible');
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      window.dispatchEvent(new Event('pageshow'));
       window.dispatchEvent(new Event('focus'));
+      vi.advanceTimersByTime(4000);
     });
 
-    expect(dispatchMock.playerModel.playerPause).not.toHaveBeenCalled();
     expect(dispatchMock.playerModel.playerResume).not.toHaveBeenCalled();
-  });
-
-  test('does not pause on window blur when optionPauseWhenHiddenOrClosed is disabled', () => {
-    storeState.sessionModel.optionPauseWhenHiddenOrClosed = false;
-    renderHost();
-
-    act(() => {
-      window.dispatchEvent(new Event('blur'));
-      vi.advanceTimersByTime(lifecycleBlurPauseDebounceMs * 2);
-    });
-
     expect(dispatchMock.playerModel.playerPause).not.toHaveBeenCalled();
   });
 
   test('auto-resumes an interruption pause on focus with retry schedule and aborts once audible', () => {
-    // Simulate AudioContext interruption winning the race against the 200ms blur timer
     storeState.playerModel.playerPlaying = false;
     storeState.sessionModel._manualPause = true;
     fakePlayer.manualPause = true;
@@ -532,7 +293,7 @@ describe('Testing "usePlaybackKeepAlive" lifecycle pause and resume', () => {
     expect(resumeAttempts).toBe(2);
   });
 
-  test('auto-resumes an interruption pause when AudioContext transitions back to running', () => {
+  test('auto-resumes an interruption pause when AudioContext transitions back to running while visible', () => {
     storeState.playerModel.playerPlaying = false;
     storeState.sessionModel._manualPause = true;
     fakePlayer.manualPause = true;
@@ -577,36 +338,6 @@ describe('Testing "usePlaybackKeepAlive" lifecycle pause and resume', () => {
     expect(dispatchMock.playerModel.playerResume).not.toHaveBeenCalled();
   });
 
-  test('upgrades interruption pause to lifecycle on hide/lock and blocks AudioContext running resume while hidden', () => {
-    // Playing -> Grok (interruption) -> car locks / tab hides -> AudioContext wakes to running
-    storeState.playerModel.playerPlaying = false;
-    storeState.sessionModel._manualPause = true;
-    fakePlayer.manualPause = true;
-    fakePlayer.pauseSource = 'interruption';
-    fakePlayer.audible = false;
-    fakePlayer.sincePauseMs = 800;
-    fakeAudio.paused = true;
-
-    renderHost();
-
-    // Car locks / browser hides
-    setDocumentVisibility('hidden');
-    act(() => {
-      document.dispatchEvent(new Event('visibilitychange'));
-    });
-    renderHost();
-
-    expect(dispatchMock.playerModel.playerPause).toHaveBeenCalledWith('lifecycle');
-    expect(fakePlayer.pauseSource).toBe('lifecycle');
-
-    // Keep-alive or OS wakes AudioContext to running while still hidden -> MUST stay paused
-    act(() => {
-      audioCtxListeners.forEach((cb) => cb());
-      vi.advanceTimersByTime(4000);
-    });
-    expect(dispatchMock.playerModel.playerResume).not.toHaveBeenCalled();
-  });
-
   test('blocks AudioContext running auto-resume while document is hidden even if source is still interruption', () => {
     storeState.playerModel.playerPlaying = false;
     storeState.sessionModel._manualPause = true;
@@ -626,7 +357,7 @@ describe('Testing "usePlaybackKeepAlive" lifecycle pause and resume', () => {
     expect(dispatchMock.playerModel.playerResume).not.toHaveBeenCalled();
   });
 
-  test('manual pause -> Grok blur + AudioContext running -> stays paused', () => {
+  test('manual pause -> blur + AudioContext running -> stays paused', () => {
     storeState.playerModel.playerPlaying = false;
     storeState.sessionModel._manualPause = true;
     fakePlayer.manualPause = true;
@@ -639,7 +370,7 @@ describe('Testing "usePlaybackKeepAlive" lifecycle pause and resume', () => {
 
     act(() => {
       window.dispatchEvent(new Event('blur'));
-      vi.advanceTimersByTime(lifecycleBlurPauseDebounceMs * 2);
+      vi.advanceTimersByTime(500);
       audioCtxListeners.forEach((cb) => cb());
       window.dispatchEvent(new Event('focus'));
       vi.advanceTimersByTime(4000);

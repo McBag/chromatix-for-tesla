@@ -28,6 +28,7 @@
 import {
   enqueueRemoteLog,
   isImageDebugMessage,
+  isNoisyDebugMessage,
   setDebugLogSink,
   startDebugLogging,
   stopDebugLogging,
@@ -116,7 +117,7 @@ export const formatJsErrorEvent = (event: any): string => {
 };
 
 export const dlog = (msg: string): void => {
-  if (!active) return;
+  if (!active || isNoisyDebugMessage(msg)) return;
   const now = Date.now();
   const last = entries[entries.length - 1];
   if (last && last.msg === msg) {
@@ -222,13 +223,17 @@ const install = (): void => {
     if (!el || instrumented.has(el)) return;
     instrumented.add(el);
     elLabel(el);
+    const SILENT_LOOP_NOISY_EVENTS = new Set(['seeking', 'waiting', 'seeked', 'canplay', 'playing']);
     MEDIA_EVENTS.forEach((type) => {
       el.addEventListener(type, () => {
         // Skip idle elements (e.g. the codec probe) that never get a src.
         if (!el.src && type !== 'emptied') return;
+        const label = elLabel(el);
+        // Skip repetitive ~515 ms silent keep-alive loop events; keep errors and other events.
+        if (SILENT_LOOP_NOISY_EVENTS.has(type) && label.endsWith(':silent')) return;
         let extra = '';
         if (type === 'error') extra = ` code=${el.error?.code} ${el.error?.message || ''}`;
-        dlog(`EV ${type} ${elLabel(el)} ${elState(el)}${extra}`);
+        dlog(`EV ${type} ${label} ${elState(el)}${extra}`);
       });
     });
   };
@@ -324,14 +329,6 @@ const install = (): void => {
     };
     hook('playbackState', (v) => String(v));
     hook('metadata', (v) => (v ? `"${v.title}" / ${v.artist}` : 'null'));
-
-    if (typeof ms.setPositionState === 'function') {
-      const origSetPos = ms.setPositionState.bind(ms);
-      ms.setPositionState = (state: any) => {
-        dlog('MS setPositionState');
-        return origSetPos(state);
-      };
-    }
   }
 
   // ----------------------------------------------------------------------
