@@ -34,6 +34,7 @@ export interface GaplessCallbacks {
   onTrackEnded: (endedRemoteSrc: string) => void;
   onError: (remoteSrc: string, error: unknown) => void;
   onInterrupted?: (state: string) => void;
+  onResumed?: () => void;
 }
 
 export interface GaplessStateSnapshot {
@@ -150,6 +151,11 @@ const ensureContext = (): AudioContext | null => {
         nextState === ('interrupted' as AudioContextState) || (nextState === 'suspended' && prevState === 'running');
       if (isInterrupted && active) {
         callbacks.onInterrupted?.(nextState);
+      } else if (
+        nextState === 'running' &&
+        (prevState === ('interrupted' as AudioContextState) || prevState === 'suspended')
+      ) {
+        callbacks.onResumed?.();
       }
     };
     ctx.addEventListener?.('statechange', gaplessCtxStateHandler);
@@ -833,4 +839,14 @@ export const resetGaplessForTest = (): void => {
     onTrackEnded: () => undefined,
     onError: () => undefined,
   };
+};
+
+/** Best-effort resume of the gapless AudioContext (used during interruption recovery). */
+export const resumeGaplessAudioContext = async (): Promise<void> => {
+  if (!ctx || ctx.state === 'closed' || ctx.state === 'running') return;
+  try {
+    await ctx.resume();
+  } catch {
+    // ignore — may require user gesture
+  }
 };

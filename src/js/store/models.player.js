@@ -13,6 +13,7 @@ import {
   sortList,
   teslaSetMetadataFromTrack,
 } from 'js/utils';
+import { setMediaSessionPlaybackState } from 'js/services/mediaSessionState';
 import * as playerX from 'js/services/player';
 import { classifyPlaybackError } from 'js/services/networkStall';
 import * as bridge from 'js/services/bridge';
@@ -1472,7 +1473,7 @@ const effects = (dispatch) => ({
     // Hold media focus while adjacent album resolves (Tesla drops BT audio on silence).
     const holdMediaFocus = () => {
       if ('mediaSession' in navigator) {
-        navigator.mediaSession.playbackState = 'playing';
+        setMediaSessionPlaybackState('playing');
       }
       playerX.syncHiddenMediaSession();
       playerX.ensureAudioKeepAlive();
@@ -1621,7 +1622,7 @@ const effects = (dispatch) => ({
 
     const holdMediaFocus = () => {
       if ('mediaSession' in navigator) {
-        navigator.mediaSession.playbackState = 'playing';
+        setMediaSessionPlaybackState('playing');
       }
       playerX.syncHiddenMediaSession();
       playerX.ensureAudioKeepAlive();

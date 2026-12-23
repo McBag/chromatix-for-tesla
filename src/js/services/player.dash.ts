@@ -23,6 +23,7 @@ import {
   noteWatchdogSeek,
   resetWatchdog,
 } from './playbackWatchdog';
+import { setMediaSessionPlaybackState } from './mediaSessionState';
 import { isInMinimizePauseGrace, isManualPause, triggerExternalPause } from './player.native';
 
 // ======================================================================
@@ -129,7 +130,7 @@ export const init = ({
       }
     }
     if ('mediaSession' in navigator) {
-      navigator.mediaSession.playbackState = 'paused';
+      setMediaSessionPlaybackState('paused');
     }
   };
   audioElement.addEventListener('play', () => {
@@ -419,7 +420,7 @@ export const pause = (): void => {
     mediaPlayer.pause();
   }
   if ('mediaSession' in navigator) {
-    navigator.mediaSession.playbackState = 'paused';
+    setMediaSessionPlaybackState('paused');
   }
 };
 
@@ -561,7 +562,7 @@ export const ensureActivePlayback = (): void => {
   }
 
   if ('mediaSession' in navigator) {
-    navigator.mediaSession.playbackState = 'playing';
+    setMediaSessionPlaybackState('playing');
   }
 
   if (audioElement.paused) {

@@ -28,6 +28,8 @@ export const PREBUFFER_BUDGET_BYTES_EXTENDED = 200 * 1024 * 1024;
 
 /** Cooldown before retrying a URL whose pre-fetch failed (prevents tight error loops). */
 const FAILURE_BACKOFF_MS = 15_000;
+/** Minimum hold time between yield state flips to prevent abortInFlight ping-pong on fluctuating networks. */
+export const PREBUFFER_YIELD_MIN_HOLD_MS = 4_000;
 
 export interface PrebufferEntry {
   remoteSrc: string;
@@ -121,6 +123,17 @@ let windowGeneration = 0;
 let pumpRunning = false;
 let pumpPending = false;
 let yieldedForActiveStream = false;
+let lastYieldChangeAt = 0;
+let pendingYieldReleaseTimer: number | null = null;
+
+const cancelPendingYieldRelease = (): void => {
+  if (pendingYieldReleaseTimer != null && typeof window !== 'undefined') {
+    window.clearTimeout(pendingYieldReleaseTimer);
+    pendingYieldReleaseTimer = null;
+  }
+};
+
+const URGENT_YIELD_ON_REASONS = new Set(['waiting', 'stalled', 'recovery-reload', 'load-track', 'hard-stop']);
 let revokedCount = 0;
 
 interface InFlightFetch {
@@ -555,10 +568,39 @@ export const setQueueWindow = ({
  * While yielded, any in-flight fetch is immediately aborted (without applying failure backoff)
  * and no new pre-fetches start until released (active stream buffered, local source, or paused).
  */
-export const setPrebufferYielded = (yielded: boolean, reason: string = 'priority'): void => {
+export const setPrebufferYielded = (
+  yielded: boolean,
+  reason: string = 'priority',
+  opts?: { immediate?: boolean; now?: number }
+): void => {
   const next = Boolean(yielded);
+  if (next) {
+    cancelPendingYieldRelease();
+  }
   if (yieldedForActiveStream === next) return;
+  const now = opts?.now ?? Date.now();
+  const bypassHold =
+    Boolean(opts?.immediate) || (next && URGENT_YIELD_ON_REASONS.has(reason)) || (!next && reason === 'pause');
+  const elapsed = lastYieldChangeAt > 0 ? now - lastYieldChangeAt : Infinity;
+  if (!bypassHold && elapsed < PREBUFFER_YIELD_MIN_HOLD_MS) {
+    if (!next && pendingYieldReleaseTimer == null && typeof window !== 'undefined') {
+      const remainingMs = Math.max(0, PREBUFFER_YIELD_MIN_HOLD_MS - elapsed);
+      pendingYieldReleaseTimer = window.setTimeout(() => {
+        pendingYieldReleaseTimer = null;
+        if (!yieldedForActiveStream) return;
+        yieldedForActiveStream = false;
+        lastYieldChangeAt = Date.now();
+        dlog(`PREBUF yield off reason=${reason}:deferred`);
+        if (upcomingQueue.length > 0) {
+          void pumpPrefetchQueue();
+        }
+      }, remainingMs);
+    }
+    return;
+  }
+  cancelPendingYieldRelease();
   yieldedForActiveStream = next;
+  lastYieldChangeAt = now;
   if (next) {
     if (inFlight) {
       abortInFlight(`yield:${reason}`);
@@ -619,7 +661,9 @@ export const isPrebufferedBlobUrl = (src: string | null | undefined): boolean =>
 export const clearPrebuffer = (reason: string = 'clear'): void => {
   windowGeneration += 1;
   abortInFlight(reason);
+  cancelPendingYieldRelease();
   yieldedForActiveStream = false;
+  lastYieldChangeAt = 0;
   pinnedRemoteSrc = null;
   upcomingQueue = [];
   failedAt.clear();

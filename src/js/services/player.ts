@@ -5,6 +5,7 @@
 import * as dashX from './player.dash';
 import * as nativeX from './player.native';
 import { dlog, isDebugEnabled } from 'js/debug/audioDebug';
+import { setMediaSessionPlaybackState } from './mediaSessionState';
 import {
   beginNetworkStall,
   cancelNetworkStall,
@@ -49,6 +50,9 @@ type ActivePlayer = 'native' | 'dash';
 
 let activePlayer: ActivePlayer = 'native';
 let onlineRecoveryBound = false;
+let onlineRecoveryTimerId: number | null = null;
+const ONLINE_RECOVERY_DELAY_MS = 1500;
+const ONLINE_MIN_SEEK_DRIFT_SEC = 2;
 // When playback was last started on purpose (play button, media key, track load).
 let lastPlayIntentAt = 0;
 // Bumped on every seek so wall-clock end detection can re-seed from the new position.
@@ -90,19 +94,38 @@ export const init = (params: PlayerInitParams): void => {
   if (typeof window !== 'undefined' && !onlineRecoveryBound) {
     onlineRecoveryBound = true;
     window.addEventListener('online', () => {
-      nativeX.resumePrebufferPump();
+      if (onlineRecoveryTimerId != null) {
+        window.clearTimeout(onlineRecoveryTimerId);
+        onlineRecoveryTimerId = null;
+      }
       if (isNetworkStallActive()) {
         retryNetworkStallNow('online');
         return;
       }
       if (nativeX.isManualPause()) {
+        nativeX.resumePrebufferPump();
         logSuppressedPhantomPlay('net-online');
         return;
       }
-      if (activePlayer === 'native' && nativeX.isActiveSourceLocal() && isActivePlaybackAudible()) {
+      if (isActivePlaybackAudible()) {
+        // Active stream (local or remote) is already playing smoothly — do not seek or stutter.
+        nativeX.resumePrebufferPumpIfStable('online');
         return;
       }
-      recoverToSavedPosition();
+      onlineRecoveryTimerId = window.setTimeout(() => {
+        onlineRecoveryTimerId = null;
+        if (nativeX.isManualPause() || isNetworkStallActive()) return;
+        if (isActivePlaybackAudible()) {
+          nativeX.resumePrebufferPumpIfStable('online');
+          return;
+        }
+        if (activePlayer === 'dash') {
+          dashX.recoverToSavedPosition(true);
+        } else {
+          nativeX.recoverToSavedPosition(true, { minSeekDriftSec: ONLINE_MIN_SEEK_DRIFT_SEC });
+        }
+        nativeX.resumePrebufferPumpIfStable('online');
+      }, ONLINE_RECOVERY_DELAY_MS);
     });
     window.addEventListener('offline', () => {
       const localAudible = activePlayer === 'native' && nativeX.isActiveSourceLocal() && isActivePlaybackAudible();
@@ -524,6 +547,15 @@ export const stopAudioKeepAlive = (): void => {
   nativeX.stopAudioKeepAlive();
 };
 
+export const noteWindowBlurOrHide = (now?: number): void => {
+  nativeX.noteWindowBlurOrHide(now);
+};
+
+export const subscribeAudioContextRunning = (listener: () => void): (() => void) =>
+  nativeX.subscribeAudioContextRunning(listener);
+
+export const resumeAudioContexts = (): Promise<void> => nativeX.resumeAudioContexts();
+
 export const ensureHiddenLoadRecovery = (): void => {
   if (activePlayer === 'dash') {
     if (!nativeX.isManualPause()) dashX.ensureActivePlayback();
@@ -541,7 +573,7 @@ export const syncHiddenMediaSession = (positionSec?: number, durationSec?: numbe
   if (activePlayer === 'dash') {
     if (!('mediaSession' in navigator) || nativeX.isHardStopped()) return;
     if (nativeX.isManualPause() && !nativeX.mediaSessionPausePolicy.keepMediaSessionOnManualPause) return;
-    navigator.mediaSession.playbackState = nativeX.isManualPause() ? 'paused' : 'playing';
+    setMediaSessionPlaybackState(nativeX.isManualPause() ? 'paused' : 'playing');
     if (typeof navigator.mediaSession.setPositionState !== 'function') return;
     const el = dashX.getCurrentPlayerElement();
     const position = positionSec ?? el?.currentTime ?? 0;

@@ -8,6 +8,7 @@ import {
   getPauseSource,
   hydratePauseLock,
   isExitLockActive,
+  isSeekBlockedByPauseLock,
   isUserPaused,
   logSuppressedPhantomPlay,
   msSinceUserPause,
@@ -192,6 +193,46 @@ describe('Testing "pauseLock" module', () => {
         allowResumeAfterExitLock: false,
       })
     ).toBe('suppress-pause-lock');
+  });
+
+  test('interruption source is non-locking, never downgrades user/media-session/exit, and allows seek & MS play', () => {
+    engagePauseLock('interruption');
+    expect(isUserPaused()).toBe(true);
+    expect(getPauseSource()).toBe('interruption');
+    expect(
+      isSeekBlockedByPauseLock({
+        pauseLockEnabled: true,
+        isUserPaused: true,
+        pauseSource: 'interruption',
+        isHardStopped: false,
+      })
+    ).toBe(false);
+    expect(
+      resolveMediaSessionPlayAction({
+        pauseLockEnabled: true,
+        isUserPaused: true,
+        pauseSource: 'interruption',
+        isHardStopped: false,
+        sincePauseMs: 500,
+        exitLockRemainingMs: 0,
+        allowResumeAfterExitLock: true,
+      })
+    ).toBe('allow');
+
+    // Stronger sources overwrite interruption at any time
+    engagePauseLock('user');
+    expect(getPauseSource()).toBe('user');
+    // Interruption never downgrades user, media-session, external, or exit
+    engagePauseLock('interruption');
+    expect(getPauseSource()).toBe('user');
+
+    engagePauseLock('media-session');
+    engagePauseLock('interruption');
+    expect(getPauseSource()).toBe('media-session');
+
+    engagePauseLock('exit');
+    engagePauseLock('interruption');
+    expect(getPauseSource()).toBe('exit');
   });
 
   test('logSuppressedPhantomPlay does not throw when paused or idle', () => {

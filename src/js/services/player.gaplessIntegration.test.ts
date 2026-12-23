@@ -387,10 +387,12 @@ describe('Gapless + Multi-Track Prebuffer integration through player.ts', () => 
     expect(createdElements.some((el) => el !== audioEl && el.src === t2.src)).toBe(false);
     expect(fetchSpy).not.toHaveBeenCalled();
 
-    // Once active remote track builds a >= 15s forward buffer, prebuffer starts and buffers t2 + t3
+    // Once active remote track builds a >= 15s forward buffer and hold time elapses, prebuffer starts and buffers t2 + t3
+    const nowSpy1 = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
     audioEl.readyState = 4;
     audioEl.buffered = makeTimeRanges([[0, 25]]);
     audioEl.mockTriggerEvent('progress');
+    nowSpy1.mockRestore();
     await flushMicrotasks(30);
 
     expect(m.prebuffer.isPrebufferYielded()).toBe(false);
@@ -443,10 +445,12 @@ describe('Gapless + Multi-Track Prebuffer integration through player.ts', () => 
     // Standby must NOT fall back to remote t2.src on yield abort
     expect(createdElements.some((el) => el !== audioEl && el.src === t2.src)).toBe(false);
 
-    // Active stream recovers -> prebuffer resumes without 15s failure backoff
+    // Active stream recovers and holds stable past min hold window -> prebuffer resumes without 15s failure backoff
+    const nowSpy2 = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
     audioEl.readyState = 4;
     audioEl.buffered = makeTimeRanges([[0, 30]]);
     audioEl.mockTriggerEvent('playing');
+    nowSpy2.mockRestore();
     await flushMicrotasks(30);
 
     expect(m.prebuffer.isPrebufferYielded()).toBe(false);

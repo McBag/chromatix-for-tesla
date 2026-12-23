@@ -22,8 +22,9 @@ describe('mediaSessionPausePolicy', () => {
     expect(mediaSessionPausePolicy.pauseLockEnabled).toBe(true);
     expect(mediaSessionPausePolicy.exitPauseLockMinutes).toBe(2);
     expect(mediaSessionPausePolicy.allowMediaSessionResumeAfterExitLock).toBe(true);
+    expect(mediaSessionPausePolicy.autoResumeAfterInterruption).toBe(true);
     expect(describeMediaSessionPausePolicy()).toBe(
-      'hold=1 silentPlaying=1 stopAsPause=1 pauseLock=1 lockMin=2 exitTapResume=1'
+      'hold=1 silentPlaying=1 stopAsPause=1 pauseLock=1 lockMin=2 exitTapResume=1 intResume=1'
     );
   });
 
@@ -59,6 +60,12 @@ describe('mediaSessionPausePolicy', () => {
     expect(parseMediaSessionPausePolicySearch('msSilent=0')).toEqual({
       keepSilentKeepAlivePlayingOnPause: false,
     });
+    expect(parseMediaSessionPausePolicySearch('?msIntResume=0')).toEqual({
+      autoResumeAfterInterruption: false,
+    });
+    expect(parseMediaSessionPausePolicySearch('?msIntResume=1')).toEqual({
+      autoResumeAfterInterruption: true,
+    });
   });
 
   test('URL flags override defaults and notify subscribers', () => {
@@ -71,7 +78,7 @@ describe('mediaSessionPausePolicy', () => {
     expect(mediaSessionPausePolicy.keepSilentKeepAlivePlayingOnPause).toBe(true);
     expect(mediaSessionPausePolicy.registerMediaSessionStopAsPause).toBe(true);
     expect(seen.length).toBeGreaterThanOrEqual(1);
-    expect(seen.at(-1)).toBe('hold=1 silentPlaying=1 stopAsPause=1 pauseLock=1 lockMin=2 exitTapResume=1');
+    expect(seen.at(-1)).toBe('hold=1 silentPlaying=1 stopAsPause=1 pauseLock=1 lockMin=2 exitTapResume=1 intResume=1');
     unsubscribe();
   });
 });

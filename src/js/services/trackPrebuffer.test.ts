@@ -17,6 +17,7 @@ import {
   PREBUFFER_BUDGET_BYTES_STANDARD,
   isPrebufferYielded,
   resetPrebufferForTest,
+  PREBUFFER_YIELD_MIN_HOLD_MS,
   setPrebufferYielded,
   setQueueWindow,
 } from './trackPrebuffer';
@@ -335,8 +336,13 @@ describe('Testing "trackPrebuffer" multi-track FLAC pre-buffer manager', () => {
     expect(onTrackFailed).not.toHaveBeenCalled();
     expect(getPrebufferStats().yielded).toBe(true);
 
-    // Releasing yield immediately resumes and buffers both upcoming tracks
-    setPrebufferYielded(false, 'playing');
+    // Releasing yield inside the 4s hold window is deferred to prevent abortInFlight ping-pong
+    const baseNow = Date.now();
+    setPrebufferYielded(false, 'playing', { now: baseNow + 500 });
+    expect(isPrebufferYielded()).toBe(true);
+
+    // Once the minimum hold time has elapsed, yield turns off and buffers both upcoming tracks
+    setPrebufferYielded(false, 'playing', { now: baseNow + PREBUFFER_YIELD_MIN_HOLD_MS + 100 });
     await flushMicrotasks(30);
     expect(isPrebufferYielded()).toBe(false);
     expect(hasPrebufferedTrack('https://music.example.invalid/t2.flac')).toBe(true);

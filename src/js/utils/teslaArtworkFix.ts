@@ -1,4 +1,5 @@
 import { logMediaSessionArtwork } from 'js/debug/debugLog';
+import { setMediaSessionPlaybackState } from 'js/services/mediaSessionState';
 import { isUserPaused } from 'js/services/pauseLock';
 
 interface MediaArtwork {
@@ -142,5 +143,5 @@ export const teslaSetMetadataFromTrack = (track: TrackLike | null | undefined): 
   // Explicitly claim 'playing' state early (before loadTrack src swap) so that
   // Tesla's media focus / Bluetooth does not drop during the cold-load gap on auto-next.
   // Never overwrite playbackState back to 'playing' while paused or exit-stopped.
-  navigator.mediaSession.playbackState = isUserPaused() ? 'paused' : 'playing';
+  setMediaSessionPlaybackState(isUserPaused() ? 'paused' : 'playing');
 };

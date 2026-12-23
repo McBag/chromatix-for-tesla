@@ -5,7 +5,8 @@ import { createRoot, type Root } from 'react-dom/client';
 
 import type { PauseSource } from 'js/services/pauseLock';
 
-const { storeState, fakeAudio, fakePlayer, dlogMock, dispatchMock, playerXMock } = vi.hoisted(() => {
+const { storeState, fakeAudio, fakePlayer, audioCtxListeners, dlogMock, dispatchMock, playerXMock } = vi.hoisted(() => {
+  const audioCtxListeners = new Set<() => void>();
   const storeState = {
     playerModel: {
       playerPlaying: true,
@@ -37,6 +38,7 @@ const { storeState, fakeAudio, fakePlayer, dlogMock, dispatchMock, playerXMock }
     pauseSource: null as PauseSource | null,
     audible: true,
     progressMs: 42500,
+    sincePauseMs: 500,
   };
 
   const dlogMock = vi.fn();
@@ -83,10 +85,19 @@ const { storeState, fakeAudio, fakePlayer, dlogMock, dispatchMock, playerXMock }
     ensureHiddenLoadRecovery: vi.fn(),
     maybeWarmStartNext: vi.fn(),
     requestTrackAdvance: vi.fn(),
+    msSinceUserPause: vi.fn(() => fakePlayer.sincePauseMs),
+    noteWindowBlurOrHide: vi.fn(),
+    resumeAudioContexts: vi.fn(() => Promise.resolve()),
+    subscribeAudioContextRunning: vi.fn((cb: () => void) => {
+      audioCtxListeners.add(cb);
+      return () => {
+        audioCtxListeners.delete(cb);
+      };
+    }),
     logSuppressedPhantomPlay: vi.fn(),
   };
 
-  return { storeState, fakeAudio, fakePlayer, dlogMock, dispatchMock, playerXMock };
+  return { storeState, fakeAudio, fakePlayer, audioCtxListeners, dlogMock, dispatchMock, playerXMock };
 });
 
 vi.mock('react-redux', () => ({
@@ -458,5 +469,94 @@ describe('Testing "usePlaybackKeepAlive" lifecycle pause and resume', () => {
     });
 
     expect(dispatchMock.playerModel.playerPause).not.toHaveBeenCalled();
+  });
+
+  test('auto-resumes an interruption pause on focus with retry schedule and aborts once audible', () => {
+    // Simulate AudioContext interruption winning the race against the 200ms blur timer
+    storeState.playerModel.playerPlaying = false;
+    storeState.sessionModel._manualPause = true;
+    fakePlayer.manualPause = true;
+    fakePlayer.pauseSource = 'interruption';
+    fakePlayer.audible = false;
+    fakePlayer.sincePauseMs = 1500;
+    fakeAudio.paused = true;
+
+    // First resume attempt does not yet become audible; second retry (300ms) succeeds
+    let resumeAttempts = 0;
+    dispatchMock.playerModel.playerResume.mockImplementation((_reason?: string) => {
+      resumeAttempts += 1;
+      if (resumeAttempts >= 2) {
+        storeState.playerModel.playerPlaying = true;
+        storeState.sessionModel._manualPause = false;
+        fakePlayer.manualPause = false;
+        fakePlayer.pauseSource = null;
+        fakePlayer.audible = true;
+        fakeAudio.paused = false;
+      }
+    });
+
+    renderHost();
+
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    expect(resumeAttempts).toBe(1);
+    expect(playerXMock.resumeAudioContexts).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(resumeAttempts).toBe(2);
+
+    // Subsequent scheduled retries (800, 1500, 3000ms) must abort because playback is now audible
+    act(() => {
+      vi.advanceTimersByTime(3500);
+    });
+    expect(resumeAttempts).toBe(2);
+  });
+
+  test('auto-resumes an interruption pause when AudioContext transitions back to running', () => {
+    storeState.playerModel.playerPlaying = false;
+    storeState.sessionModel._manualPause = true;
+    fakePlayer.manualPause = true;
+    fakePlayer.pauseSource = 'interruption';
+    fakePlayer.audible = false;
+    fakePlayer.sincePauseMs = 800;
+    fakeAudio.paused = true;
+
+    renderHost();
+
+    act(() => {
+      audioCtxListeners.forEach((cb) => cb());
+    });
+
+    expect(dispatchMock.playerModel.playerResume).toHaveBeenCalledWith('interruption-resume');
+  });
+
+  test('does not auto-resume an expired interruption (>10 min) or a manual/external pause on focus', () => {
+    storeState.playerModel.playerPlaying = false;
+    storeState.sessionModel._manualPause = true;
+    fakePlayer.manualPause = true;
+    fakePlayer.pauseSource = 'interruption';
+    fakePlayer.audible = false;
+    fakePlayer.sincePauseMs = 11 * 60 * 1000;
+    fakeAudio.paused = true;
+
+    renderHost();
+
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+      vi.advanceTimersByTime(4000);
+    });
+    expect(dispatchMock.playerModel.playerResume).not.toHaveBeenCalled();
+
+    // External (e.g. pure voice pause without blur) must also stay paused
+    fakePlayer.pauseSource = 'external';
+    fakePlayer.sincePauseMs = 500;
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+      vi.advanceTimersByTime(4000);
+    });
+    expect(dispatchMock.playerModel.playerResume).not.toHaveBeenCalled();
   });
 });

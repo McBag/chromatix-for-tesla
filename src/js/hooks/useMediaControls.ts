@@ -16,6 +16,7 @@ import {
   mediaSessionPausePolicy,
   subscribeMediaSessionPausePolicy,
 } from 'js/services/mediaSessionPausePolicy';
+import { setMediaSessionPlaybackState } from 'js/services/mediaSessionState';
 import { isSeekBlockedByPauseLock, resolveMediaSessionPlayAction, type PauseSource } from 'js/services/pauseLock';
 
 interface MediaControlHandlers {
@@ -114,7 +115,7 @@ const useMediaControls = (handlers: MediaControlHandlers): null => {
             'ms-play',
             `reason=${decision === 'suppress-exit-lock' ? 'exit-lock' : 'pause-lock'} hidden=${typeof document !== 'undefined' && document.hidden ? 1 : 0}`
           );
-          navigator.mediaSession.playbackState = 'paused';
+          setMediaSessionPlaybackState('paused');
           return;
         }
 
@@ -150,7 +151,7 @@ const useMediaControls = (handlers: MediaControlHandlers): null => {
         const sincePlay = playerX.msSincePlayIntent();
         if (sincePlay < playIntentPauseGuardMs) {
           dlog(`MS ${source} IGNORED (${sincePlay} ms after play)`);
-          navigator.mediaSession.playbackState = 'playing';
+          setMediaSessionPlaybackState('playing');
           return;
         }
         if (typeof document !== 'undefined' && document.hidden && !playerX.isManualPause()) {
@@ -166,7 +167,7 @@ const useMediaControls = (handlers: MediaControlHandlers): null => {
             return;
           }
           lastSystemPauseAtRef.current = now;
-          navigator.mediaSession.playbackState = 'playing';
+          setMediaSessionPlaybackState('playing');
           playerX.nudgeActivePlayback();
           playerX.ensureAudioKeepAlive();
           playerX.handleBecameHidden();
@@ -179,7 +180,7 @@ const useMediaControls = (handlers: MediaControlHandlers): null => {
           playIntentGuardMs: playIntentPauseGuardMs,
           isManualPause: playerX.isManualPause(),
           isMediaSessionManualPause: isMediaSessionManualPause(),
-          isLifecyclePause: playerX.getPauseSource() === 'lifecycle',
+          isLifecyclePause: playerX.getPauseSource() === 'lifecycle' || playerX.getPauseSource() === 'interruption',
           msSinceLastMediaSessionPause: sinceLastPause,
           isHardStopped: playerX.isHardStopped() || playerX.getPauseSource() === 'exit',
           exitLockRemainingMs: playerX.exitLockRemainingMs(),

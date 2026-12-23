@@ -11,7 +11,7 @@ import { mediaSessionPausePolicy } from './mediaSessionPausePolicy';
 // ======================================================================
 
 /** Origin of the active pause lock. */
-export type PauseSource = 'user' | 'media-session' | 'external' | 'exit' | 'init' | 'lifecycle';
+export type PauseSource = 'user' | 'media-session' | 'external' | 'exit' | 'init' | 'lifecycle' | 'interruption';
 
 /** Snapshot of the persistent pause-lock state. */
 export type PauseLockSnapshot = {
@@ -40,7 +40,15 @@ export type MediaSessionPlayDecisionInput = {
 // ======================================================================
 
 const STORAGE_KEY = 'chromatix_pause_lock_v1';
-const VALID_SOURCES = new Set<PauseSource>(['user', 'media-session', 'external', 'exit', 'init', 'lifecycle']);
+const VALID_SOURCES = new Set<PauseSource>([
+  'user',
+  'media-session',
+  'external',
+  'exit',
+  'init',
+  'lifecycle',
+  'interruption',
+]);
 
 const state: PauseLockSnapshot = {
   userPaused: false,
@@ -172,14 +180,19 @@ export const engagePauseLock = (
 ): PauseLockSnapshot => {
   const now = opts?.now ?? Date.now();
 
-  // Never downgrade an existing user/media-session/external/exit pause to 'init' or 'lifecycle'.
+  // Never downgrade an existing user/media-session/external/exit pause to 'init', 'lifecycle', or 'interruption'.
   if (
-    (source === 'init' || source === 'lifecycle') &&
+    (source === 'init' || source === 'lifecycle' || source === 'interruption') &&
     state.userPaused &&
     state.source &&
     state.source !== 'init' &&
-    state.source !== 'lifecycle'
+    state.source !== 'lifecycle' &&
+    state.source !== 'interruption'
   ) {
+    return getPauseLockState();
+  }
+  // Never downgrade an active 'interruption' pause to 'init' or 'lifecycle'.
+  if ((source === 'init' || source === 'lifecycle') && state.userPaused && state.source === 'interruption') {
     return getPauseLockState();
   }
   // Never downgrade an active exit-signal pause to a weaker pause source.
@@ -278,6 +291,10 @@ export const resolveMediaSessionPlayAction = ({
       return 'suppress-exit-lock';
     }
     return allowResumeAfterExitLock ? 'allow-exit-tap-resume' : 'suppress-pause-lock';
+  }
+
+  if (pauseSource === 'interruption') {
+    return 'allow';
   }
 
   return 'suppress-pause-lock';

@@ -10,6 +10,7 @@ import {
   mediaSessionPausePolicy,
   subscribeMediaSessionPausePolicy,
 } from './mediaSessionPausePolicy';
+import { setMediaSessionPlaybackState } from './mediaSessionState';
 import {
   beginNetworkStall,
   cancelNetworkStall,
@@ -58,6 +59,7 @@ import {
   pauseGapless,
   prepareGaplessNextEntry,
   resumeGapless,
+  resumeGaplessAudioContext,
   seekGapless,
   setGaplessEnabled,
   setGaplessNextRemoteSrc,
@@ -185,6 +187,33 @@ let onErrorCb: (params: { event: Event; playerElement: HTMLAudioElement }) => vo
 // Either alone can be suspended; together they survive much longer.
 let audioKeepAliveCtx: AudioContext | null = null;
 let lastAudioKeepAliveCtxState: AudioContextState | null = null;
+let lastKeepAliveGainNudgeAt = 0;
+let lastBlurOrHideAt = 0;
+const audioContextRunningListeners = new Set<() => void>();
+
+export const noteWindowBlurOrHide = (now: number = Date.now()): void => {
+  lastBlurOrHideAt = now;
+};
+
+const isRecentBlurOrHide = (windowMs: number = 1500, now: number = Date.now()): boolean =>
+  lastBlurOrHideAt > 0 && now - lastBlurOrHideAt <= windowMs;
+
+export const subscribeAudioContextRunning = (listener: () => void): (() => void) => {
+  audioContextRunningListeners.add(listener);
+  return () => {
+    audioContextRunningListeners.delete(listener);
+  };
+};
+
+const notifyAudioContextRunning = (): void => {
+  audioContextRunningListeners.forEach((listener) => {
+    try {
+      listener();
+    } catch {
+      // ignore listener errors
+    }
+  });
+};
 let audioKeepAliveOsc: OscillatorNode | null = null;
 let audioKeepAliveGain: GainNode | null = null;
 let silentLoopElement: HTMLAudioElement | null = null;
@@ -278,7 +307,10 @@ export const init = ({
     onInterrupted: (state) => {
       if (pausedByUser || hardStopped || !mediaSessionPausePolicy.pauseLockEnabled) return;
       pauseGapless();
-      triggerExternalPause(`gapless-audio-context-${state}`);
+      triggerInterruptionPause(`gapless-audio-context-${state}`);
+    },
+    onResumed: () => {
+      notifyAudioContextRunning();
     },
   });
 };
@@ -335,6 +367,15 @@ export const triggerExternalPause = (detail: string = 'audio element paused outs
   const isHidden = typeof document !== 'undefined' && document.hidden;
   dlog(`PAUSE external (${detail}) hidden=${isHidden ? 1 : 0} pos=${lastGoodPositionSec.toFixed(1)}s`);
   setManualPause(true, 'external');
+  onExternalPauseCallback?.();
+};
+
+export const triggerInterruptionPause = (detail: string = 'audio-context-interrupted'): void => {
+  if (pausedByUser) return;
+  const isHidden = typeof document !== 'undefined' && document.hidden;
+  const source: PauseSource = mediaSessionPausePolicy.autoResumeAfterInterruption ? 'interruption' : 'external';
+  dlog(`PAUSE ${source} (${detail}) hidden=${isHidden ? 1 : 0} pos=${lastGoodPositionSec.toFixed(1)}s`);
+  setManualPause(true, source);
   onExternalPauseCallback?.();
 };
 
@@ -447,8 +488,16 @@ const shouldYieldPrebufferForActiveStream = (): boolean => {
   return el.readyState < HAVE_ENOUGH_DATA;
 };
 
-const syncPrebufferPriority = (reason: string): void => {
+export const syncPrebufferPriority = (reason: string): void => {
   setPrebufferYielded(shouldYieldPrebufferForActiveStream(), reason);
+};
+
+export const resumePrebufferPumpIfStable = (reason: string = 'online'): void => {
+  const yieldNow = shouldYieldPrebufferForActiveStream();
+  setPrebufferYielded(yieldNow, reason);
+  if (!yieldNow) {
+    resumePrebufferPump();
+  }
 };
 
 // Buffer ran dry and nothing moves for this long (or the browser is offline): treat it as
@@ -581,9 +630,7 @@ const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volu
     logSuppressedPhantomPlay(source, `pos=${beforeTime.toFixed(1)}s saved=${lastGoodPositionSec.toFixed(1)}s`);
     pauseElementIntentionally(element);
     restorePositionWithoutPlaying(element);
-    if ('mediaSession' in navigator) {
-      navigator.mediaSession.playbackState = 'paused';
-    }
+    setMediaSessionPlaybackState('paused');
   };
   element.addEventListener('play', () => {
     if (!isActivePlayer(element) || isGaplessActive()) return;
@@ -621,7 +668,6 @@ const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volu
     if (waitingWatchdogId != null && ct > waitingWatchdogStartPos + 0.5) {
       clearWaitingWatchdog();
     }
-    syncPrebufferPriority('timeupdate');
     maybeWarmStartNext();
   });
   element.addEventListener('stalled', () => {
@@ -682,7 +728,12 @@ const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volu
     // grace window where Tesla auto-pauses background tabs.
     if (mediaSessionPausePolicy.pauseLockEnabled && !isInMinimizePauseGrace()) {
       snapshotElementPosition(element);
-      triggerExternalPause('audio element paused outside app');
+      const isHiddenNow = typeof document !== 'undefined' && document.hidden;
+      if (isHiddenNow || isRecentBlurOrHide(1500)) {
+        triggerInterruptionPause('audio-element-paused-after-blur');
+      } else {
+        triggerExternalPause('audio element paused outside app');
+      }
       return;
     }
 
@@ -1324,12 +1375,16 @@ const bindAudioContextStateHandler = (ctx: AudioContext): void => {
         if (isGaplessActive()) {
           pauseGapless();
         }
-        triggerExternalPause(`audio-context-${nextState}`);
+        triggerInterruptionPause(`audio-context-${nextState}`);
         return;
       }
       if (nextState === ('interrupted' as AudioContextState)) {
         return;
       }
+    }
+
+    if (nextState === 'running' && (prevState === ('interrupted' as AudioContextState) || prevState === 'suspended')) {
+      notifyAudioContextRunning();
     }
 
     if (pausedByUser && !shouldHoldKeepAliveWhilePaused()) return;
@@ -1369,16 +1424,20 @@ const ensureWebAudioKeepAlive = (): void => {
       audioKeepAliveOsc.connect(audioKeepAliveGain);
       audioKeepAliveGain.connect(audioKeepAliveCtx.destination);
       audioKeepAliveOsc.start();
-    } else if (audioKeepAliveGain && audioKeepAliveCtx) {
-      // Micro-nudge gain so some Chromium builds do not age out a "static" silent graph.
-      const g = audioKeepAliveGain.gain;
-      const now = audioKeepAliveCtx.currentTime;
-      try {
-        g.setValueAtTime(0.00015, now);
-        g.linearRampToValueAtTime(0.0002, now + 0.02);
-        g.linearRampToValueAtTime(0.00015, now + 0.05);
-      } catch {
-        g.value = 0.00015;
+    } else if (audioKeepAliveGain && audioKeepAliveCtx && audioKeepAliveCtx.state === 'running') {
+      // Micro-nudge gain at most once per keepAliveHealthMs so we do not spam automation ramps on every tick.
+      const wallNow = Date.now();
+      if (wallNow - lastKeepAliveGainNudgeAt >= keepAliveHealthMs) {
+        lastKeepAliveGainNudgeAt = wallNow;
+        const g = audioKeepAliveGain.gain;
+        const now = audioKeepAliveCtx.currentTime;
+        try {
+          g.setValueAtTime(0.00015, now);
+          g.linearRampToValueAtTime(0.0002, now + 0.02);
+          g.linearRampToValueAtTime(0.00015, now + 0.05);
+        } catch {
+          g.value = 0.00015;
+        }
       }
     }
   } catch {
@@ -1390,6 +1449,9 @@ const ensureSilentLoopKeepAlive = (): void => {
   if (typeof document === 'undefined') return;
 
   try {
+    if (silentLoopElement && silentLoopElement.src && !silentLoopElement.paused && !silentLoopElement.ended) {
+      return;
+    }
     if (!silentLoopElement) {
       if (!silentLoopObjectUrl) {
         silentLoopObjectUrl = buildNearSilentLoopObjectUrl();
@@ -1473,6 +1535,17 @@ export const ensureAudioKeepAlive = (): void => {
   ensureWebAudioKeepAlive();
   ensureSilentLoopKeepAlive();
   startKeepAliveHealthWatch();
+};
+
+export const resumeAudioContexts = async (): Promise<void> => {
+  if (audioKeepAliveCtx && audioKeepAliveCtx.state !== 'closed' && audioKeepAliveCtx.state !== 'running') {
+    try {
+      await audioKeepAliveCtx.resume();
+    } catch {
+      // ignore — may require focus/gesture
+    }
+  }
+  await resumeGaplessAudioContext();
 };
 
 export const stopAudioKeepAlive = (): void => {
@@ -1653,7 +1726,10 @@ const isElementAtTrackEnd = (element: HTMLAudioElement): boolean => {
   return progressMs >= durationMs - trackEndEpsilonMs;
 };
 
-export const recoverToSavedPosition = (play: boolean = true, opts?: { force?: boolean }): void => {
+export const recoverToSavedPosition = (
+  play: boolean = true,
+  opts?: { force?: boolean; minSeekDriftSec?: number }
+): void => {
   const element = getCurrentPlayerElement();
   if (!element?.src) return;
   if (pausedByUser && !play) return;
@@ -1688,7 +1764,8 @@ export const recoverToSavedPosition = (play: boolean = true, opts?: { force?: bo
     return;
   }
 
-  if (target > 0 && Math.abs((element.currentTime || 0) - target) > positionDriftSec) {
+  const seekDriftSec = opts?.minSeekDriftSec ?? positionDriftSec;
+  if (target > 0 && Math.abs((element.currentTime || 0) - target) > seekDriftSec) {
     try {
       element.currentTime = target;
     } catch {
@@ -1854,14 +1931,14 @@ export const unload = (opts?: { preserveKeepAlive?: boolean; keepMediaSessionPau
   advanceFired = false;
   hiddenPlayFailCount = 0;
   stopTrackEndPolling();
-  if (!opts?.preserveKeepAlive && 'mediaSession' in navigator) {
-    navigator.mediaSession.playbackState = opts?.keepMediaSessionPaused ? 'paused' : 'none';
+  if (!opts?.preserveKeepAlive) {
+    setMediaSessionPlaybackState(opts?.keepMediaSessionPaused ? 'paused' : 'none');
   }
 };
 
 const setMediaSessionPlaying = (): void => {
-  if ('mediaSession' in navigator && !pausedByUser) {
-    navigator.mediaSession.playbackState = 'playing';
+  if (!pausedByUser) {
+    setMediaSessionPlaybackState('playing');
   }
 };
 
@@ -1872,7 +1949,7 @@ const applyMediaSessionPosition = (
 ): void => {
   if (!('mediaSession' in navigator)) return;
 
-  navigator.mediaSession.playbackState = playbackState;
+  setMediaSessionPlaybackState(playbackState);
 
   if (typeof navigator.mediaSession.setPositionState !== 'function') return;
 
@@ -2101,18 +2178,14 @@ export const setManualPause = (paused: boolean, source: PauseSource = 'user'): v
   stopTrackEndPolling();
   if (playerElement) playerElement.loop = false;
   if (source === 'init') {
-    if ('mediaSession' in navigator) {
-      navigator.mediaSession.playbackState = 'paused';
-    }
+    setMediaSessionPlaybackState('paused');
     return;
   }
-  if (source === 'lifecycle') {
+  if (source === 'lifecycle' || source === 'interruption') {
     holdAudioKeepAliveForPause();
     syncHiddenMediaSession();
-    if ('mediaSession' in navigator) {
-      navigator.mediaSession.playbackState = 'paused';
-    }
-    dlog(`MS pause lifecycle hold ${describeMediaSessionPausePolicy()} ${keepAliveDebugState()}`);
+    setMediaSessionPlaybackState('paused');
+    dlog(`MS pause ${source} hold ${describeMediaSessionPausePolicy()} ${keepAliveDebugState()}`);
     return;
   }
   if (mediaSessionPausePolicy.keepMediaSessionOnManualPause) {
@@ -2121,9 +2194,7 @@ export const setManualPause = (paused: boolean, source: PauseSource = 'user'): v
     dlog(`MS pause hold source=${source} ${describeMediaSessionPausePolicy()} ${keepAliveDebugState()}`);
   } else {
     stopAudioKeepAlive();
-    if ('mediaSession' in navigator) {
-      navigator.mediaSession.playbackState = 'paused';
-    }
+    setMediaSessionPlaybackState('paused');
     dlog(`MS pause tore down keep-alive source=${source} ${describeMediaSessionPausePolicy()}`);
   }
 };
@@ -2137,9 +2208,7 @@ subscribeMediaSessionPausePolicy(() => {
     return;
   }
   stopAudioKeepAlive();
-  if ('mediaSession' in navigator) {
-    navigator.mediaSession.playbackState = 'paused';
-  }
+  setMediaSessionPlaybackState('paused');
   dlog(`MS policy tore down keep-alive while paused ${describeMediaSessionPausePolicy()}`);
 });
 
@@ -2381,9 +2450,7 @@ export const hardStop = (): void => {
     element.removeAttribute('src');
     element.load();
   });
-  if ('mediaSession' in navigator) {
-    navigator.mediaSession.playbackState = 'paused';
-  }
+  setMediaSessionPlaybackState('paused');
   const lockMs = exitLockRemainingMs();
   const lockInfo = lockMs > 0 ? `${Math.round(lockMs / 1000)}s` : 'off';
   dlog(
@@ -2404,9 +2471,7 @@ export const resume = (reason: string = 'user-play'): void => {
   dlog(
     `MS/player resume reason=${reason} ${describeMediaSessionPausePolicy()} ${keepAliveDebugState()} active=${isGaplessActive() ? (isGaplessPlaying() ? 'gapless-playing' : 'gapless-paused') : playerElement?.paused ? 'paused' : 'playing'}`
   );
-  if ('mediaSession' in navigator) {
-    navigator.mediaSession.playbackState = 'playing';
-  }
+  setMediaSessionPlaybackState('playing');
   ensureAudioKeepAlive();
   warmUpGaplessContext();
   if (isGaplessActive()) {
@@ -2731,6 +2796,16 @@ export const runBackgroundPlaybackTick = (): void => {
 };
 
 export const nudgeActivePlayback = (): void => {
+  if (pausedByUser) return;
+  if (isGaplessActive()) {
+    if (isGaplessAudible()) return;
+    ensureActivePlayback();
+    return;
+  }
+  const element = getCurrentPlayerElement();
+  if (element && !element.paused && !element.ended && !element.error && isElementAudible(element)) {
+    return;
+  }
   ensureActivePlayback();
 };
 

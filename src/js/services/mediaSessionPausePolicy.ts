@@ -31,6 +31,11 @@ export type MediaSessionPausePolicy = {
    * flow). Set false via `?pauseLock=strict` or `?pauseLockStrict=1` for in-page Play only.
    */
   allowMediaSessionResumeAfterExitLock: boolean;
+  /**
+   * Automatically resume playback after a brief audio-focus / voice-assistant interruption
+   * once focus or AudioContext returns (within 10 minutes). Disable with `?msIntResume=0`.
+   */
+  autoResumeAfterInterruption: boolean;
 };
 
 export const defaultMediaSessionPausePolicy: MediaSessionPausePolicy = {
@@ -40,6 +45,7 @@ export const defaultMediaSessionPausePolicy: MediaSessionPausePolicy = {
   pauseLockEnabled: true,
   exitPauseLockMinutes: 2,
   allowMediaSessionResumeAfterExitLock: true,
+  autoResumeAfterInterruption: true,
 };
 
 export const mediaSessionPausePolicy: MediaSessionPausePolicy = {
@@ -53,6 +59,7 @@ const searchBoolKeyMap = {
   msHold: 'keepMediaSessionOnManualPause',
   msSilent: 'keepSilentKeepAlivePlayingOnPause',
   msStop: 'registerMediaSessionStopAsPause',
+  msIntResume: 'autoResumeAfterInterruption',
 } as const;
 
 type BoolPolicyKey = (typeof searchBoolKeyMap)[keyof typeof searchBoolKeyMap];
@@ -162,7 +169,7 @@ const persistPolicy = (): void => {
 };
 
 export const describeMediaSessionPausePolicy = (policy: MediaSessionPausePolicy = mediaSessionPausePolicy): string =>
-  `hold=${policy.keepMediaSessionOnManualPause ? 1 : 0} silentPlaying=${policy.keepSilentKeepAlivePlayingOnPause ? 1 : 0} stopAsPause=${policy.registerMediaSessionStopAsPause ? 1 : 0} pauseLock=${policy.pauseLockEnabled ? 1 : 0} lockMin=${policy.exitPauseLockMinutes} exitTapResume=${policy.allowMediaSessionResumeAfterExitLock ? 1 : 0}`;
+  `hold=${policy.keepMediaSessionOnManualPause ? 1 : 0} silentPlaying=${policy.keepSilentKeepAlivePlayingOnPause ? 1 : 0} stopAsPause=${policy.registerMediaSessionStopAsPause ? 1 : 0} pauseLock=${policy.pauseLockEnabled ? 1 : 0} lockMin=${policy.exitPauseLockMinutes} exitTapResume=${policy.allowMediaSessionResumeAfterExitLock ? 1 : 0} intResume=${policy.autoResumeAfterInterruption ? 1 : 0}`;
 
 export const setMediaSessionPausePolicy = (patch: Partial<MediaSessionPausePolicy>): void => {
   Object.assign(mediaSessionPausePolicy, patch);

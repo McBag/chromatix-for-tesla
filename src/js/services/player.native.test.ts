@@ -866,7 +866,7 @@ describe('Player Service', () => {
       expect(lastCtx?.state).toBe('closed');
       expect(navigator.mediaSession.playbackState).toBe('paused');
     });
-    test('AudioContext statechange to interrupted pauses active playback as external without fighting via resume()', async () => {
+    test('AudioContext statechange to interrupted pauses active playback as interruption without fighting via resume()', async () => {
       const pauseLock = await import('./pauseLock');
       const onExternalPause = vi.fn();
       player.setExternalPauseCallback(onExternalPause);
@@ -879,13 +879,13 @@ describe('Player Service', () => {
       expect(elementA().paused).toBe(true);
       expect(onExternalPause).toHaveBeenCalledTimes(1);
       expect(player.isManualPause()).toBe(true);
-      expect(pauseLock.getPauseSource()).toBe('external');
+      expect(pauseLock.getPauseSource()).toBe('interruption');
       expect(lastCtx!.resumeCount).toBe(resumesBefore);
       expect(lastCtx!.state).toBe('interrupted');
       player.setExternalPauseCallback(null);
     });
 
-    test('AudioContext statechange from running to suspended while visible pauses active playback as external', async () => {
+    test('AudioContext statechange from running to suspended while visible pauses active playback as interruption (or external when msIntResume=0)', async () => {
       const pauseLock = await import('./pauseLock');
       const onExternalPause = vi.fn();
       player.setExternalPauseCallback(onExternalPause);
@@ -898,8 +898,34 @@ describe('Player Service', () => {
       expect(elementA().paused).toBe(true);
       expect(onExternalPause).toHaveBeenCalledTimes(1);
       expect(player.isManualPause()).toBe(true);
+      expect(pauseLock.getPauseSource()).toBe('interruption');
+
+      // When autoResumeAfterInterruption is disabled (?msIntResume=0), falls back to 'external'
+      player.resume('user-play');
+      player.mediaSessionPausePolicy.autoResumeAfterInterruption = false;
+      lastCtx!.state = 'running';
+      lastCtx!.triggerStateChange('running');
+      lastCtx!.triggerStateChange('suspended');
       expect(pauseLock.getPauseSource()).toBe('external');
       player.setExternalPauseCallback(null);
+    });
+
+    test('audio element pause within 1.5s of blur classifies as interruption, without blur stays external', async () => {
+      const pauseLock = await import('./pauseLock');
+      Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+
+      // With recent blur -> interruption
+      player.noteWindowBlurOrHide(Date.now());
+      elementA().paused = true;
+      elementA().mockTriggerEvent('pause');
+      expect(pauseLock.getPauseSource()).toBe('interruption');
+
+      // Without recent blur -> external (e.g. pure voice command pause)
+      player.resume('user-play');
+      player.noteWindowBlurOrHide(Date.now() - 5000);
+      elementA().paused = true;
+      elementA().mockTriggerEvent('pause');
+      expect(pauseLock.getPauseSource()).toBe('external');
     });
   });
 });
