@@ -13,6 +13,8 @@ This document describes all Tesla customizations applied on top of stock Chromat
 
 A reader-facing overview of how this fork differs from upstream is in the [README](README.md).
 
+Later additions (December 2026) are summarised in the README: startup fast-boot and SWR caching, boot recovery and auto-reconnect, multi-track pre-buffering and Web Audio gapless playback, Media Session / pause-lock hardening, and the optional remote control with 6-digit pairing. When re-applying, keep the new files listed in the checklist below.
+
 **Explicitly not applied (and reverted if tried):**
 
 - Umlaut transliteration for MediaSession (`ä`→`ae`, `ö`→`oe`, …). Tags keep real Unicode; any “missing umlaut” in Tesla was a bad tag, not a display fix.
@@ -386,25 +388,29 @@ On merge conflicts in `bridge.js`: **take upstream**, keep Tesla player/store co
 
 ## New / heavily forked source files (checklist)
 
-| Path                                        | Purpose                                                 |
-| ------------------------------------------- | ------------------------------------------------------- |
-| `src/js/utils/teslaArtworkFix.ts`           | MediaSession title/artist + artwork helper              |
-| `src/js/utils/trustedDuration.ts`           | Live vs metadata duration for track-end                 |
-| `src/js/services/networkStall.ts`           | Dead-zone stall detection + resume backoff              |
-| `src/js/services/playbackWatchdog.ts`       | Mid-song hang watchdog + backoff recovery (native+DASH) |
-| `src/js/services/authStorage.ts`            | Durable login copies (localStorage/cookie/IndexedDB)    |
-| `src/js/services/plexConnectionCache.ts`    | Cached last working HTTPS Plex server connection        |
-| `src/js/debug/bootTiming.ts`                | `BOOT ... +ms` startup timing logs in `?debug=1`        |
-| `src/js/components/PlexLogin/*`             | Plex link-code + e-mail/password login                  |
-| `src/js/hooks/usePlaybackKeepAlive.ts`      | Background multi-song keep-alive                        |
-| `src/js/hooks/useTeslaOptimization.ts`      | MediaSession position poll                              |
-| `src/js/hooks/useMediaControls.ts`          | MediaSession actions (ignore hidden pause)              |
-| `src/js/debug/audioDebug.ts`, `debugLog.ts` | Opt-in overlay + debug-only remote log                  |
-| `src/js/components/AlphabetNav/*`           | Letter jump bar                                         |
-| `src/js/pages/RecentlyAdded.jsx`            | Sidebar page                                            |
-| `src/js/pages/RandomAlbums.jsx`             | Sidebar page                                            |
-| `lib/build-win.mjs`                         | Windows Vite build                                      |
-| `lib/finalize-cra-layout.mjs`               | CRA deploy layout for Tesla static hosting              |
+| Path                                                                   | Purpose                                                   |
+| ---------------------------------------------------------------------- | --------------------------------------------------------- |
+| `src/js/utils/teslaArtworkFix.ts`                                      | MediaSession title/artist + artwork helper                |
+| `src/js/utils/trustedDuration.ts`                                      | Live vs metadata duration for track-end                   |
+| `src/js/services/networkStall.ts`                                      | Dead-zone stall detection + resume backoff                |
+| `src/js/services/playbackWatchdog.ts`                                  | Mid-song hang watchdog + backoff recovery (native+DASH)   |
+| `src/js/services/authStorage.ts`                                       | Durable login copies (localStorage/cookie/IndexedDB)      |
+| `src/js/services/plexConnectionCache.ts`                               | Cached last working HTTPS Plex server connection          |
+| `src/js/debug/bootTiming.ts`                                           | `BOOT ... +ms` startup timing logs in `?debug=1`          |
+| `src/js/components/PlexLogin/*`                                        | Plex link-code + e-mail/password login                    |
+| `src/js/hooks/usePlaybackKeepAlive.ts`                                 | Background multi-song keep-alive                          |
+| `src/js/hooks/useTeslaOptimization.ts`                                 | MediaSession position poll                                |
+| `src/js/hooks/useMediaControls.ts`                                     | MediaSession actions (ignore hidden pause)                |
+| `src/js/debug/audioDebug.ts`, `debugLog.ts`                            | Opt-in overlay + debug-only remote log                    |
+| `src/js/components/AlphabetNav/*`                                      | Letter jump bar                                           |
+| `src/js/pages/RecentlyAdded.jsx`                                       | Sidebar page                                              |
+| `src/js/pages/RandomAlbums.jsx`                                        | Sidebar page                                              |
+| `lib/build-win.mjs`                                                    | Windows Vite build                                        |
+| `lib/finalize-cra-layout.mjs`                                          | CRA deploy layout for Tesla static hosting                |
+| `src/js/services/trackPrebuffer.ts`                                    | Multi-track pre-buffer (1–3 upcoming tracks, default 2)   |
+| `src/js/services/player.gapless.ts`                                    | Web Audio sample-accurate gapless playback                |
+| `src/js/services/remoteControl.ts`, `src/js/hooks/useRemoteControl.ts` | Opt-in remote control client + polling hook               |
+| `server/chromatix-remote.php`                                          | Opt-in token-protected remote control endpoint (template) |
 
 ### Patched stock files (high level)
 

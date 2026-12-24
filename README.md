@@ -6,6 +6,8 @@ This tree is based on Chromatix **1.0.0** (upstream tag `1.0.0`). Tesla-oriented
 
 Official Chromatix: [chromatix.app](https://chromatix.app/)
 
+Repository: [github.com/McBag/chromatix-for-tesla](https://github.com/McBag/chromatix-for-tesla) (formerly `McBag/chromatix-app`; the old URL redirects here).
+
 ## What's different from upstream (chromatix-app/chromatix-app)
 
 This fork is maintained for the Tesla in-car browser (split pane, background tabs, Media Session). The changes below are in this tree and are not in [upstream Chromatix](https://github.com/chromatix-app/chromatix-app).
@@ -20,6 +22,25 @@ This fork is maintained for the Tesla in-car browser (split pane, background tab
 - Larger sidebar **search field** (16px text, 46px minimum height).
 - Album-card **queue and play buttons** are always visible (no hover), 40px hits, with the queue button in the primary colour. The Library section stays expanded (no collapse chevron).
 - **AlphabetNav** letter jump bar on artist lists, in a reserved gutter so letters do not overlay cards.
+- **Sticky list headers:** album, artist, playlist, Recently Added and Random Albums lists keep their title/sort header pinned while scrolling.
+- **Play/Pause without a loading spinner:** the ControlBar play button always shows the Play or Pause icon directly instead of getting stuck on a spinner while a track buffers. The Stop button uses an outline icon that matches shuffle/prev/next/repeat.
+- **Grid layout fix:** album/artist grids no longer flash a 1-column layout on load or distort when switching to and from fullscreen.
+
+### Startup, caching and reconnect
+
+- **Fast-boot (stale-while-revalidate):** returning Plex users see the UI immediately with the cached account, while the saved server connection and plex.tv are revalidated in parallel. The last working HTTPS server connection is cached, so the car does not wait on unreachable private LAN addresses on cellular. Home and the artist list load eagerly; other pages, modals and dash.js are split into chunks that are preloaded in the background.
+- **Faster browsing:** sidebar tabs (Artists, Albums, Playlists, Collections) load in parallel and are prefetched on idle or hover intent. Artist pages render the header from cache right away and fill in albums progressively. Lists and caches are revalidated in the background instead of refetched on every visit.
+- **Boot recovery:** if the cold-start prefetch is discarded or the first request fails, views re-request their data (bounded retry after 1/3/8 s) once the server connection is up, instead of staying empty.
+- **Auto-reconnect on startup failures:** if connecting to the saved server fails on startup or reload (brief dead zone, network handover), the app retries automatically with backoff (2/5/10/20 s), waits for the `online` event while offline, and retries immediately when the tab returns to the foreground. It keeps the selected server instead of sending you back to the server selection.
+- **Leaner bundle:** unused desktop/marketing code and 17 runtime dependencies were replaced with small native implementations, and hot paths (sorting, colour tokens, list rendering) were optimised. `VITE_BASE_PATH` allows hosting under a subpath.
+
+### Gapless playback and pre-buffering
+
+Settings → Playback → **Gapless Playback & Pre-Buffering**:
+
+- **Pre-buffer upcoming tracks:** the next 1–3 queued tracks are downloaded one after another into local memory (Blobs), so playback continues through cellular dead zones and border roaming without network calls. Configurable as 1, 2 (default) or 3 songs, with a ~150 MB budget for 1–2 songs (~200 MB for 3). Track +1 is always buffered; played and stale tracks are released again.
+- **Current track first:** background pre-buffering waits until the currently playing stream is fully buffered (or, for long tracks, has a safe lead), fetches with low priority, and yields immediately whenever the active stream needs bandwidth, which avoids micro-stutters on mobile/car connections.
+- **Gapless playback** (on by default): pre-buffered tracks, especially FLAC, are played through the Web Audio API with sample-accurate scheduling, so consecutive tracks change without a gap (live and concept albums). Very long or large files (> 12 min or > 85 MB) and transcoded streams fall back automatically to standard audio playback.
 
 ### Playback and Media Session
 
@@ -34,12 +55,27 @@ This fork is maintained for the Tesla in-car browser (split pane, background tab
 - **Persistent pause lock & external pauses (Grok/OS):** manual pauses, Tesla-bar pauses, external pauses (when the car/Grok pauses `<audio>` outside the 4 s tab-minimize grace window), and exit signals engage a persistent pause lock (`pauseLock.ts`, stored in `localStorage`). While locked, unsolicited Media Session `play`/skip/seek events, direct `<audio> play`/`playing` restarts, `ended`/auto-next, `visibilitychange`/`pageshow`/`focus`/`online` hooks, and keep-alive recovery are suppressed and logged as `PHANTOM PLAY suppressed`.
 - **Exit signal (Stop button) & return:** the ControlBar Stop button (also in the fullscreen player) triggers an `EXIT-SIGNAL` hard stop. Normal playback and a normal pause keep the silent keep-alive running; only Stop ends everything. The hard stop: it releases the audio stream, stops the silent keep-alive completely, keeps Media Session metadata with `playbackState = 'paused'`, preserves queue/position/volume/shuffle/repeat (flushed synchronously to `localStorage`), and arms a timed exit lock (default 2 minutes, `?pauseLockMin=2`). During that lock window, vehicle/Bluetooth Media Session events are ignored (in-page Play still works immediately). Once the lock expires, a single tap on the Tesla square or Play button resumes immediately at the saved position — even after a page reload or tab discard (reloaded pages stay paused without auto-play). Known limit: whether Tesla keeps the media card visible without the silent keep-alive running depends on vehicle firmware; if the card disappears, resume via the in-page Play button (all state is preserved).
 - Adjacent-album autoplay (default: continue to the older album by release year) and queue-insert of that album.
+- The temporary "Pause when hidden" setting was removed again from Settings → Playback; hiding or minimizing the tab does not pause playback, background playback (including auto-next) continues as before.
+- **Audio-focus interruptions:** when the browser's audio focus is taken away (for example by an interruption the browser reports), playback pauses and resumes automatically once focus returns, as long as the tab is visible, the interruption is less than 2 minutes old, and you did not pause manually or press Stop.
 
 ### Library pages and media card
 
 - **Recently Added** and **Random Albums** sidebar pages (not in upstream). Their list headers are sticky in the same way as the Albums tab (the title block is passed as `ViewList` / `ViewGrid` children).
 - The album page reuses cached album info and artwork from `allArtistAlbums` and similar lists (IDs compared with `String()`), so the header can appear immediately with a known thumb. The large header uses the 680px `thumbMd` image, with the 360px thumb as a fallback until that loads.
 - Media Session **title is the track title only**; the second line is **Artist - Album** when an album is present (`teslaArtworkFix.ts`). Unicode, including umlauts, is left as-is. Artwork is taken from the track's medium or small thumb. Identical Media Session metadata is not written again (the player and the ControlBar hook both call `teslaSetMetadataFromTrack`; a second write can cancel Tesla's in-flight cover load). A follow-up update without artwork keeps the cover already on the card. A known residual: on some Tesla firmware the cover may still appear only from the second track.
+
+### Remote control (optional)
+
+An opt-in, token-protected, bidirectional remote control lets another device or a script start albums/artists/tracks/playlists, pause, skip or seek, and read what is playing. It is **off by default** and does nothing unless you set it up.
+
+- **Server endpoint:** [`server/chromatix-remote.php`](server/chromatix-remote.php) is a generic PHP template. Put it in your web root and store a long random token (e.g. 256-bit) **outside** the web root in `chromatix-remote-secret.txt` (next to the web root, `chmod 600`) or in the `CHROMATIX_REMOTE_TOKEN` environment variable. Without a configured token the endpoint answers `503`; without a valid token every request gets `401`.
+- **Commands:** `play`, `pause`, `toggle`, `next`, `prev`, `seek`, `shuffle`, `playAlbum`, `playArtist`, `playTrack`, `playPlaylist`. Queued commands expire after 5 minutes. The browser polls about every 2.5 s and reports its playback state (track, artist, album, position, playing/paused) back.
+- **Enabling it in the browser** (Settings → Playback → **Remote Control**):
+  - **Pair with a 6-digit code:** create a one-time code with the token (`POST` `{"type":"create_pairing"}`). The code is valid for 5 minutes, can be used once, and is deleted after 5 wrong attempts; only its hash is stored on the server. Enter it under _Pair with a 6-digit code_ and tap **Pair**, so you don't have to type the long token on the Tesla screen.
+  - Or enter the token manually, or open the app once with `#remoteToken=<token>` (the fragment is stored locally and removed from the address bar).
+  - The token is stored only in that browser's `localStorage`; **Clear Token** turns remote control off again.
+- The repository contains no server address, hostname or token.
+- Known limit: the browser has to be running JavaScript to pick up commands. If the car browser has frozen or discarded a background tab, queued commands are picked up when the tab is active again (within their 5-minute lifetime).
 
 ### Debug overlay
 
@@ -55,6 +91,7 @@ The opt-in overlay lives permanently on `main`. It is hidden unless enabled:
 - `?pauseLock=0` — disable the persistent pause lock and external-pause locking (debug/rollback switch; default `1`)
 - `?pauseLock=strict` (or `?pauseLockStrict=1`) — keep Media Session play/pause blocked even after the exit lock expires (in-page Play only)
 - `?pauseLockMin=2` — timed exit-signal lock duration in minutes (`0`–`60`, default `2`)
+- Noisy, repetitive events are filtered out of the overlay and the remote log so the useful lines stay readable.
 
 ### Hosting and branches
 
@@ -68,6 +105,7 @@ The opt-in overlay lives permanently on `main`. It is hidden unless enabled:
 - The Tesla media bar does not show a play triangle while this fork keeps the silent keep-alive playing (required so the card stays after a stop or a Grok call). Resume is the second tap on the stop square.
 - Tesla Light Sync does not work with browser audio. That is a vehicle limit, not something this fork can enable.
 - This fork does not transliterate umlauts in Media Session text, and it does not use an aggressive artwork re-apply path (tried, did not help, reverted).
+- Opening the car's voice assistant does not send any event to the browser (the car mutes browser audio at the mixer level), so the app cannot detect it and pause/resume automatically.
 
 Details and a file checklist: [`TESLA_CUSTOMIZATIONS_REAPPLY.md`](TESLA_CUSTOMIZATIONS_REAPPLY.md)  
 Merging a new upstream tag: [`UPSTREAM_SYNC.md`](UPSTREAM_SYNC.md)
