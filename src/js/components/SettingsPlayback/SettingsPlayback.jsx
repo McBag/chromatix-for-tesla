@@ -2,9 +2,19 @@
 // IMPORTS
 // ======================================================================
 
+import { useEffect, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
+import { Button, FormInput } from 'js/components';
 import SettingsList from 'js/components/SettingsList/SettingsList';
+import listStyle from 'js/components/SettingsList/SettingsList.module.scss';
+import {
+  getRemoteStatus,
+  getRemoteToken,
+  setRemoteToken,
+  subscribeRemoteStatus,
+  subscribeRemoteToken,
+} from 'js/services/remoteControl';
 import { normalizePrebufferTrackCount } from 'js/services/trackPrebuffer';
 
 // ======================================================================
@@ -18,6 +28,7 @@ export const SettingsPlayback = () => {
       <RepeatSettings />
       <PrebufferAndGaplessSettings />
       <ServerSettings />
+      <RemoteControlSettings />
     </>
   );
 };
@@ -158,6 +169,77 @@ const PrebufferAndGaplessSettings = () => {
   ];
 
   return <SettingsList title="Gapless Playback & Pre-Buffering" menuItems={menuItems} />;
+};
+
+//
+// REMOTE CONTROL
+//
+
+const RemoteControlSettings = () => {
+  const [storedToken, setStoredToken] = useState(() => getRemoteToken());
+  const [inputValue, setInputValue] = useState('');
+  const [status, setStatus] = useState(() => getRemoteStatus());
+
+  useEffect(() => {
+    const unsubToken = subscribeRemoteToken((nextToken) => setStoredToken(nextToken));
+    const unsubStatus = subscribeRemoteStatus((nextStatus) => setStatus(nextStatus));
+    return () => {
+      unsubToken();
+      unsubStatus();
+    };
+  }, []);
+
+  const statusText = !storedToken ? 'Inactive' : status === 'unauthorized' ? 'Unauthorized (check token)' : 'Active';
+
+  const handleSave = () => {
+    const saved = setRemoteToken(inputValue);
+    if (saved) {
+      setInputValue('');
+    }
+  };
+
+  const handleClear = () => {
+    setRemoteToken(null);
+    setInputValue('');
+  };
+
+  return (
+    <div className="settingsGroup">
+      <div className={listStyle.title}>Remote Control</div>
+      <div className={listStyle.topDescription}>
+        Optional token-protected remote control for this browser session. Off by default unless a token is configured
+        here or via a <code>#remoteToken=…</code> URL fragment.
+      </div>
+      <div className={listStyle.list}>
+        <div className={listStyle.listEntry}>
+          <div className={listStyle.label}>Status: {statusText}</div>
+          <div className={listStyle.description}>
+            {storedToken ? 'A remote control token is stored in this browser.' : 'No remote control token stored.'}
+          </div>
+          <div className={listStyle.field} style={{ maxWidth: 420 }}>
+            <FormInput
+              id="setting-remoteControlToken"
+              type="password"
+              value={inputValue}
+              placeholder={storedToken ? 'Enter new token to replace' : 'Enter remote control token'}
+              autoComplete="off"
+              onChange={(value) => setInputValue(value)}
+            />
+          </div>
+          <div style={{ display: 'flex', gap: 10, marginTop: 10 }}>
+            <Button size="small" disabled={!inputValue.trim()} onClick={handleSave}>
+              Save Token
+            </Button>
+            {storedToken && (
+              <Button size="small" color="secondary" onClick={handleClear}>
+                Clear Token
+              </Button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
 };
 
 // ======================================================================

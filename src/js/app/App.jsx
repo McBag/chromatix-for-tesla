@@ -15,6 +15,7 @@ import {
   useGotRequiredData,
   useNetworkStatus,
   usePlaybackKeepAlive,
+  useRemoteControl,
   useScrollRestoration,
   useStyleOptions,
   useTeslaOptimization,
@@ -57,6 +58,7 @@ const ERROR_CONFIGS = [
 // do not re-render the entire App tree on every track change or play/pause toggle.
 const PlaybackMonitors = memo(() => {
   usePlaybackKeepAlive();
+  useRemoteControl();
   useTeslaOptimization();
   return null;
 });

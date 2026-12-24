@@ -2739,6 +2739,48 @@ export const searchLibrary = (query) => {
   searchLibrary2(query, searchCounter);
 };
 
+export const searchLibraryResults = async (query) => {
+  if (!isStoreReady()) return [];
+  const state = store.getState();
+  const accessToken = state.sessionModel.currentServer?.accessToken;
+  const currentService = state.appModel.currentService;
+  const serverBaseUrl = state.appModel.serverBaseUrl;
+  const userId = currentService === 'jellyfin' ? state.appModel.currentAccount?.userId : null;
+  const libraryId = state.sessionModel.currentLibrary?.libraryId;
+
+  if (!accessToken || !currentService || !serverBaseUrl || !libraryId) return [];
+
+  const normalizedQuery = String(query || '')
+    .trim()
+    .toLowerCase();
+  if (!normalizedQuery) return [];
+
+  const cacheKey = `${libraryId}|${normalizedQuery}`;
+  const cached = searchCache.get(cacheKey);
+  if (cached && Date.now() - cached.fetchedAt < libraryCacheFreshMs) {
+    searchCache.delete(cacheKey);
+    searchCache.set(cacheKey, cached);
+    return cached.results || [];
+  }
+
+  const response = await serviceTools[currentService].searchLibrary({
+    accessToken,
+    libraryId,
+    query,
+    serverBaseUrl,
+    userId,
+  });
+
+  if (searchCache.has(cacheKey)) {
+    searchCache.delete(cacheKey);
+  } else if (searchCache.size >= searchCacheMaxEntries) {
+    const oldestKey = searchCache.keys().next().value;
+    if (oldestKey !== undefined) searchCache.delete(oldestKey);
+  }
+  searchCache.set(cacheKey, { results: response, fetchedAt: Date.now() });
+  return response || [];
+};
+
 const searchLibrary2 = (query, currentSearchCounter) => {
   const accessToken = store.getState().sessionModel.currentServer.accessToken;
   const currentService = store.getState().appModel.currentService;
@@ -3043,6 +3085,7 @@ if (import.meta.env.VITE_ENV === 'local') {
     removeTrackFromPlaylist,
     removeTracksFromPlaylist,
     searchLibrary,
+    searchLibraryResults,
     setStarRating,
     switchUser,
     toggleFavourite,
