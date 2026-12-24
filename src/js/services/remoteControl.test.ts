@@ -21,6 +21,8 @@ import {
   REMOTE_TOKEN_STORAGE_KEY,
   RemoteControlDeps,
   setRemoteToken,
+  claimRemotePairingCode,
+  normalizePairingCode,
 } from './remoteControl';
 
 const makeMockDeps = (
@@ -391,5 +393,68 @@ describe('remoteControl polling client', () => {
     // Advancing further produces zero extra requests
     await vi.advanceTimersByTimeAsync(10000);
     expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('remoteControl pairing code claim', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    dlogMock.mockReset();
+  });
+
+  test('normalizePairingCode strips spaces and dashes', () => {
+    expect(normalizePairingCode('123 456')).toBe('123456');
+    expect(normalizePairingCode('123-456')).toBe('123456');
+    expect(normalizePairingCode(' 12 34-56 ')).toBe('123456');
+  });
+
+  test('successful pairing stores the returned token and enables remote control', async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, token: 'paired-token-value' }),
+    }));
+    const res = await claimRemotePairingCode('123 456', fetchMock as any);
+    expect(res.ok).toBe(true);
+    expect(getRemoteToken()).toBe('paired-token-value');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0] as any;
+    expect(url).toBe(REMOTE_CONTROL_PATH);
+    expect(init.method).toBe('POST');
+    expect(JSON.parse(init.body)).toEqual({ type: 'claim_pairing', code: '123456' });
+    expect(init.headers['X-Remote-Token']).toBeUndefined();
+    for (const args of dlogMock.mock.calls) {
+      expect(String(args[0])).not.toContain('paired-token-value');
+    }
+  });
+
+  test('invalid format returns an error without any network request', async () => {
+    const fetchMock = vi.fn();
+    for (const bad of ['', '12345', '1234567', 'abcdef', '12a456']) {
+      const res = await claimRemotePairingCode(bad, fetchMock as any);
+      expect(res.ok).toBe(false);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(getRemoteToken()).toBeNull();
+  });
+
+  test('401 response reports invalid or expired code and stores nothing', async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: false,
+      status: 401,
+      json: async () => ({ error: 'invalid_or_expired_code' }),
+    }));
+    const res = await claimRemotePairingCode('999-999', fetchMock as any);
+    expect(res).toEqual({ ok: false, message: 'Invalid or expired code.' });
+    expect(getRemoteToken()).toBeNull();
+  });
+
+  test('network error is reported cleanly', async () => {
+    const fetchMock = vi.fn(async () => {
+      throw new Error('offline');
+    });
+    const res = await claimRemotePairingCode('123456', fetchMock as any);
+    expect(res.ok).toBe(false);
+    expect(getRemoteToken()).toBeNull();
   });
 });

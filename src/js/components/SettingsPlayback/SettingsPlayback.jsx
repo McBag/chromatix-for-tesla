@@ -14,6 +14,8 @@ import {
   setRemoteToken,
   subscribeRemoteStatus,
   subscribeRemoteToken,
+  claimRemotePairingCode,
+  normalizePairingCode,
 } from 'js/services/remoteControl';
 import { normalizePrebufferTrackCount } from 'js/services/trackPrebuffer';
 
@@ -179,6 +181,9 @@ const RemoteControlSettings = () => {
   const [storedToken, setStoredToken] = useState(() => getRemoteToken());
   const [inputValue, setInputValue] = useState('');
   const [status, setStatus] = useState(() => getRemoteStatus());
+  const [pairingCode, setPairingCode] = useState('');
+  const [pairingBusy, setPairingBusy] = useState(false);
+  const [pairingMessage, setPairingMessage] = useState('');
 
   useEffect(() => {
     const unsubToken = subscribeRemoteToken((nextToken) => setStoredToken(nextToken));
@@ -203,6 +208,20 @@ const RemoteControlSettings = () => {
     setInputValue('');
   };
 
+  const pairingReady = normalizePairingCode(pairingCode).length === 6;
+
+  const handlePair = async () => {
+    if (!pairingReady || pairingBusy) return;
+    setPairingBusy(true);
+    setPairingMessage('Pairing…');
+    const result = await claimRemotePairingCode(pairingCode);
+    setPairingBusy(false);
+    setPairingMessage(result.message);
+    if (result.ok) {
+      setPairingCode('');
+    }
+  };
+
   return (
     <div className="settingsGroup">
       <div className={listStyle.title}>Remote Control</div>
@@ -215,6 +234,41 @@ const RemoteControlSettings = () => {
           <div className={listStyle.label}>Status: {statusText}</div>
           <div className={listStyle.description}>
             {storedToken ? 'A remote control token is stored in this browser.' : 'No remote control token stored.'}
+          </div>
+          <div className={listStyle.label} style={{ marginTop: 12 }}>
+            Pair with a 6-digit code
+          </div>
+          <div className={listStyle.description}>
+            Generate a one-time code with the remote control token, then enter it here. The code expires after a few
+            minutes and can only be used once.
+          </div>
+          <div className={listStyle.field} style={{ maxWidth: 220 }}>
+            <FormInput
+              id="setting-remoteControlPairingCode"
+              type="text"
+              inputMode="numeric"
+              maxLength={7}
+              autoComplete="one-time-code"
+              value={pairingCode}
+              placeholder="6-digit code"
+              onChange={(value) => {
+                setPairingCode(value);
+                if (pairingMessage) setPairingMessage('');
+              }}
+            />
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 10 }}>
+            <Button size="small" disabled={!pairingReady || pairingBusy} onClick={handlePair}>
+              Pair
+            </Button>
+            {pairingMessage && (
+              <span className={listStyle.description} role="status" aria-live="polite">
+                {pairingMessage}
+              </span>
+            )}
+          </div>
+          <div className={listStyle.label} style={{ marginTop: 16 }}>
+            Or enter the remote control token manually
           </div>
           <div className={listStyle.field} style={{ maxWidth: 420 }}>
             <FormInput

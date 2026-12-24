@@ -141,6 +141,57 @@ export const subscribeRemoteToken = (listener: (token: string | null) => void): 
   };
 };
 
+export const normalizePairingCode = (rawCode: string): string => String(rawCode ?? '').replace(/[\s-]+/g, '');
+
+export interface PairingClaimResult {
+  ok: boolean;
+  message: string;
+}
+
+/**
+ * Redeems a 6-digit one-time pairing code at the same-origin remote endpoint.
+ * On success the returned token is stored locally (never logged).
+ */
+export const claimRemotePairingCode = async (
+  rawCode: string,
+  fetchImpl?: typeof fetch
+): Promise<PairingClaimResult> => {
+  const code = normalizePairingCode(rawCode);
+  if (!/^\d{6}$/.test(code)) {
+    return { ok: false, message: 'Please enter the 6-digit code.' };
+  }
+  const fetchFn = fetchImpl || (typeof fetch !== 'undefined' ? fetch.bind(globalThis) : null);
+  if (!fetchFn) return { ok: false, message: 'Pairing is not available in this browser.' };
+
+  try {
+    const res = await fetchFn(REMOTE_CONTROL_PATH, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'claim_pairing', code }),
+      cache: 'no-store',
+    });
+    if (res.status === 401) {
+      dlog('REMOTE pairing rejected');
+      return { ok: false, message: 'Invalid or expired code.' };
+    }
+    if (!res.ok) {
+      dlog(`REMOTE pairing HTTP ${res.status}`);
+      return { ok: false, message: 'Pairing failed. Please try again.' };
+    }
+    const data = await res.json();
+    const token = typeof data?.token === 'string' ? data.token.trim() : '';
+    if (!data?.ok || !token) {
+      return { ok: false, message: 'Pairing failed. Please try again.' };
+    }
+    setRemoteToken(token);
+    dlog('REMOTE pairing ok');
+    return { ok: true, message: 'Paired successfully.' };
+  } catch {
+    dlog('REMOTE pairing network error');
+    return { ok: false, message: 'Network error. Please try again.' };
+  }
+};
+
 /**
  * Reads #remoteToken=<token> from window.location.hash (never sent to server),
  * persists it to localStorage, and strips the hash from the URL bar immediately.

@@ -87,12 +87,36 @@ if ($authHeader !== '' && stripos($authHeader, 'Bearer ') === 0) {
     }
 }
 
-if ($providedToken === '' || !hash_equals($expectedToken, $providedToken)) {
+$tokenValid = $providedToken !== '' && hash_equals($expectedToken, $providedToken);
+
+// POST body is read early so that the single unauthenticated request type
+// (claim_pairing) can be recognised. Every other request requires a valid token.
+$rawBody = '';
+$data = null;
+if ($method === 'POST') {
+    $rawBody = file_get_contents('php://input', false, null, 0, 16384 + 1);
+    if ($rawBody === false) {
+        $rawBody = '';
+    }
+    if (strlen($rawBody) <= 16384) {
+        $decodedBody = json_decode($rawBody, true);
+        if (is_array($decodedBody)) {
+            $data = $decodedBody;
+        }
+    }
+}
+$isPairingClaim = $method === 'POST' && is_array($data) && isset($data['type']) && $data['type'] === 'claim_pairing';
+
+if (!$tokenValid && !$isPairingClaim) {
     send_json(401, array('error' => 'unauthorized'));
 }
 
 // Constants
 $MAX_BODY_BYTES = 16384;
+$PAIRING_DEFAULT_TTL_S = 300;
+$PAIRING_MIN_TTL_S = 60;
+$PAIRING_MAX_TTL_S = 600;
+$PAIRING_MAX_ATTEMPTS = 5;
 $MAX_QUEUE_SIZE = 20;
 $COMMAND_TTL_MS = 300000; // 5 minutes
 $ALLOWED_COMMANDS = array(
@@ -117,6 +141,7 @@ function default_state() {
         'commands' => array(),
         'lastState' => null,
         'lastAck' => null,
+        'pairing' => null,
     );
 }
 
@@ -162,6 +187,7 @@ function with_state_lock($stateFile, $mutate, $callback) {
             $state['commands'] = isset($decoded['commands']) && is_array($decoded['commands']) ? $decoded['commands'] : array();
             $state['lastState'] = isset($decoded['lastState']) ? $decoded['lastState'] : null;
             $state['lastAck'] = isset($decoded['lastAck']) ? $decoded['lastAck'] : null;
+            $state['pairing'] = isset($decoded['pairing']) && is_array($decoded['pairing']) ? $decoded['pairing'] : null;
         }
     }
 
@@ -226,21 +252,83 @@ if ($method === 'GET') {
 }
 
 // POST handling
-$rawBody = file_get_contents('php://input', false, null, 0, $MAX_BODY_BYTES + 1);
-if ($rawBody === false) {
-    send_json(400, array('error' => 'invalid_body'));
-}
 if (strlen($rawBody) > $MAX_BODY_BYTES) {
     send_json(413, array('error' => 'payload_too_large'));
 }
 
-$data = json_decode($rawBody, true);
 if (!is_array($data) || !isset($data['type']) || !is_string($data['type'])) {
     send_json(400, array('error' => 'invalid_json'));
 }
 
 $type = $data['type'];
 $now = now_ms();
+
+function pairing_active($pairing, $nowMs) {
+    return is_array($pairing)
+        && isset($pairing['codeHash'], $pairing['expiresAt'])
+        && is_string($pairing['codeHash'])
+        && (int) $pairing['expiresAt'] >= $nowMs;
+}
+
+if ($type === 'claim_pairing') {
+    $rawCode = isset($data['code']) && (is_string($data['code']) || is_int($data['code'])) ? (string) $data['code'] : '';
+    $code = preg_replace('/[\s\-]+/', '', $rawCode);
+    $formatOk = is_string($code) && preg_match('/^\d{6}$/', $code) === 1;
+
+    $result = with_state_lock($stateFile, true, function (&$state) use ($code, $formatOk, $now, $PAIRING_MAX_ATTEMPTS) {
+        if (!pairing_active(isset($state['pairing']) ? $state['pairing'] : null, $now)) {
+            $state['pairing'] = null;
+            return null;
+        }
+        if (!$formatOk || !hash_equals($state['pairing']['codeHash'], hash('sha256', $code))) {
+            $attempts = (isset($state['pairing']['attempts']) ? (int) $state['pairing']['attempts'] : 0) + 1;
+            if ($attempts >= $PAIRING_MAX_ATTEMPTS) {
+                $state['pairing'] = null;
+            } else {
+                $state['pairing']['attempts'] = $attempts;
+            }
+            return null;
+        }
+        // One-time use: consume immediately on success.
+        $state['pairing'] = null;
+        return true;
+    });
+
+    if ($result !== true) {
+        send_json(401, array('error' => 'invalid_or_expired_code'));
+    }
+    send_json(200, array('ok' => true, 'token' => $expectedToken));
+}
+
+if (!$tokenValid) {
+    send_json(401, array('error' => 'unauthorized'));
+}
+
+if ($type === 'create_pairing') {
+    $ttl = $PAIRING_DEFAULT_TTL_S;
+    if (isset($data['ttlSeconds'])) {
+        if (!is_int($data['ttlSeconds']) && !is_float($data['ttlSeconds'])) {
+            send_json(400, array('error' => 'invalid_field_ttlSeconds'));
+        }
+        $ttl = (int) round($data['ttlSeconds']);
+    }
+    $ttl = max($PAIRING_MIN_TTL_S, min($PAIRING_MAX_TTL_S, $ttl));
+
+    $code = str_pad((string) random_int(0, 999999), 6, '0', STR_PAD_LEFT);
+    $expiresAt = $now + $ttl * 1000;
+
+    with_state_lock($stateFile, true, function (&$state) use ($code, $expiresAt) {
+        // At most one active pairing code: a new one replaces the old one.
+        $state['pairing'] = array(
+            'codeHash' => hash('sha256', $code),
+            'expiresAt' => $expiresAt,
+            'attempts' => 0,
+        );
+        return true;
+    });
+
+    send_json(200, array('ok' => true, 'code' => $code, 'expiresAt' => $expiresAt));
+}
 
 if ($type === 'command') {
     if (!isset($data['command']) || !is_string($data['command']) || !isset($ALLOWED_COMMANDS[$data['command']])) {
