@@ -348,4 +348,43 @@ describe('Testing "trackPrebuffer" multi-track FLAC pre-buffer manager', () => {
     expect(hasPrebufferedTrack('https://music.example.invalid/t2.flac')).toBe(true);
     expect(hasPrebufferedTrack('https://music.example.invalid/t3.flac')).toBe(true);
   });
+
+  test('Keeps the default of 2 upcoming tracks', () => {
+    expect(DEFAULT_PREBUFFER_TRACKS).toBe(2);
+    expect(getPrebufferStats().maxUpcomingTracks).toBe(2);
+  });
+
+  test('Fetches prebuffer tracks with low request priority so the active stream is preferred', async () => {
+    fetchSpy.mockImplementation(() =>
+      Promise.resolve(makeStreamResponse([new Uint8Array(1024)], { contentType: 'audio/flac' }))
+    );
+    setQueueWindow({
+      currentSrc: 'https://music.example.invalid/t1.flac',
+      upcomingSrcs: ['https://music.example.invalid/t2.flac'],
+    });
+    await flushMicrotasks(20);
+
+    expect(fetchSpy).toHaveBeenCalled();
+    const init = fetchSpy.mock.calls[0][1] as RequestInit & { priority?: string };
+    expect(init.priority).toBe('low');
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  test('Yielding to the active stream is immediate even inside the hold window, releasing stays held', async () => {
+    fetchSpy.mockImplementation(() => new Promise<Response>(() => undefined));
+    const baseNow = Date.now();
+    setQueueWindow({
+      currentSrc: 'https://music.example.invalid/t1.flac',
+      upcomingSrcs: ['https://music.example.invalid/t2.flac'],
+    });
+    await flushMicrotasks(5);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const signal = (fetchSpy.mock.calls[0][1] as RequestInit).signal as AbortSignal;
+
+    setPrebufferYielded(false, 'playing', { now: baseNow });
+    // Non-urgent reason right after a state change: still yields immediately
+    setPrebufferYielded(true, 'progress', { now: baseNow + 100 });
+    expect(isPrebufferYielded()).toBe(true);
+    expect(signal.aborted).toBe(true);
+  });
 });

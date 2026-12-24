@@ -233,7 +233,12 @@ describe('Gapless + Multi-Track Prebuffer integration through player.ts', () => 
     const audioEl = m.player.getCurrentPlayerElement() as unknown as MockHTMLAudioElement;
     audioEl.duration = 3.0;
     audioEl.paused = false;
+    // Track 1 is fully buffered -> background pre-buffering of Track 2 + 3 may run
+    (audioEl as unknown as { buffered: TimeRanges }).buffered = makeTimeRanges([[0, 3]]);
+    audioEl.readyState = 4;
+    const nowSpyFull = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
     m.player.setUpcomingTracks(t1, [t2, t3]);
+    nowSpyFull.mockRestore();
     await flushMicrotasks(30);
 
     expect(m.prebuffer.hasPrebufferedTrack(t2.src)).toBe(true);
@@ -367,7 +372,7 @@ describe('Gapless + Multi-Track Prebuffer integration through player.ts', () => 
     const t3 = { src: 'https://music.example.invalid/t3.flac', duration: 180_000 };
 
     m.player.loadTrack(t1, 0, true);
-    const audioEl = m.player.getCurrentPlayerElement() as unknown as MockHTMLAudioElement & { buffered?: TimeRanges };
+    const audioEl = m.player.getCurrentPlayerElement() as unknown as RemoteEl;
     audioEl.duration = 180;
     audioEl.currentTime = 1;
     audioEl.readyState = 3; // HAVE_FUTURE_DATA
@@ -387,10 +392,19 @@ describe('Gapless + Multi-Track Prebuffer integration through player.ts', () => 
     expect(createdElements.some((el) => el !== audioEl && el.src === t2.src)).toBe(false);
     expect(fetchSpy).not.toHaveBeenCalled();
 
-    // Once active remote track builds a >= 15s forward buffer and hold time elapses, prebuffer starts and buffers t2 + t3
+    // Even a large forward buffer does not release pre-buffering while the browser is still
+    // loading and the active remote track is not buffered to its end
     const nowSpy1 = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
     audioEl.readyState = 4;
-    audioEl.buffered = makeTimeRanges([[0, 25]]);
+    audioEl.networkState = 2; // NETWORK_LOADING
+    audioEl.buffered = makeTimeRanges([[0, 90]]);
+    audioEl.mockTriggerEvent('progress');
+    await flushMicrotasks(30);
+    expect(m.prebuffer.isPrebufferYielded()).toBe(true);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Once the active remote track is buffered to its end, prebuffer starts and buffers t2 + t3
+    audioEl.buffered = makeTimeRanges([[0, 180]]);
     audioEl.mockTriggerEvent('progress');
     nowSpy1.mockRestore();
     await flushMicrotasks(30);
@@ -426,10 +440,12 @@ describe('Gapless + Multi-Track Prebuffer integration through player.ts', () => 
     audioEl.duration = 180;
     audioEl.currentTime = 5;
     audioEl.readyState = 4;
-    audioEl.buffered = makeTimeRanges([[0, 30]]);
+    audioEl.buffered = makeTimeRanges([[0, 180]]); // fully buffered -> prebuffer may run
     audioEl.paused = false;
 
+    const nowSpyFull = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
     m.player.setUpcomingTracks(t1, [t2, t3]);
+    nowSpyFull.mockRestore();
     await flushMicrotasks(5);
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     expect(signals[0]?.aborted).toBe(false);
@@ -448,7 +464,7 @@ describe('Gapless + Multi-Track Prebuffer integration through player.ts', () => 
     // Active stream recovers and holds stable past min hold window -> prebuffer resumes without 15s failure backoff
     const nowSpy2 = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
     audioEl.readyState = 4;
-    audioEl.buffered = makeTimeRanges([[0, 30]]);
+    audioEl.buffered = makeTimeRanges([[0, 180]]); // fully buffered again
     audioEl.mockTriggerEvent('playing');
     nowSpy2.mockRestore();
     await flushMicrotasks(30);
@@ -486,5 +502,131 @@ describe('Gapless + Multi-Track Prebuffer integration through player.ts', () => 
     expect(m.prebuffer.hasPrebufferedTrack(t2.src)).toBe(true);
     expect(m.prebuffer.hasPrebufferedTrack(t3.src)).toBe(true);
     expect(m.prebuffer.getPrebufferStats().cachedCount).toBe(2);
+  });
+
+  type RemoteEl = MockHTMLAudioElement & { buffered?: TimeRanges; networkState: number };
+
+  test('Initial load race: prebuffer stays yielded right after load() while the remote element is still at readyState 0', async () => {
+    const t1 = { src: 'https://music.example.invalid/t1.flac', duration: 180_000 };
+    const t2 = { src: 'https://music.example.invalid/t2.flac', duration: 180_000 };
+
+    m.player.loadTrack(t1, 0, true);
+    const audioEl = m.player.getCurrentPlayerElement() as unknown as RemoteEl;
+    audioEl.duration = 180;
+    audioEl.currentTime = 0;
+    audioEl.readyState = 0;
+    audioEl.networkState = 2;
+    // Stale buffered range from a previous source must not release pre-buffering
+    audioEl.buffered = makeTimeRanges([[0, 180]]);
+
+    m.player.setUpcomingTracks(t1, [t2]);
+    await flushMicrotasks(20);
+    expect(m.prebuffer.isPrebufferYielded()).toBe(true);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    audioEl.mockTriggerEvent('loadstart');
+    await flushMicrotasks(20);
+    expect(m.prebuffer.isPrebufferYielded()).toBe(true);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  test('Long-track fallback: prebuffer starts only when the browser stopped loading and >= 60s are buffered, pauses below 30s or when loading resumes', async () => {
+    const t1 = { src: 'https://music.example.invalid/t1.flac', duration: 3_600_000 };
+    const t2 = { src: 'https://music.example.invalid/t2.flac', duration: 180_000 };
+
+    m.player.loadTrack(t1, 0, true);
+    const audioEl = m.player.getCurrentPlayerElement() as unknown as RemoteEl;
+    audioEl.duration = 3600;
+    audioEl.currentTime = 10;
+    audioEl.readyState = 4;
+    audioEl.paused = false;
+    audioEl.networkState = 2; // NETWORK_LOADING
+    audioEl.buffered = makeTimeRanges([[0, 200]]); // 190s ahead, but still loading and not at end
+
+    m.player.setUpcomingTracks(t1, [t2]);
+    await flushMicrotasks(20);
+    expect(m.prebuffer.isPrebufferYielded()).toBe(true);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Browser capped its buffer and went idle, but only 50s ahead -> still yields
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
+    audioEl.networkState = 1; // NETWORK_IDLE
+    audioEl.buffered = makeTimeRanges([[0, 60]]);
+    audioEl.mockTriggerEvent('suspend');
+    await flushMicrotasks(20);
+    expect(m.prebuffer.isPrebufferYielded()).toBe(true);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Idle with >= 60s ahead -> fallback releases pre-buffering
+    audioEl.buffered = makeTimeRanges([[0, 75]]);
+    audioEl.mockTriggerEvent('suspend');
+    nowSpy.mockRestore();
+    await flushMicrotasks(30);
+    expect(m.prebuffer.isPrebufferYielded()).toBe(false);
+    expect(m.prebuffer.hasPrebufferedTrack(t2.src)).toBe(true);
+  });
+
+  test('Long-track fallback: running prebuffer pauses again when the browser resumes loading', async () => {
+    const t1 = { src: 'https://music.example.invalid/t1.flac', duration: 3_600_000 };
+    const t2 = { src: 'https://music.example.invalid/t2.flac', duration: 180_000 };
+    const t3 = { src: 'https://music.example.invalid/t3.flac', duration: 180_000 };
+
+    const signals: AbortSignal[] = [];
+    fetchSpy.mockImplementation((_url: string, init?: RequestInit) => {
+      if (init?.signal) signals.push(init.signal);
+      return new Promise<Response>(() => undefined);
+    });
+
+    m.player.loadTrack(t1, 0, true);
+    const audioEl = m.player.getCurrentPlayerElement() as unknown as RemoteEl;
+    audioEl.duration = 3600;
+    audioEl.currentTime = 10;
+    audioEl.readyState = 4;
+    audioEl.paused = false;
+    audioEl.networkState = 1; // NETWORK_IDLE
+    audioEl.buffered = makeTimeRanges([[0, 100]]);
+
+    const nowSpyFull = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
+    m.player.setUpcomingTracks(t1, [t2, t3]);
+    nowSpyFull.mockRestore();
+    await flushMicrotasks(10);
+    expect(m.prebuffer.isPrebufferYielded()).toBe(false);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    // Still idle, 40s ahead (>= 30s low-water) -> keeps running
+    audioEl.buffered = makeTimeRanges([[0, 50]]);
+    audioEl.mockTriggerEvent('progress');
+    expect(m.prebuffer.isPrebufferYielded()).toBe(false);
+
+    // Browser starts loading again -> prebuffer pauses and aborts the in-flight fetch
+    audioEl.networkState = 2;
+    audioEl.mockTriggerEvent('progress');
+    await flushMicrotasks(10);
+    expect(m.prebuffer.isPrebufferYielded()).toBe(true);
+    expect(signals[0]?.aborted).toBe(true);
+  });
+
+  test('Long-track fallback: running prebuffer pauses when the forward buffer drops below 30s', async () => {
+    const t1 = { src: 'https://music.example.invalid/t1.flac', duration: 3_600_000 };
+    const t2 = { src: 'https://music.example.invalid/t2.flac', duration: 180_000 };
+
+    m.player.loadTrack(t1, 0, true);
+    const audioEl = m.player.getCurrentPlayerElement() as unknown as RemoteEl;
+    audioEl.duration = 3600;
+    audioEl.currentTime = 10;
+    audioEl.readyState = 4;
+    audioEl.paused = false;
+    audioEl.networkState = 1;
+    audioEl.buffered = makeTimeRanges([[0, 100]]);
+
+    const nowSpyFull = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
+    m.player.setUpcomingTracks(t1, [t2]);
+    nowSpyFull.mockRestore();
+    await flushMicrotasks(30);
+    expect(m.prebuffer.isPrebufferYielded()).toBe(false);
+
+    audioEl.currentTime = 75; // 25s ahead
+    audioEl.mockTriggerEvent('progress');
+    expect(m.prebuffer.isPrebufferYielded()).toBe(true);
   });
 });

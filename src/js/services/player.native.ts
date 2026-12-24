@@ -105,10 +105,16 @@ const reloadReadyTimeoutMs = 2000;
 const HAVE_CURRENT_DATA = 2;
 const HAVE_FUTURE_DATA = 3;
 const HAVE_ENOUGH_DATA = 4;
-/** Minimum forward buffer (seconds) an active remote <audio> stream needs before background pre-buffering starts. */
-const PREBUFFER_RESUME_BUFFER_LEAD_SEC = 15;
-/** Low-water buffer threshold (seconds): if a playing remote <audio> drops below this, yield pre-buffering immediately. */
-const PREBUFFER_YIELD_BUFFER_LEAD_SEC = 6;
+const NETWORK_LOADING = 2;
+/** The active remote track counts as fully buffered once its buffered end is within this many seconds of the duration. */
+const PREBUFFER_FULL_BUFFER_END_TOLERANCE_SEC = 2;
+/**
+ * Long-track fallback: Chromium may stop buffering a long remote track before its end (NETWORK_IDLE).
+ * Only then may background pre-buffering start, and only with at least this much forward buffer.
+ */
+const PREBUFFER_IDLE_RESUME_LEAD_SEC = 60;
+/** Long-track fallback: once pre-buffering runs, it pauses again when the forward buffer drops below this. */
+const PREBUFFER_IDLE_YIELD_LEAD_SEC = 30;
 // Visible tabs sample frequently; hidden Tesla timers are coarser so use a wider stall window.
 const progressStallMsVisible = 1500;
 const progressStallMsHidden = 5000;
@@ -501,22 +507,47 @@ const shouldYieldPrebufferForActiveStream = (): boolean => {
     return true;
   }
 
+  // Right after load() / a src swap the element is still at readyState 0..2 and its
+  // buffered ranges may be missing or stale from the previous source: always yield.
+  if (el.readyState < HAVE_FUTURE_DATA) {
+    return true;
+  }
+
+  // The active remote track gets the full bandwidth until it is buffered to its end.
   const bufferedAhead = getBufferedAheadSec(el);
-  if (bufferedAhead !== null) {
-    const trusted = trustedDurationFor(el);
-    const ct = Number.isFinite(el.currentTime) ? el.currentTime : 0;
-    const bufferedToEnd = trusted > 0 && bufferedAhead > 0 && ct + bufferedAhead >= trusted - 1.5;
-    if (bufferedToEnd && el.readyState >= HAVE_CURRENT_DATA) {
-      return false;
-    }
-    const minLeadSec = isPrebufferYielded() ? PREBUFFER_RESUME_BUFFER_LEAD_SEC : PREBUFFER_YIELD_BUFFER_LEAD_SEC;
-    if (el.readyState < HAVE_FUTURE_DATA || bufferedAhead < minLeadSec) {
-      return true;
-    }
+  if (bufferedAhead === null) {
+    return true;
+  }
+  const trusted = trustedDurationFor(el);
+  const ct = Number.isFinite(el.currentTime) ? el.currentTime : 0;
+  const bufferedToEnd =
+    trusted > 0 && bufferedAhead > 0 && ct + bufferedAhead >= trusted - PREBUFFER_FULL_BUFFER_END_TOLERANCE_SEC;
+  if (bufferedToEnd) {
     return false;
   }
 
-  return el.readyState < HAVE_ENOUGH_DATA;
+  // Long-track fallback: only when the browser itself stopped loading (e.g. NETWORK_IDLE after
+  // capping the buffer) and a comfortable lead is already buffered.
+  const browserStoppedLoading = typeof el.networkState === 'number' && el.networkState !== NETWORK_LOADING;
+  if (!browserStoppedLoading) {
+    return true;
+  }
+  const minLeadSec = isPrebufferYielded() ? PREBUFFER_IDLE_RESUME_LEAD_SEC : PREBUFFER_IDLE_YIELD_LEAD_SEC;
+  return bufferedAhead < minLeadSec;
+};
+
+/**
+ * A freshly (re)loaded remote <audio> source has no forward buffer yet. Yield background
+ * pre-buffering right away so it cannot start in the gap between load() and the first
+ * canplay/progress event; syncPrebufferPriority() releases it again for local sources,
+ * paused playback, or once the active stream is buffered far enough ahead.
+ */
+const yieldPrebufferForFreshRemoteLoad = (reason: string): void => {
+  if (pausedByUser || hardStopped) return;
+  if (isActiveSourceLocal()) return;
+  const el = getCurrentPlayerElement();
+  if (!el?.src || isPrebufferedBlobUrl(el.src)) return;
+  setPrebufferYielded(true, reason, { immediate: true });
 };
 
 export const syncPrebufferPriority = (reason: string): void => {
@@ -587,7 +618,12 @@ const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volu
   element.preload = 'auto';
 
   element.addEventListener('loadstart', () => {
-    if (isActivePlayer(element) && !isGaplessActive()) onLoadStartCb();
+    if (isActivePlayer(element) && !isGaplessActive()) {
+      onLoadStartCb();
+      // A new remote source starts with an empty buffer: background pre-buffering must wait.
+      yieldPrebufferForFreshRemoteLoad('loadstart');
+      syncPrebufferPriority('loadstart');
+    }
   });
   element.addEventListener('canplay', () => {
     if (!isActivePlayer(element) || isGaplessActive()) return;
@@ -724,6 +760,8 @@ const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volu
   element.addEventListener('suspend', () => {
     if (isActivePlayer(element) && !isGaplessActive() && !pausedByUser) {
       ensureHiddenLoadRecovery();
+      // The browser finished or paused its download (fully buffered or capped): re-check priority.
+      syncPrebufferPriority('suspend');
     }
   });
   element.addEventListener('emptied', () => {
@@ -2313,6 +2351,7 @@ export const loadTrack = (
     // extend the silent gap and make Tesla drop Bluetooth audio focus.
     playerElement.src = srcToPlay;
     playerElement.load();
+    yieldPrebufferForFreshRemoteLoad('load-track');
     syncPrebufferPriority('load-track');
     if (progress) {
       playerElement.currentTime = progress / 1000;
@@ -2447,6 +2486,9 @@ export const loadTrack = (
   clearGaplessTimer();
 
   if (!forceReload && tryAdoptStandby(trackSrc, progress, play, playToken)) {
+    // The adopted standby element may still be a remote stream that is not buffered far ahead.
+    yieldPrebufferForFreshRemoteLoad('standby-adopt');
+    syncPrebufferPriority('standby-adopt');
     return;
   }
 

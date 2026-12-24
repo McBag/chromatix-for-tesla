@@ -66,6 +66,7 @@ export interface QueueWindowParams {
 export const normalizePrebufferTrackCount = (value: unknown): 1 | 2 | 3 => {
   const n = Number(value);
   if (n === 1) return 1;
+  if (n === 2) return 2;
   if (n === 3) return 3;
   return DEFAULT_PREBUFFER_TRACKS;
 };
@@ -133,7 +134,6 @@ const cancelPendingYieldRelease = (): void => {
   }
 };
 
-const URGENT_YIELD_ON_REASONS = new Set(['waiting', 'stalled', 'recovery-reload', 'load-track', 'hard-stop']);
 let revokedCount = 0;
 
 interface InFlightFetch {
@@ -252,7 +252,12 @@ const fetchTrackWithinBudget = async (
 
   let response: Response;
   try {
-    response = await fetch(remoteSrc, { signal: controller.signal });
+    // Low priority: the browser should prefer the active <audio> stream's own requests.
+    const init: RequestInit & { priority?: 'low' | 'high' | 'auto' } = {
+      signal: controller.signal,
+      priority: 'low',
+    };
+    response = await fetch(remoteSrc, init);
   } catch {
     return controller.signal.aborted || generation !== windowGeneration ? 'aborted' : 'failed';
   }
@@ -579,8 +584,9 @@ export const setPrebufferYielded = (
   }
   if (yieldedForActiveStream === next) return;
   const now = opts?.now ?? Date.now();
-  const bypassHold =
-    Boolean(opts?.immediate) || (next && URGENT_YIELD_ON_REASONS.has(reason)) || (!next && reason === 'pause');
+  // Yielding TO the active stream is always immediate: background pre-buffering must never keep
+  // competing for bandwidth during the hold window. Only releasing the yield is held back.
+  const bypassHold = Boolean(opts?.immediate) || next || (!next && reason === 'pause');
   const elapsed = lastYieldChangeAt > 0 ? now - lastYieldChangeAt : Infinity;
   if (!bypassHold && elapsed < PREBUFFER_YIELD_MIN_HOLD_MS) {
     if (!next && pendingYieldReleaseTimer == null && typeof window !== 'undefined') {
