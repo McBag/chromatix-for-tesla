@@ -3,6 +3,7 @@ import * as playerX from 'js/services/player';
 
 export const REMOTE_CONTROL_PATH = '/chromatix-remote.php';
 export const REMOTE_TOKEN_STORAGE_KEY = 'chromatix_remote_token';
+export const REMOTE_ENABLED_STORAGE_KEY = 'chromatix_remote_enabled';
 export const REMOTE_POLL_INTERVAL_MS = 2500;
 export const REMOTE_STATE_THROTTLE_MS = 2000;
 export const REMOTE_MAX_CONSECUTIVE_401 = 3;
@@ -78,8 +79,19 @@ export interface RemoteControlDeps {
 }
 
 const tokenListeners = new Set<(token: string | null) => void>();
+const enabledListeners = new Set<(enabled: boolean) => void>();
 const statusListeners = new Set<(status: RemoteConnectionStatus) => void>();
 let currentStatus: RemoteConnectionStatus = 'inactive';
+
+const notifyEnabledListeners = (enabled: boolean): void => {
+  enabledListeners.forEach((listener) => {
+    try {
+      listener(enabled);
+    } catch {
+      // ignore listener errors
+    }
+  });
+};
 
 export const getRemoteStatus = (): RemoteConnectionStatus => currentStatus;
 
@@ -112,7 +124,37 @@ export const getRemoteToken = (): string | null => {
   }
 };
 
+export const isRemoteEnabled = (): boolean => {
+  try {
+    const raw = localStorage.getItem(REMOTE_ENABLED_STORAGE_KEY);
+    if (raw === 'true' || raw === '1') return true;
+    if (raw === 'false' || raw === '0') return false;
+  } catch {
+    // ignore storage errors
+  }
+  return Boolean(getRemoteToken());
+};
+
+export const setRemoteEnabled = (enabled: boolean): boolean => {
+  const next = Boolean(enabled);
+  try {
+    localStorage.setItem(REMOTE_ENABLED_STORAGE_KEY, next ? 'true' : 'false');
+  } catch {
+    // ignore storage errors
+  }
+  notifyEnabledListeners(next);
+  return next;
+};
+
+export const subscribeRemoteEnabled = (listener: (enabled: boolean) => void): (() => void) => {
+  enabledListeners.add(listener);
+  return () => {
+    enabledListeners.delete(listener);
+  };
+};
+
 export const setRemoteToken = (token: string | null): string | null => {
+  const prevEnabled = isRemoteEnabled();
   const trimmed = typeof token === 'string' ? token.trim() : '';
   const next = trimmed.length > 0 ? trimmed : null;
   try {
@@ -131,6 +173,10 @@ export const setRemoteToken = (token: string | null): string | null => {
       // ignore listener errors
     }
   });
+  const nextEnabled = isRemoteEnabled();
+  if (nextEnabled !== prevEnabled) {
+    notifyEnabledListeners(nextEnabled);
+  }
   return next;
 };
 
@@ -184,6 +230,7 @@ export const claimRemotePairingCode = async (
       return { ok: false, message: 'Pairing failed. Please try again.' };
     }
     setRemoteToken(token);
+    setRemoteEnabled(true);
     dlog('REMOTE pairing ok');
     return { ok: true, message: 'Paired successfully.' };
   } catch {
@@ -209,6 +256,9 @@ export const bootstrapRemoteTokenFromHash = (
   if (tokenParam === null) return getRemoteToken();
 
   const saved = setRemoteToken(tokenParam);
+  if (saved) {
+    setRemoteEnabled(true);
+  }
   try {
     const cleanUrl = (win.location.pathname || '/') + (win.location.search || '');
     win.history?.replaceState?.(null, '', cleanUrl);
@@ -696,5 +746,101 @@ export const createRemoteControlClient = (options: RemoteControlClientOptions): 
     stop,
     pollNow,
     notifyStateChange,
+  };
+};
+
+export type RemoteControlManagerOptions = Omit<RemoteControlClientOptions, 'token'>;
+
+export interface RemoteControlManager {
+  start: () => void;
+  stop: () => void;
+  notifyStateChange: () => void;
+  isActive: () => boolean;
+}
+
+export const createRemoteControlManager = (options: RemoteControlManagerOptions): RemoteControlManager => {
+  let started = false;
+  let client: RemoteControlClient | null = null;
+  let activeToken: string | null = null;
+  let unsubToken: (() => void) | null = null;
+  let unsubEnabled: (() => void) | null = null;
+
+  const stopClient = () => {
+    if (client) {
+      const current = client;
+      client = null;
+      activeToken = null;
+      current.stop();
+    } else {
+      activeToken = null;
+      setRemoteStatus('inactive');
+    }
+  };
+
+  const sync = () => {
+    if (!started) {
+      stopClient();
+      return;
+    }
+
+    const enabled = isRemoteEnabled();
+    const token = getRemoteToken();
+
+    if (!enabled || !token) {
+      stopClient();
+      return;
+    }
+
+    if (client && activeToken === token && getRemoteStatus() !== 'unauthorized') {
+      return;
+    }
+
+    if (client) {
+      const prev = client;
+      client = null;
+      activeToken = null;
+      prev.stop();
+    }
+
+    activeToken = token;
+    client = createRemoteControlClient({
+      ...options,
+      token,
+    });
+    client.start();
+  };
+
+  const start = () => {
+    if (started) return;
+    started = true;
+    unsubToken = subscribeRemoteToken(() => sync());
+    unsubEnabled = subscribeRemoteEnabled(() => sync());
+    sync();
+  };
+
+  const stop = () => {
+    started = false;
+    if (unsubToken) {
+      unsubToken();
+      unsubToken = null;
+    }
+    if (unsubEnabled) {
+      unsubEnabled();
+      unsubEnabled = null;
+    }
+    stopClient();
+  };
+
+  const notifyStateChange = () => {
+    client?.notifyStateChange();
+  };
+
+  const isActive = () => Boolean(client);
+
+  return {
+    start,
+    stop,
+    notifyStateChange,
+    isActive,
   };
 };

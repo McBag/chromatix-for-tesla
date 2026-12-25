@@ -11,18 +11,22 @@ vi.mock('js/services/player', () => ({
 
 import {
   bootstrapRemoteTokenFromHash,
+  claimRemotePairingCode,
   createRemoteControlClient,
+  createRemoteControlManager,
   executeRemoteCommand,
   getPlayerStateSnapshot,
   getRemoteStatus,
   getRemoteToken,
+  isRemoteEnabled,
+  normalizePairingCode,
   pickBestSearchResult,
   REMOTE_CONTROL_PATH,
+  REMOTE_ENABLED_STORAGE_KEY,
   REMOTE_TOKEN_STORAGE_KEY,
   RemoteControlDeps,
+  setRemoteEnabled,
   setRemoteToken,
-  claimRemotePairingCode,
-  normalizePairingCode,
 } from './remoteControl';
 
 const makeMockDeps = (
@@ -456,5 +460,179 @@ describe('remoteControl pairing code claim', () => {
     const res = await claimRemotePairingCode('123456', fetchMock as any);
     expect(res.ok).toBe(false);
     expect(getRemoteToken()).toBeNull();
+  });
+});
+
+describe('remoteControl opt-in enabled state & lifecycle manager', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    dlogMock.mockReset();
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const makeOkFetch = () =>
+    vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, commands: [], latestId: 0, serverTime: 1000 }),
+    }));
+
+  test('defaults to disabled without a token and performs no polling', async () => {
+    expect(localStorage.getItem(REMOTE_ENABLED_STORAGE_KEY)).toBeNull();
+    expect(getRemoteToken()).toBeNull();
+    expect(isRemoteEnabled()).toBe(false);
+
+    const { deps } = makeMockDeps();
+    const fetchMock = makeOkFetch();
+    const manager = createRemoteControlManager({
+      deps,
+      pollIntervalMs: 1000,
+      fetchImpl: fetchMock as any,
+    });
+
+    manager.start();
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(manager.isActive()).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    manager.stop();
+  });
+
+  test('existing user with token in localStorage and no enabled flag stays active automatically', async () => {
+    localStorage.setItem(REMOTE_TOKEN_STORAGE_KEY, 'existing-tok');
+    expect(localStorage.getItem(REMOTE_ENABLED_STORAGE_KEY)).toBeNull();
+    expect(isRemoteEnabled()).toBe(true);
+
+    const { deps } = makeMockDeps();
+    const fetchMock = makeOkFetch();
+    const manager = createRemoteControlManager({
+      deps,
+      pollIntervalMs: 1000,
+      fetchImpl: fetchMock as any,
+    });
+
+    manager.start();
+    await vi.advanceTimersByTimeAsync(10);
+
+    expect(manager.isActive()).toBe(true);
+    expect(fetchMock).toHaveBeenCalled();
+    const [firstUrl, firstInit] = fetchMock.mock.calls[0] as any;
+    expect(firstUrl).toBe(`${REMOTE_CONTROL_PATH}?since=init`);
+    expect(firstInit.headers['X-Remote-Token']).toBe('existing-tok');
+
+    manager.stop();
+  });
+
+  test('toggling off stops polling without losing token, persists across restarts, and toggling on resumes polling', async () => {
+    localStorage.setItem(REMOTE_TOKEN_STORAGE_KEY, 'existing-tok');
+    const { deps } = makeMockDeps();
+    const fetchMock = makeOkFetch();
+    const manager = createRemoteControlManager({
+      deps,
+      pollIntervalMs: 1000,
+      fetchImpl: fetchMock as any,
+    });
+
+    manager.start();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(manager.isActive()).toBe(true);
+    expect(fetchMock).toHaveBeenCalled();
+
+    // Disable -> stops immediately while keeping stored token
+    setRemoteEnabled(false);
+    expect(isRemoteEnabled()).toBe(false);
+    expect(getRemoteToken()).toBe('existing-tok');
+    expect(getRemoteStatus()).toBe('inactive');
+    expect(manager.isActive()).toBe(false);
+
+    const callsAfterStop = fetchMock.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(fetchMock.mock.calls.length).toBe(callsAfterStop);
+    manager.stop();
+
+    // Explicit opt-out persists when a fresh manager starts
+    const freshFetchMock = makeOkFetch();
+    const freshManager = createRemoteControlManager({
+      deps,
+      pollIntervalMs: 1000,
+      fetchImpl: freshFetchMock as any,
+    });
+    freshManager.start();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(freshManager.isActive()).toBe(false);
+    expect(freshFetchMock).not.toHaveBeenCalled();
+
+    // Re-enable -> immediately resumes polling with preserved token
+    setRemoteEnabled(true);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(isRemoteEnabled()).toBe(true);
+    expect(freshManager.isActive()).toBe(true);
+    expect(freshFetchMock).toHaveBeenCalled();
+    const [url, init] = freshFetchMock.mock.calls[0] as any;
+    expect(url).toBe(`${REMOTE_CONTROL_PATH}?since=init`);
+    expect(init.headers['X-Remote-Token']).toBe('existing-tok');
+
+    freshManager.stop();
+  });
+
+  test('hash bootstrap (#remoteToken=...) automatically enables remote control even if previously disabled', async () => {
+    setRemoteEnabled(false);
+    expect(isRemoteEnabled()).toBe(false);
+
+    const { deps } = makeMockDeps();
+    const fetchMock = makeOkFetch();
+    const manager = createRemoteControlManager({
+      deps,
+      pollIntervalMs: 1000,
+      fetchImpl: fetchMock as any,
+    });
+    manager.start();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(manager.isActive()).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const replaceState = vi.fn();
+    const fakeWin = {
+      location: {
+        pathname: '/',
+        search: '',
+        hash: '#remoteToken=hash-tok-123',
+      },
+      history: { replaceState },
+    } as unknown as Window;
+
+    const saved = bootstrapRemoteTokenFromHash(fakeWin);
+    await vi.advanceTimersByTimeAsync(10);
+
+    expect(saved).toBe('hash-tok-123');
+    expect(getRemoteToken()).toBe('hash-tok-123');
+    expect(isRemoteEnabled()).toBe(true);
+    expect(replaceState).toHaveBeenCalledWith(null, '', '/');
+    expect(manager.isActive()).toBe(true);
+    expect(fetchMock).toHaveBeenCalled();
+    const [, init] = fetchMock.mock.calls[0] as any;
+    expect(init.headers['X-Remote-Token']).toBe('hash-tok-123');
+
+    manager.stop();
+  });
+
+  test('successful pairing enables remote control even when previously disabled', async () => {
+    setRemoteEnabled(false);
+    expect(isRemoteEnabled()).toBe(false);
+
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, token: 'paired-after-disable' }),
+    }));
+
+    const res = await claimRemotePairingCode('654321', fetchMock as any);
+    expect(res.ok).toBe(true);
+    expect(getRemoteToken()).toBe('paired-after-disable');
+    expect(isRemoteEnabled()).toBe(true);
   });
 });

@@ -14,7 +14,7 @@ This fork is maintained for the Tesla in-car browser (split pane, background tab
 
 ### Start page and in-car UI
 
-- The web app opens on the **login form** (`PageLogin`) instead of the upstream marketing page, so the first screen in the car is a login. The Electron desktop app still uses the shorter landing page with login buttons.
+- The app opens directly on the **login form** (`PageLogin`) instead of the upstream marketing page, so the first screen in the car is a login.
 - **Plex login without redirects or popups:** the login page shows only a short 4-character code (enter it on the phone at `plex.tv/link`; the app polls until it is authorised, ~15 min validity, "Neuen Code holen" button) and, below it, Plex e-mail/password with a 2FA code field when Plex asks for it. The old redirect to app.plex.tv is gone from this page; the Jellyfin login stays available via a small link.
 - **Staying logged in:** token, service, cached account and Plex client identifier are stored in localStorage plus cookie and IndexedDB copies and repaired on startup. Network errors, timeouts and 5xx while loading the account never log out (retry with backoff, cached account for offline starts); a 401/403 logs out only if a counter-check against plex.tv also fails. Debug lines start with `AUTH `.
 - Larger back/forward **nav arrows**: a 24×24 icon inside a 52×48 touch target.
@@ -66,14 +66,21 @@ Settings → Playback → **Gapless Playback & Pre-Buffering**:
 
 ### Remote control (optional)
 
-An opt-in, token-protected, bidirectional remote control lets another device or a script start albums/artists/tracks/playlists, pause, skip or seek, and read what is playing. It is **off by default** and does nothing unless you set it up.
+An opt-in, token-protected, bidirectional remote control lets another device or a script start albums/artists/tracks/playlists, pause, skip or seek, and read what is playing. It is **disabled by default** via an opt-in toggle under **Settings → Playback → Remote Control** and does nothing unless you enable and configure it. Browsers that already have a saved token stay enabled automatically unless you switch it off; switching it off stops polling immediately while keeping a stored token until you click **Clear Token**.
+
+- **No AI bot or external service needed:** plain `curl` against your own endpoint is enough both to create a 6-digit pairing code and to send playback commands:
+
+  ```bash
+  curl -X POST https://your-domain.example/chromatix-remote.php -H "Authorization: Bearer YOUR_TOKEN" -H "Content-Type: application/json" -d '{"type":"create_pairing"}'
+  curl -X POST https://your-domain.example/chromatix-remote.php -H "Authorization: Bearer YOUR_TOKEN" -H "Content-Type: application/json" -d '{"type":"command","command":"playAlbum","query":"Dark Side of the Moon"}'
+  ```
 
 - **Server endpoint:** [`server/chromatix-remote.php`](server/chromatix-remote.php) is a generic PHP template. Put it in your web root and store a long random token (e.g. 256-bit) **outside** the web root in `chromatix-remote-secret.txt` (next to the web root, `chmod 600`) or in the `CHROMATIX_REMOTE_TOKEN` environment variable. Without a configured token the endpoint answers `503`; without a valid token every request gets `401`.
 - **Commands:** `play`, `pause`, `toggle`, `next`, `prev`, `seek`, `shuffle`, `playAlbum`, `playArtist`, `playTrack`, `playPlaylist`. Queued commands expire after 5 minutes. The browser polls about every 2.5 s and reports its playback state (track, artist, album, position, playing/paused) back.
-- **Enabling it in the browser** (Settings → Playback → **Remote Control**):
-  - **Pair with a 6-digit code:** create a one-time code with the token (`POST` `{"type":"create_pairing"}`). The code is valid for 5 minutes, can be used once, and is deleted after 5 wrong attempts; only its hash is stored on the server. Enter it under _Pair with a 6-digit code_ and tap **Pair**, so you don't have to type the long token on the Tesla screen.
-  - Or enter the token manually, or open the app once with `#remoteToken=<token>` (the fragment is stored locally and removed from the address bar).
-  - The token is stored only in that browser's `localStorage`; **Clear Token** turns remote control off again.
+- **Enabling it in the browser** (Settings → Playback → **Remote Control** → **Enable Remote Control**):
+  - **Pair with a 6-digit code:** create a one-time code with the token (`POST` `{"type":"create_pairing"}`, see example above). The code is valid for 5 minutes, can be used once, and is deleted after 5 wrong attempts; only its hash is stored on the server. Enter it under _Pair with a 6-digit code_ and tap **Pair**, so you don't have to type the long token on the Tesla screen.
+  - Or enter the token manually, or open the app once with `#remoteToken=<token>` (the fragment is stored locally, enables Remote Control automatically, and is removed from the address bar).
+  - The token is stored only in that browser's `localStorage`; **Clear Token** removes it and turns remote control off again.
 - The repository contains no server address, hostname or token.
 - Known limit: the browser has to be running JavaScript to pick up commands. If the car browser has frozen or discarded a background tab, queued commands are picked up when the tab is active again (within their 5-minute lifetime).
 

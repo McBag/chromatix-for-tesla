@@ -1,19 +1,16 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef } from 'react';
 import { useSelector } from 'react-redux';
 
 import * as bridge from 'js/services/bridge';
 import {
   bootstrapRemoteTokenFromHash,
-  createRemoteControlClient,
-  getRemoteToken,
-  RemoteControlClient,
-  subscribeRemoteToken,
+  createRemoteControlManager,
+  RemoteControlManager,
 } from 'js/services/remoteControl';
 import store from 'js/store/store';
 
 const useRemoteControl = (): null => {
-  const [token, setToken] = useState<string | null>(() => bootstrapRemoteTokenFromHash() || getRemoteToken());
-  const clientRef = useRef<RemoteControlClient | null>(null);
+  const managerRef = useRef<RemoteControlManager | null>(null);
 
   // Subscribe to compact playback state changes to report state back to server
   const playerPlaying = useSelector(({ playerModel }: any) => playerModel.playerPlaying);
@@ -26,22 +23,9 @@ const useRemoteControl = (): null => {
   const playingAlbumId = useSelector(({ sessionModel }: any) => sessionModel.playingAlbumId);
 
   useEffect(() => {
-    return subscribeRemoteToken((nextToken) => {
-      setToken(nextToken);
-    });
-  }, []);
+    bootstrapRemoteTokenFromHash();
 
-  useEffect(() => {
-    if (!token) {
-      if (clientRef.current) {
-        clientRef.current.stop();
-        clientRef.current = null;
-      }
-      return;
-    }
-
-    const client = createRemoteControlClient({
-      token,
+    const manager = createRemoteControlManager({
       deps: {
         getState: () => store.getState(),
         dispatch: store.dispatch,
@@ -49,19 +33,19 @@ const useRemoteControl = (): null => {
         getAlbumTracks: (libraryId: string, albumId: string) => bridge.getAlbumTracks(libraryId, albumId),
       },
     });
-    clientRef.current = client;
-    client.start();
+    managerRef.current = manager;
+    manager.start();
 
     return () => {
-      client.stop();
-      if (clientRef.current === client) {
-        clientRef.current = null;
+      manager.stop();
+      if (managerRef.current === manager) {
+        managerRef.current = null;
       }
     };
-  }, [token]);
+  }, []);
 
   useEffect(() => {
-    clientRef.current?.notifyStateChange();
+    managerRef.current?.notifyStateChange();
   }, [
     playerPlaying,
     playerLoading,

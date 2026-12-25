@@ -5,17 +5,20 @@
 import { useEffect, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
-import { Button, FormInput } from 'js/components';
+import { Button, FormInput, Icon } from 'js/components';
 import SettingsList from 'js/components/SettingsList/SettingsList';
 import listStyle from 'js/components/SettingsList/SettingsList.module.scss';
 import {
+  claimRemotePairingCode,
   getRemoteStatus,
   getRemoteToken,
+  isRemoteEnabled,
+  normalizePairingCode,
+  setRemoteEnabled,
   setRemoteToken,
+  subscribeRemoteEnabled,
   subscribeRemoteStatus,
   subscribeRemoteToken,
-  claimRemotePairingCode,
-  normalizePairingCode,
 } from 'js/services/remoteControl';
 import { normalizePrebufferTrackCount } from 'js/services/trackPrebuffer';
 
@@ -178,6 +181,7 @@ const PrebufferAndGaplessSettings = () => {
 //
 
 const RemoteControlSettings = () => {
+  const [enabled, setEnabled] = useState(() => isRemoteEnabled());
   const [storedToken, setStoredToken] = useState(() => getRemoteToken());
   const [inputValue, setInputValue] = useState('');
   const [status, setStatus] = useState(() => getRemoteStatus());
@@ -186,9 +190,11 @@ const RemoteControlSettings = () => {
   const [pairingMessage, setPairingMessage] = useState('');
 
   useEffect(() => {
+    const unsubEnabled = subscribeRemoteEnabled((nextEnabled) => setEnabled(nextEnabled));
     const unsubToken = subscribeRemoteToken((nextToken) => setStoredToken(nextToken));
     const unsubStatus = subscribeRemoteStatus((nextStatus) => setStatus(nextStatus));
     return () => {
+      unsubEnabled();
       unsubToken();
       unsubStatus();
     };
@@ -196,9 +202,14 @@ const RemoteControlSettings = () => {
 
   const statusText = !storedToken ? 'Inactive' : status === 'unauthorized' ? 'Unauthorized (check token)' : 'Active';
 
+  const handleToggle = () => {
+    setRemoteEnabled(!enabled);
+  };
+
   const handleSave = () => {
     const saved = setRemoteToken(inputValue);
     if (saved) {
+      setRemoteEnabled(true);
       setInputValue('');
     }
   };
@@ -206,6 +217,7 @@ const RemoteControlSettings = () => {
   const handleClear = () => {
     setRemoteToken(null);
     setInputValue('');
+    setPairingMessage('');
   };
 
   const pairingReady = normalizePairingCode(pairingCode).length === 6;
@@ -225,72 +237,85 @@ const RemoteControlSettings = () => {
   return (
     <div className="settingsGroup">
       <div className={listStyle.title}>Remote Control</div>
-      <div className={listStyle.topDescription}>
-        Optional token-protected remote control for this browser session. Off by default unless a token is configured
-        here or via a <code>#remoteToken=…</code> URL fragment.
-      </div>
       <div className={listStyle.list}>
-        <div className={listStyle.listEntry}>
-          <div className={listStyle.label}>Status: {statusText}</div>
-          <div className={listStyle.description}>
-            {storedToken ? 'A remote control token is stored in this browser.' : 'No remote control token stored.'}
-          </div>
-          <div className={listStyle.label} style={{ marginTop: 12 }}>
-            Pair with a 6-digit code
-          </div>
-          <div className={listStyle.description}>
-            Generate a one-time code with the remote control token, then enter it here. The code expires after a few
-            minutes and can only be used once.
-          </div>
-          <div className={listStyle.field} style={{ maxWidth: 220 }}>
-            <FormInput
-              id="setting-remoteControlPairingCode"
-              type="text"
-              inputMode="numeric"
-              maxLength={7}
-              autoComplete="one-time-code"
-              value={pairingCode}
-              placeholder="6-digit code"
-              onChange={(value) => {
-                setPairingCode(value);
-                if (pairingMessage) setPairingMessage('');
-              }}
-            />
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 10 }}>
-            <Button size="small" disabled={!pairingReady || pairingBusy} onClick={handlePair}>
-              Pair
-            </Button>
-            {pairingMessage && (
-              <span className={listStyle.description} role="status" aria-live="polite">
-                {pairingMessage}
-              </span>
-            )}
-          </div>
-          <div className={listStyle.label} style={{ marginTop: 16 }}>
-            Or enter the remote control token manually
-          </div>
-          <div className={listStyle.field} style={{ maxWidth: 420 }}>
-            <FormInput
-              id="setting-remoteControlToken"
-              type="password"
-              value={inputValue}
-              placeholder={storedToken ? 'Enter new token to replace' : 'Enter remote control token'}
-              autoComplete="off"
-              onChange={(value) => setInputValue(value)}
-            />
-          </div>
-          <div style={{ display: 'flex', gap: 10, marginTop: 10 }}>
-            <Button size="small" disabled={!inputValue.trim()} onClick={handleSave}>
-              Save Token
-            </Button>
-            {storedToken && (
-              <Button size="small" color="secondary" onClick={handleClear}>
-                Clear Token
-              </Button>
-            )}
-          </div>
+        <div className={listStyle.listEntry} data-focus-outline>
+          <label className={listStyle.checkboxLabel}>
+            <input id="setting-remoteControlEnabled" type="checkbox" checked={enabled} onChange={handleToggle} />
+            <span aria-hidden="true" className={listStyle.checkboxIndicator}>
+              {enabled && <Icon icon="CheckIcon" cover stroke strokeWidth={2} />}
+            </span>
+            <div>
+              <div className={listStyle.label}>Enable Remote Control</div>
+              <div className={listStyle.description}>
+                Optional — requires your own server endpoint (<code>server/chromatix-remote.php</code>). Stays
+                completely inactive when disabled.
+              </div>
+            </div>
+          </label>
         </div>
+        {enabled && (
+          <div className={listStyle.listEntry}>
+            <div className={listStyle.label}>Status: {statusText}</div>
+            <div className={listStyle.description}>
+              {storedToken ? 'A remote control token is stored in this browser.' : 'No remote control token stored.'}
+            </div>
+            <div className={listStyle.label} style={{ marginTop: 12 }}>
+              Pair with a 6-digit code
+            </div>
+            <div className={listStyle.description}>
+              Generate a one-time code with the remote control token, then enter it here. The code expires after a few
+              minutes and can only be used once.
+            </div>
+            <div className={listStyle.field} style={{ maxWidth: 220 }}>
+              <FormInput
+                id="setting-remoteControlPairingCode"
+                type="text"
+                inputMode="numeric"
+                maxLength={7}
+                autoComplete="one-time-code"
+                value={pairingCode}
+                placeholder="6-digit code"
+                onChange={(value) => {
+                  setPairingCode(value);
+                  if (pairingMessage) setPairingMessage('');
+                }}
+              />
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 10 }}>
+              <Button size="small" disabled={!pairingReady || pairingBusy} onClick={handlePair}>
+                Pair
+              </Button>
+              {pairingMessage && (
+                <span className={listStyle.description} role="status" aria-live="polite">
+                  {pairingMessage}
+                </span>
+              )}
+            </div>
+            <div className={listStyle.label} style={{ marginTop: 16 }}>
+              Or enter the remote control token manually
+            </div>
+            <div className={listStyle.field} style={{ maxWidth: 420 }}>
+              <FormInput
+                id="setting-remoteControlToken"
+                type="password"
+                value={inputValue}
+                placeholder={storedToken ? 'Enter new token to replace' : 'Enter remote control token'}
+                autoComplete="off"
+                onChange={(value) => setInputValue(value)}
+              />
+            </div>
+            <div style={{ display: 'flex', gap: 10, marginTop: 10 }}>
+              <Button size="small" disabled={!inputValue.trim()} onClick={handleSave}>
+                Save Token
+              </Button>
+              {storedToken && (
+                <Button size="small" color="secondary" onClick={handleClear}>
+                  Clear Token
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
