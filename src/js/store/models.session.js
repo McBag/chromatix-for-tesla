@@ -526,6 +526,7 @@ const reducers = {
 
   setPlayingTrackProgress(rootState, payload) {
     // console.log('%c--- setPlayingTrackProgress ---', 'color:#439c08');
+    if (rootState.playingTrackProgress === payload) return rootState;
     return {
       ...rootState,
       playingTrackProgress: payload,

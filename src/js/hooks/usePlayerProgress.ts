@@ -7,8 +7,12 @@ import { useDispatch, useSelector } from 'react-redux';
 import * as playerX from 'js/services/player';
 
 // ======================================================================
-// TYPES
+// CONSTANTS & TYPES
 // ======================================================================
+
+const VISIBLE_POLL_MS = 1_000;
+const HIDDEN_POLL_MS = 5_000;
+const STORE_PROGRESS_INTERVAL_MS = 30_000;
 
 interface UsePlayerProgressOptions {
   updateStore?: boolean;
@@ -28,20 +32,26 @@ interface UsePlayerProgressReturn {
 // HOOK
 // ======================================================================
 
+/**
+ * Tracks live playback progress for the scrubber UI and reports periodic 30-second
+ * timeline updates to the store/server without polling while paused or re-rendering while hidden.
+ */
 const usePlayerProgress = (options: UsePlayerProgressOptions = {}): UsePlayerProgressReturn => {
   const { updateStore = true } = options;
 
   const dispatch = useDispatch();
 
-  const counterRef = useRef(0);
+  const lastStoreProgressAtRef = useRef(Date.now());
   const didMountRef = useRef(false);
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const mouseDownRef = useRef(false);
 
   const playerInited = useSelector(({ playerModel }: any) => playerModel.playerInited);
+  const playerPlaying = useSelector(({ playerModel }: any) => playerModel.playerPlaying);
   const playerInteractionCount = useSelector(({ playerModel }: any) => playerModel.playerInteractionCount);
 
   const playingTrackIndex = useSelector(({ sessionModel }: any) => sessionModel.playingTrackIndex);
+  const storedTrackProgress = useSelector(({ sessionModel }: any) => sessionModel.playingTrackProgress || 0);
   const realIndex = useSelector(
     ({ sessionModel }: any) => sessionModel.playingTrackKeys?.[sessionModel.playingTrackIndex]
   );
@@ -62,13 +72,14 @@ const usePlayerProgress = (options: UsePlayerProgressOptions = {}): UsePlayerPro
   const trackProgressCurrent = trackProgress / 1000;
   const trackProgressMax = trackDuration ? trackDuration / 1000 : 0;
 
-  // Handle progress change
+  // Handle progress change (only update local slider while dragging; commit on mouse/touch up)
   const handleProgressChange = useCallback(
     (value: number) => {
       const ms = value * 1000;
       latestProgressRef.current = ms;
       setTrackProgress(ms);
-      if (updateStore) {
+      if (updateStore && !mouseDownRef.current) {
+        lastStoreProgressAtRef.current = Date.now();
         dispatch.playerModel.playerProgress(ms);
       }
     },
@@ -89,6 +100,7 @@ const usePlayerProgress = (options: UsePlayerProgressOptions = {}): UsePlayerPro
       setTrackProgress(ms);
       playerX.setProgress(ms);
       if (updateStore) {
+        lastStoreProgressAtRef.current = Date.now();
         dispatch.playerModel.playerProgress(ms);
       }
     },
@@ -97,62 +109,78 @@ const usePlayerProgress = (options: UsePlayerProgressOptions = {}): UsePlayerPro
 
   // Handle track progress updates
   const updateTrackProgress = useCallback(() => {
-    if (!mouseDownRef.current) {
-      const newTrackProgress = Math.round(playerX.getCurrentProgress()) * 1000;
-      setTrackProgress(newTrackProgress);
+    if (mouseDownRef.current) return;
+    const newTrackProgress = Math.round(playerX.getCurrentProgress()) * 1000;
 
-      if (updateStore) {
-        // Only update redux every 30 seconds to avoid triggering store persistence
-        counterRef.current += 1;
-        if (counterRef.current === 30) {
-          dispatch.playerModel.playerProgress(newTrackProgress);
-          counterRef.current = 0;
-        }
+    // Skip scrubber React re-renders while the tab is hidden (no visible UI).
+    if (!document.hidden) {
+      setTrackProgress((prev) => (prev === newTrackProgress ? prev : newTrackProgress));
+    }
+
+    if (updateStore) {
+      // Wall-clock 30s cadence regardless of visible/hidden poll rate.
+      const now = Date.now();
+      if (now - lastStoreProgressAtRef.current >= STORE_PROGRESS_INTERVAL_MS) {
+        lastStoreProgressAtRef.current = now;
+        dispatch.playerModel.playerProgress(newTrackProgress);
       }
     }
   }, [dispatch, updateStore]);
 
-  // Whilst track is playing, update track progress (faster when tab is hidden)
+  // Poll only while actively playing (1s visible for UI, 5s hidden for 30s server timeline updates)
   useEffect(() => {
-    if (playerInited) {
+    if (!playerInited || !playerPlaying) {
+      if (intervalRef.current) {
+        clearInterval(intervalRef.current);
+        intervalRef.current = null;
+      }
+      return undefined;
+    }
+
+    const startInterval = () => {
       if (intervalRef.current) {
         clearInterval(intervalRef.current);
       }
+      const intervalMs = document.hidden ? HIDDEN_POLL_MS : VISIBLE_POLL_MS;
+      intervalRef.current = setInterval(updateTrackProgress, intervalMs);
+    };
 
-      const getIntervalMs = () => {
-        if (document.hidden) return 250;
-        return 1000;
-      };
+    lastStoreProgressAtRef.current = Date.now();
+    startInterval();
 
-      intervalRef.current = setInterval(updateTrackProgress, getIntervalMs());
+    const handleVisibility = () => {
+      if (!document.hidden && !mouseDownRef.current) {
+        const liveMs = Math.round(playerX.getCurrentProgress()) * 1000;
+        setTrackProgress((prev) => (prev === liveMs ? prev : liveMs));
+      }
+      startInterval();
+    };
 
-      const handleVisibility = () => {
-        if (!playerInited || !intervalRef.current) return;
-        clearInterval(intervalRef.current);
-        intervalRef.current = setInterval(updateTrackProgress, getIntervalMs());
-      };
+    document.addEventListener('visibilitychange', handleVisibility);
 
-      document.addEventListener('visibilitychange', handleVisibility);
-
-      return () => {
-        document.removeEventListener('visibilitychange', handleVisibility);
-        if (intervalRef.current) {
-          clearInterval(intervalRef.current);
-        }
-      };
-    }
     return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
       if (intervalRef.current) {
         clearInterval(intervalRef.current);
+        intervalRef.current = null;
       }
     };
-  }, [playerInited, playingTrackIndex, updateTrackProgress]);
+  }, [playerInited, playerPlaying, playingTrackIndex, updateTrackProgress]);
+
+  // Keep scrubber synced with pause/seek position updates when paused
+  useEffect(() => {
+    if (!playerPlaying && !mouseDownRef.current) {
+      const liveMs = Math.round(playerX.getCurrentProgress()) * 1000;
+      const synced = liveMs > 0 ? liveMs : Math.round(storedTrackProgress / 1000) * 1000;
+      setTrackProgress((prev) => (prev === synced ? prev : synced));
+    }
+  }, [playerPlaying, storedTrackProgress]);
 
   // If a new track is selected, sync progress from the player (0 for new tracks,
   // saved position when restoring a paused track after reload/tab discard).
   useEffect(() => {
     if (didMountRef.current) {
-      counterRef.current = 0;
+      lastStoreProgressAtRef.current = Date.now();
       const restoredMs = Math.round(playerX.getCurrentProgress()) * 1000;
       setTrackProgress(restoredMs > 0 ? restoredMs : 0);
     } else {

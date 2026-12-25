@@ -928,4 +928,117 @@ describe('Player Service', () => {
       expect(pauseLock.getPauseSource()).toBe('external');
     });
   });
+
+  // ======================================================================
+  // MICRO-STUTTER PREVENTION (AUDIO BUFFER, SILENT LOOP, PLAY DEDUPE)
+  // ======================================================================
+
+  describe('Micro-stutter prevention', () => {
+    test('builds a 60s 48kHz seamless zero-crossing near-silent WAV (240x fewer loop wraps than 0.25s)', () => {
+      const buffer = player.buildNearSilentLoopWavBuffer();
+      const view = new DataView(buffer);
+
+      const expectedSamples = player.SILENT_LOOP_SAMPLE_RATE * player.SILENT_LOOP_DURATION_SEC;
+      const expectedDataSize = expectedSamples * 2;
+
+      expect(player.SILENT_LOOP_SAMPLE_RATE).toBe(48000);
+      expect(player.SILENT_LOOP_DURATION_SEC).toBe(60);
+      expect(buffer.byteLength).toBe(44 + expectedDataSize);
+      // Sample rate & PCM metadata in WAV header
+      expect(view.getUint16(20, true)).toBe(1); // PCM
+      expect(view.getUint16(22, true)).toBe(1); // mono
+      expect(view.getUint32(24, true)).toBe(48000);
+      expect(view.getUint32(40, true)).toBe(expectedDataSize);
+
+      // Seamless zero-crossing at start and end of 60s loop, with non-zero quiet sine peak
+      expect(view.getInt16(44, true)).toBe(0);
+      expect(view.getInt16(44 + 600 * 2, true)).toBe(8);
+      expect(Math.abs(view.getInt16(44 + (expectedSamples - 1) * 2, true))).toBeLessThanOrEqual(1);
+    });
+
+    test('creates keep-alive AudioContext with latencyHint="playback" and keeps AudioParam timeline bounded', () => {
+      const ctxOptions: Array<AudioContextOptions | undefined> = [];
+      const cancelScheduledValues = vi.fn();
+      const setValueAtTime = vi.fn();
+      const linearRampToValueAtTime = vi.fn();
+
+      const FakeAudioContext = function FakeAudioContext(options?: AudioContextOptions) {
+        ctxOptions.push(options);
+        return {
+          state: 'running',
+          currentTime: 5,
+          destination: {},
+          createOscillator() {
+            return {
+              frequency: { value: 0 },
+              type: 'sine',
+              connect() {},
+              start() {},
+              stop() {},
+              disconnect() {},
+            };
+          },
+          createGain() {
+            return {
+              gain: { value: 0, cancelScheduledValues, setValueAtTime, linearRampToValueAtTime },
+              connect() {},
+              disconnect() {},
+            };
+          },
+          resume: () => Promise.resolve(),
+          close: () => Promise.resolve(),
+          addEventListener() {},
+          removeEventListener() {},
+        };
+      };
+      (window as unknown as { AudioContext: unknown }).AudioContext = FakeAudioContext;
+
+      const baseNow = 100_000;
+      const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(baseNow);
+      try {
+        defaultInit();
+        player.loadTrack('http://example.com/track1.flac', 0, true, 200000);
+        expect(ctxOptions[0]).toEqual({ latencyHint: 'playback' });
+
+        // First nudge runs after creation, then repeated calls inside 30s must NOT spam automation ramps
+        nowSpy.mockReturnValue(baseNow + 2_000);
+        player.ensureAudioKeepAlive();
+        const firstRampCount = setValueAtTime.mock.calls.length;
+        expect(firstRampCount).toBe(1);
+        expect(cancelScheduledValues).toHaveBeenCalledWith(0);
+
+        nowSpy.mockReturnValue(baseNow + 10_000);
+        player.ensureAudioKeepAlive();
+        nowSpy.mockReturnValue(baseNow + 25_000);
+        player.ensureAudioKeepAlive();
+        expect(setValueAtTime.mock.calls.length).toBe(firstRampCount);
+
+        // Once 30s elapse, one clean nudge runs after clearing old timeline events
+        nowSpy.mockReturnValue(baseNow + 33_000);
+        player.ensureAudioKeepAlive();
+        expect(setValueAtTime.mock.calls.length).toBe(firstRampCount + 1);
+        expect(cancelScheduledValues).toHaveBeenCalledTimes(2);
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    test('loadTrack followed immediately by nudgeActivePlayback does not issue duplicate play() calls', async () => {
+      defaultInit();
+      const el = elementA();
+      el.readyState = 0;
+      const playSpy = vi.spyOn(el, 'play');
+
+      player.loadTrack('http://example.com/track1.flac', 0, true, 200000);
+      player.nudgeActivePlayback();
+      player.nudgeActivePlayback();
+
+      // Element becomes ready -> single play() call, not 2 or 3 stacked listeners
+      el.readyState = 4;
+      el.mockTriggerEvent('canplay');
+      await Promise.resolve();
+
+      expect(playSpy).toHaveBeenCalledTimes(1);
+    });
+  });
 });

@@ -124,13 +124,23 @@ export const isGaplessSupported = (): boolean => {
   return typeof Ctor === 'function';
 };
 
+const createPlaybackAudioContext = (Ctor: typeof AudioContext): AudioContext => {
+  try {
+    // Request a large playback hardware audio buffer (~50-100ms instead of 'interactive' ~3-6ms)
+    // so CPU/GC/IPC spikes on embedded Chromium (Tesla MCU) cannot cause audio FIFO underruns.
+    return new Ctor({ latencyHint: 'playback' });
+  } catch {
+    return new Ctor();
+  }
+};
+
 const ensureContext = (): AudioContext | null => {
   if (!isGaplessSupported()) return null;
   const Ctor = getAudioContextCtor();
   if (!Ctor) return null;
 
   if (!ctx || ctx.state === 'closed') {
-    const instance = new Ctor();
+    const instance = createPlaybackAudioContext(Ctor);
     if (typeof instance.decodeAudioData !== 'function' || typeof instance.createBufferSource !== 'function') {
       try {
         void instance.close?.();
@@ -623,6 +633,20 @@ export const hasDecodedNextFor = (remoteSrc: string | null): boolean => {
   const canonical = getCanonicalSrc(remoteSrc);
   if (!canonical) return false;
   return Boolean(decodedNext && decodedNext.remoteSrc === canonical);
+};
+
+/** True if Track +1 is already scheduled sample-accurately on the Web Audio clock. */
+export const hasScheduledNextFor = (remoteSrc: string | null): boolean => {
+  const canonical = getCanonicalSrc(remoteSrc);
+  if (!canonical) return false;
+  return Boolean(scheduledNext && scheduledNext.remoteSrc === canonical);
+};
+
+/** True while Track +1 is already being decoded in the background. */
+export const isGaplessDecodeInFlightFor = (remoteSrc: string | null): boolean => {
+  const canonical = getCanonicalSrc(remoteSrc);
+  if (!canonical) return false;
+  return decodeInFlightSrc === canonical;
 };
 
 /**

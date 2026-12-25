@@ -13,6 +13,7 @@ import {
   isPrebufferedBlobUrl,
   normalizePrebufferTrackCount,
   pinCurrentTrack,
+  PREBUFFER_BLOB_BATCH_BYTES,
   PREBUFFER_BUDGET_BYTES_EXTENDED,
   PREBUFFER_BUDGET_BYTES_STANDARD,
   isPrebufferYielded,
@@ -386,5 +387,38 @@ describe('Testing "trackPrebuffer" multi-track FLAC pre-buffer manager', () => {
     setPrebufferYielded(true, 'progress', { now: baseNow + 100 });
     expect(isPrebufferYielded()).toBe(true);
     expect(signal.aborted).toBe(true);
+  });
+
+  test('Compacts streamed chunks into 2 MB Blob batches without corrupting payload bytes', async () => {
+    const chunkA = new Uint8Array(PREBUFFER_BLOB_BATCH_BYTES);
+    chunkA[0] = 0x66; // 'f'
+    chunkA[chunkA.length - 1] = 0x4c; // 'L'
+    const chunkB = new Uint8Array(1024);
+    chunkB[0] = 0x61; // 'a'
+    chunkB[chunkB.length - 1] = 0x43; // 'C'
+
+    fetchSpy.mockResolvedValue(
+      makeStreamResponse([chunkA, chunkB], {
+        contentLength: chunkA.byteLength + chunkB.byteLength,
+        contentType: 'audio/flac',
+      })
+    );
+
+    setQueueWindow({
+      currentSrc: 'https://music.example.invalid/t1.flac',
+      upcomingSrcs: ['https://music.example.invalid/large.flac'],
+    });
+    // Allow cooperative macrotask yield (if the 2 MB batch exceeded 12ms) to finish
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    await flushMicrotasks(25);
+
+    const entry = getPrebufferEntry('https://music.example.invalid/large.flac');
+    expect(entry).not.toBeNull();
+    expect(entry!.bytes).toBe(chunkA.byteLength + chunkB.byteLength);
+    const bytes = new Uint8Array(await entry!.blob.arrayBuffer());
+    expect(bytes[0]).toBe(0x66);
+    expect(bytes[chunkA.byteLength - 1]).toBe(0x4c);
+    expect(bytes[chunkA.byteLength]).toBe(0x61);
+    expect(bytes[bytes.length - 1]).toBe(0x43);
   });
 });

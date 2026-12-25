@@ -3,7 +3,7 @@ import { useSelector } from 'react-redux';
 
 import * as playerX from 'js/services/player';
 
-const hiddenPollMs = 250;
+const hiddenPollMs = 1000;
 const visiblePollMs = 3000;
 
 const useTeslaOptimization = (): null => {

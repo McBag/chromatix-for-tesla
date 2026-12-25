@@ -6,9 +6,11 @@ import {
   getGaplessDurationSec,
   getGaplessSnapshot,
   hasDecodedNextFor,
+  hasScheduledNextFor,
   initGapless,
   isGaplessActive,
   isGaplessAlreadyPlayingSrc,
+  isGaplessDecodeInFlightFor,
   isGaplessPlaying,
   loadGaplessEntry,
   MAX_GAPLESS_BLOB_BYTES,
@@ -59,10 +61,14 @@ describe('Testing "player.gapless" Web Audio gapless engine', () => {
   let fakeNowSec = 0;
   let fakeState: AudioContextState = 'running';
   let createdSources: FakeSource[] = [];
+  let createdCtxOptions: Array<AudioContextOptions | undefined> = [];
   let gainValues: number[] = [];
   let decodeShouldFail = false;
 
   class FakeAudioContext {
+    constructor(options?: AudioContextOptions) {
+      createdCtxOptions.push(options);
+    }
     get currentTime() {
       return fakeNowSec;
     }
@@ -129,6 +135,7 @@ describe('Testing "player.gapless" Web Audio gapless engine', () => {
     fakeNowSec = 10.0;
     fakeState = 'running';
     createdSources = [];
+    createdCtxOptions = [];
     gainValues = [];
     decodeShouldFail = false;
     vi.stubGlobal('AudioContext', FakeAudioContext);
@@ -271,5 +278,46 @@ describe('Testing "player.gapless" Web Audio gapless engine', () => {
     decodeShouldFail = false;
     setGaplessEnabled(false);
     expect(canUseGaplessForEntry(normalEntry)).toBe(false);
+  });
+
+  test('Creates AudioContext with latencyHint="playback" and exposes scheduled/in-flight guards', async () => {
+    initGapless({ onTrackPromoted: vi.fn(), onTrackEnded: vi.fn(), onError: vi.fn() });
+
+    const entry1 = makeEntry('https://music.example.invalid/t1.flac', 4096, 4.0);
+    const entry2 = makeEntry('https://music.example.invalid/t2.flac', 4096, 5.0);
+
+    await loadGaplessEntry(entry1, { play: true });
+    expect(createdCtxOptions[0]).toEqual({ latencyHint: 'playback' });
+
+    setGaplessNextRemoteSrc(entry2.remoteSrc);
+    expect(hasScheduledNextFor(entry2.remoteSrc)).toBe(false);
+    expect(isGaplessDecodeInFlightFor(entry2.remoteSrc)).toBe(false);
+
+    const decodePromise = prepareGaplessNextEntry(entry2);
+    expect(isGaplessDecodeInFlightFor(entry2.remoteSrc)).toBe(true);
+    await decodePromise;
+
+    expect(isGaplessDecodeInFlightFor(entry2.remoteSrc)).toBe(false);
+    expect(hasScheduledNextFor(entry2.remoteSrc)).toBe(true);
+  });
+
+  test('Falls back cleanly to default AudioContext constructor if options object throws', async () => {
+    let calls = 0;
+    class StrictAudioContext extends FakeAudioContext {
+      constructor(options?: AudioContextOptions) {
+        calls += 1;
+        if (options !== undefined) {
+          throw new TypeError('options unsupported');
+        }
+        super(options);
+      }
+    }
+    vi.stubGlobal('AudioContext', StrictAudioContext);
+    resetGaplessForTest();
+    initGapless({ onTrackPromoted: vi.fn(), onTrackEnded: vi.fn(), onError: vi.fn() });
+
+    const entry = makeEntry('https://music.example.invalid/t1.flac', 4096, 3.0);
+    expect(await loadGaplessEntry(entry, { play: true })).toBe(true);
+    expect(calls).toBe(2);
   });
 });

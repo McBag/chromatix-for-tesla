@@ -30,6 +30,14 @@ export const PREBUFFER_BUDGET_BYTES_EXTENDED = 200 * 1024 * 1024;
 const FAILURE_BACKOFF_MS = 15_000;
 /** Minimum hold time between yield state flips to prevent abortInFlight ping-pong on fluctuating networks. */
 export const PREBUFFER_YIELD_MIN_HOLD_MS = 4_000;
+/**
+ * Compact streamed Uint8Array chunks into an off-heap Blob every 2 MB so V8's external
+ * ArrayBuffer memory stays bounded instead of spiking to 40-60 MB and triggering GC pauses.
+ */
+export const PREBUFFER_BLOB_BATCH_BYTES = 2 * 1024 * 1024;
+/** Yield to the event loop at batch boundaries if a burst drained chunks for >= 12 ms continuously. */
+const PREBUFFER_STREAM_YIELD_MS = 12;
+const MAX_NORMALIZED_URL_CACHE = 64;
 
 export interface PrebufferEntry {
   remoteSrc: string;
@@ -76,16 +84,31 @@ export const getBudgetBytesForTrackCount = (count: number): number =>
 
 const fmtMB = (bytes: number): string => (bytes / (1024 * 1024)).toFixed(1);
 
+const normalizedUrlCache = new Map<string, string>();
+
 const normalizeUrl = (src: string | null | undefined): string | null => {
   if (!src || typeof src !== 'string') return null;
   const trimmed = src.trim();
   if (!trimmed) return null;
+  const isAbsolute = /^(?:https?|blob|data):/i.test(trimmed);
+  if (isAbsolute) {
+    const cached = normalizedUrlCache.get(trimmed);
+    if (cached !== undefined) return cached;
+  }
+  let normalized: string;
   try {
     const base = typeof location !== 'undefined' ? location.href : 'http://localhost/';
-    return new URL(trimmed, base).href;
+    normalized = new URL(trimmed, base).href;
   } catch {
-    return trimmed;
+    normalized = trimmed;
   }
+  if (isAbsolute) {
+    if (normalizedUrlCache.size >= MAX_NORMALIZED_URL_CACHE) {
+      normalizedUrlCache.clear();
+    }
+    normalizedUrlCache.set(trimmed, normalized);
+  }
+  return normalized;
 };
 
 const isFetchableAudioUrl = (src: string): boolean => {
@@ -288,8 +311,12 @@ const fetchTrackWithinBudget = async (
   }
 
   // Stream chunks when ReadableStream is available so chunked responses cannot blow the budget.
-  const chunks: BlobPart[] = [];
+  // Compact every 2 MB of Uint8Arrays into an off-heap Blob handle to avoid 50+ MB V8 GC cliffs.
+  const blobParts: BlobPart[] = [];
+  const pendingChunks: BlobPart[] = [];
+  let pendingBytes = 0;
   let receivedBytes = 0;
+  let lastYieldAt = Date.now();
 
   try {
     const body = response.body;
@@ -317,7 +344,22 @@ const fetchTrackWithinBudget = async (
               );
               return 'budget-skip';
             }
-            chunks.push(value);
+            pendingChunks.push(value);
+            pendingBytes += value.byteLength;
+            if (pendingBytes >= PREBUFFER_BLOB_BATCH_BYTES) {
+              blobParts.push(new Blob(pendingChunks));
+              pendingChunks.length = 0;
+              pendingBytes = 0;
+              const now = Date.now();
+              if (now - lastYieldAt >= PREBUFFER_STREAM_YIELD_MS && typeof setTimeout === 'function') {
+                await new Promise<void>((resolve) => setTimeout(resolve, 0));
+                lastYieldAt = Date.now();
+                if (controller.signal.aborted || generation !== windowGeneration) {
+                  void reader.cancel().catch(() => undefined);
+                  return 'aborted';
+                }
+              }
+            }
           }
         }
       } finally {
@@ -337,7 +379,7 @@ const fetchTrackWithinBudget = async (
         );
         return 'budget-skip';
       }
-      chunks.push(buf);
+      blobParts.push(buf);
     } else if (typeof response.blob === 'function') {
       const b = await response.blob();
       if (controller.signal.aborted || generation !== windowGeneration) return 'aborted';
@@ -348,7 +390,7 @@ const fetchTrackWithinBudget = async (
         );
         return 'budget-skip';
       }
-      chunks.push(b);
+      blobParts.push(b);
     } else {
       return 'failed';
     }
@@ -367,7 +409,12 @@ const fetchTrackWithinBudget = async (
     evictLowerPriorityForSlot(slotIndex, receivedBytes);
   }
 
-  const blob = new Blob(chunks, { type: contentType });
+  if (pendingChunks.length > 0) {
+    blobParts.push(...pendingChunks);
+    pendingChunks.length = 0;
+    pendingBytes = 0;
+  }
+  const blob = new Blob(blobParts, { type: contentType });
   const blobUrl = URL.createObjectURL(blob);
   const entry: PrebufferEntry = {
     remoteSrc,
@@ -701,6 +748,9 @@ export const getPrebufferStats = (): PrebufferStats => ({
 /** Full reset for unit tests. */
 export const resetPrebufferForTest = (): void => {
   clearPrebuffer('test-reset');
+  normalizedUrlCache.clear();
+  pumpRunning = false;
+  pumpPending = false;
   maxUpcomingTracks = DEFAULT_PREBUFFER_TRACKS;
   budgetBytesOverride = null;
   onTrackBufferedCb = null;

@@ -629,4 +629,105 @@ describe('Gapless + Multi-Track Prebuffer integration through player.ts', () => 
     audioEl.mockTriggerEvent('progress');
     expect(m.prebuffer.isPrebufferYielded()).toBe(true);
   });
+
+  test('Prebuffered track switch never resumes the previous <audio> element while Web Audio decode is in flight', async () => {
+    const t1 = { src: 'https://music.example.invalid/t1.flac', duration: 180_000 };
+    const t2 = { src: 'https://music.example.invalid/t2.flac', duration: 180_000 };
+
+    // Prebuffer t2 while paused, then play t1 on <audio>
+    m.player.setUpcomingTracks(t1, [t2]);
+    await flushMicrotasks(25);
+    expect(m.prebuffer.hasPrebufferedTrack(t2.src)).toBe(true);
+
+    m.player.loadTrack(t1, 0, true);
+    const audioEl = m.player.getCurrentPlayerElement() as unknown as MockHTMLAudioElement;
+    audioEl.readyState = 4;
+    audioEl.paused = false;
+
+    // Make decodeAudioData stay pending while we simulate nudgeActivePlayback + ticks
+    let resolveDecode!: (buf: AudioBuffer) => void;
+    const origDecode = FakeAudioContext.prototype;
+    expect(origDecode).toBeDefined();
+    vi.stubGlobal(
+      'AudioContext',
+      class SlowDecodeAudioContext extends FakeAudioContext {
+        override decodeAudioData = vi.fn(
+          () =>
+            new Promise<AudioBuffer>((resolve) => {
+              resolveDecode = resolve;
+            })
+        );
+      }
+    );
+
+    const playSpy = vi.spyOn(audioEl, 'play');
+    playSpy.mockClear();
+
+    // User switches to prebuffered t2 -> enters Fast-path 2 async Web Audio decode
+    m.player.loadTrack(t2, 0, true);
+    expect(audioEl.paused).toBe(true);
+
+    // Immediate nudgeActivePlayback (as models.player.js does) + background ticks MUST NOT play old t1!
+    m.player.nudgeActivePlayback();
+    m.player.ensureActivePlayback();
+    m.player.runBackgroundPlaybackTick();
+    expect(playSpy).not.toHaveBeenCalled();
+    expect(audioEl.paused).toBe(true);
+    expect(m.player.hasActiveSource()).toBe(true);
+    expect(m.player.isActiveSourceLocal()).toBe(true);
+
+    // Let blob.arrayBuffer() hand off into pending decodeAudioData, then tick again while still decoding
+    await flushMicrotasks(15);
+    m.player.nudgeActivePlayback();
+    m.player.runBackgroundPlaybackTick();
+    expect(playSpy).not.toHaveBeenCalled();
+    expect(typeof resolveDecode).toBe('function');
+
+    // Finish decoding -> Web Audio takes over cleanly while <audio> stays paused
+    resolveDecode({
+      duration: 180,
+      length: 180 * 44100,
+      sampleRate: 44100,
+      numberOfChannels: 2,
+    } as AudioBuffer);
+    await flushMicrotasks(20);
+
+    expect(m.player.isGaplessActive()).toBe(true);
+    expect(audioEl.paused).toBe(true);
+    expect(playSpy).not.toHaveBeenCalled();
+  });
+
+  test('Defers standby <audio> FLAC decode when Web Audio gapless is enabled and upgrades standby on fallback', async () => {
+    const t1 = { src: 'https://music.example.invalid/t1.flac', duration: 180_000 };
+    const t2 = { src: 'https://music.example.invalid/t2.flac', duration: 180_000 };
+
+    m.player.loadTrack(t1, 0, true);
+    const audioEl = m.player.getCurrentPlayerElement() as unknown as RemoteEl;
+    audioEl.duration = 180;
+    audioEl.currentTime = 10;
+    audioEl.readyState = 4;
+    audioEl.paused = false;
+    audioEl.buffered = makeTimeRanges([[0, 180]]);
+
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
+    m.player.setUpcomingTracks(t1, [t2]);
+    nowSpy.mockRestore();
+    await flushMicrotasks(25);
+
+    const t2BlobUrl = m.prebuffer.getPlayableSrc(t2.src);
+    const standby = createdElements.find((el) => el !== audioEl && el.src === t2BlobUrl);
+    expect(standby).toBeDefined();
+    // Deferred so Chromium does not spin up a redundant FFmpeg FLAC decoder mid-song
+    expect(standby!.preload).toBe('none');
+
+    // If Web Audio decode fails near end, standby upgrades immediately to preload="auto" for <audio> fallback
+    decodeShouldFail = true;
+    const loadSpy = vi.spyOn(standby!, 'load');
+    audioEl.currentTime = 165; // within 25s decode lead
+    m.player.maybeWarmStartNext();
+    await flushMicrotasks(20);
+
+    expect(standby!.preload).toBe('auto');
+    expect(loadSpy).toHaveBeenCalledTimes(1);
+  });
 });

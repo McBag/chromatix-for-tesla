@@ -5,7 +5,7 @@
 import * as dashX from './player.dash';
 import * as nativeX from './player.native';
 import { dlog, isDebugEnabled } from 'js/debug/audioDebug';
-import { setMediaSessionPlaybackState } from './mediaSessionState';
+import { setMediaSessionPlaybackState, setMediaSessionPositionState } from './mediaSessionState';
 import {
   beginNetworkStall,
   cancelNetworkStall,
@@ -391,7 +391,7 @@ export const setProgress = (progress: number): void => {
   seekGeneration += 1;
   // Tesla bar shows the new position right away instead of after the next 3 s poll.
   const durationSec = getCurrentDuration();
-  syncHiddenMediaSession(Math.max(0, progress / 1000), durationSec > 0 ? durationSec : undefined);
+  syncHiddenMediaSession(Math.max(0, progress / 1000), durationSec > 0 ? durationSec : undefined, { force: true });
   onSeekCb?.(Math.max(0, progress));
 };
 
@@ -576,28 +576,25 @@ export const isHiddenLoadRecoveryActive = (): boolean => {
   return nativeX.isHiddenLoadRecoveryActive();
 };
 
-export const syncHiddenMediaSession = (positionSec?: number, durationSec?: number): void => {
+export const syncHiddenMediaSession = (
+  positionSec?: number,
+  durationSec?: number,
+  opts?: { force?: boolean }
+): void => {
   if (activePlayer === 'dash') {
     if (!('mediaSession' in navigator) || nativeX.isHardStopped()) return;
     if (nativeX.isManualPause() && !nativeX.mediaSessionPausePolicy.keepMediaSessionOnManualPause) return;
-    setMediaSessionPlaybackState(nativeX.isManualPause() ? 'paused' : 'playing');
-    if (typeof navigator.mediaSession.setPositionState !== 'function') return;
+    const playbackState: MediaSessionPlaybackState = nativeX.isManualPause() ? 'paused' : 'playing';
+    const stateChanged = setMediaSessionPlaybackState(playbackState);
     const el = dashX.getCurrentPlayerElement();
     const position = positionSec ?? el?.currentTime ?? 0;
     const duration = durationSec ?? el?.duration ?? 0;
-    if (duration <= 0 || Number.isNaN(duration)) return;
-    try {
-      navigator.mediaSession.setPositionState({
-        duration,
-        position: Math.min(Math.max(position, 0), duration),
-        playbackRate: 1,
-      });
-    } catch {
-      // ignore invalid states
-    }
+    setMediaSessionPositionState(playbackState, position, duration, {
+      force: Boolean(opts?.force) || stateChanged,
+    });
     return;
   }
-  nativeX.syncHiddenMediaSession(positionSec, durationSec);
+  nativeX.syncHiddenMediaSession(positionSec, durationSec, opts);
 };
 
 const runPlaybackWatchdog = (): void => {

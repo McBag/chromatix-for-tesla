@@ -276,9 +276,8 @@ const usePlaybackKeepAlive = (): null => {
       if (now - lastTickAtRef.current < 40) return;
       lastTickAtRef.current = now;
 
+      // runBackgroundPlaybackTick already invokes ensureAudioKeepAlive and maybeWarmStartNext.
       playerX.runBackgroundPlaybackTick();
-      playerX.ensureAudioKeepAlive();
-      playerX.maybeWarmStartNext();
 
       const trackKey = playingTrackKeys?.[playingTrackIndex];
       const currentTrack = trackKey != null ? playingTrackList?.[trackKey] : null;

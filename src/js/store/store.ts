@@ -55,17 +55,17 @@ const saveData = (): void => {
   clearTimeout(saveDataTimeout);
   saveDataTimeout = setTimeout(function () {
     savePersistentData();
-    saveSessionData();
+    saveSessionData(false);
   }, saveDataDebounce);
 };
 
-/** Flush pending localStorage writes immediately (used on pause, stop/exit, and tab hide). */
+/** Flush pending localStorage writes immediately (used on pause, stop/exit, seek, and tab hide). */
 export const flushStorePersistence = (): void => {
   clearTimeout(saveDataTimeout);
   saveDataTimeout = undefined;
   try {
     savePersistentData();
-    saveSessionData();
+    saveSessionData(true);
   } catch {
     // browser does not support local storage
   }
@@ -85,10 +85,36 @@ if (typeof document !== 'undefined') {
 
 let lastPersistentRef: unknown = null;
 let lastSessionRef: unknown = null;
+let lastPersistedSessionRef: unknown = null;
 let persistentString: string | null = null;
 let sessionString: string | null = null;
 let cachedSessionUserId: string | number | null = null;
 let cachedSessionKey: string | null = null;
+
+/**
+ * Return true when `prev` and `next` session snapshots differ exclusively in `playingTrackProgress`.
+ * Used to skip main-thread-blocking `JSON.stringify(sessionModel)` + `localStorage.setItem()`
+ * during steady active playback (progress is still flushed on seek, pause, stop, hide, and unload).
+ */
+export const isOnlyPlayingTrackProgressChanged = (prev: unknown, next: unknown): boolean => {
+  if (!prev || !next || typeof prev !== 'object' || typeof next !== 'object') return false;
+  if (prev === next) return false;
+  const prevObj = prev as Record<string, unknown>;
+  const nextObj = next as Record<string, unknown>;
+  const prevKeys = Object.keys(prevObj);
+  const nextKeys = Object.keys(nextObj);
+  if (prevKeys.length !== nextKeys.length) return false;
+  let progressChanged = false;
+  for (const key of nextKeys) {
+    if (!Object.prototype.hasOwnProperty.call(prevObj, key)) return false;
+    if (key === 'playingTrackProgress') {
+      if (!Object.is(prevObj[key], nextObj[key])) progressChanged = true;
+      continue;
+    }
+    if (!Object.is(prevObj[key], nextObj[key])) return false;
+  }
+  return progressChanged;
+};
 
 const getSessionKey = (userId: string | number): string => {
   if (cachedSessionUserId === userId && cachedSessionKey) return cachedSessionKey;
@@ -108,19 +134,33 @@ const savePersistentData = (): void => {
   }
 };
 
-const saveSessionData = (): void => {
+const saveSessionData = (force: boolean = false): void => {
   const state = store.getState();
   if (!state.appModel.loggedIn) return;
   const userId = state.appModel.currentAccount?.userId;
   if (!userId) return;
   const current = state.sessionModel;
-  if (current === lastSessionRef && cachedSessionUserId === userId) return;
+  if (force) {
+    if (current === lastPersistedSessionRef && cachedSessionUserId === userId) return;
+  } else if (current === lastSessionRef && cachedSessionUserId === userId) {
+    return;
+  }
+  if (
+    !force &&
+    state.playerModel?.playerPlaying &&
+    cachedSessionUserId === userId &&
+    isOnlyPlayingTrackProgressChanged(lastPersistedSessionRef, current)
+  ) {
+    lastSessionRef = current;
+    return;
+  }
   lastSessionRef = current;
   const newSessionString = JSON.stringify(current);
   if (newSessionString !== sessionString) {
     sessionString = newSessionString;
     localStorage.setItem(getSessionKey(userId), sessionString);
   }
+  lastPersistedSessionRef = current;
 };
 
 // ======================================================================
