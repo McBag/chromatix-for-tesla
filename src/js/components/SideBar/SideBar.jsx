@@ -348,7 +348,7 @@ const SideBar = memo(() => {
                     Album Genres
                   </NavLink>
                 )}
-                {menuShowArtistMoods && platformOpts.menuArtistStyles && (
+                {menuShowArtistMoods && platformOpts.menuArtistMoods && (
                   <NavLink
                     className={style.link}
                     activeClassName={style.linkActive}
@@ -364,7 +364,7 @@ const SideBar = memo(() => {
                     Artist Moods
                   </NavLink>
                 )}
-                {menuShowAlbumMoods && platformOpts.menuAlbumStyles && (
+                {menuShowAlbumMoods && platformOpts.menuAlbumMoods && (
                   <NavLink
                     className={style.link}
                     activeClassName={style.linkActive}
@@ -380,7 +380,7 @@ const SideBar = memo(() => {
                     Album Moods
                   </NavLink>
                 )}
-                {menuShowArtistStyles && platformOpts.menuArtistMoods && (
+                {menuShowArtistStyles && platformOpts.menuArtistStyles && (
                   <NavLink
                     className={style.link}
                     activeClassName={style.linkActive}
@@ -396,7 +396,7 @@ const SideBar = memo(() => {
                     Artist Styles
                   </NavLink>
                 )}
-                {menuShowAlbumStyles && platformOpts.menuAlbumMoods && (
+                {menuShowAlbumStyles && platformOpts.menuAlbumStyles && (
                   <NavLink
                     className={style.link}
                     activeClassName={style.linkActive}

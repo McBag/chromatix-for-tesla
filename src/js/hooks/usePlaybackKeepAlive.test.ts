@@ -76,6 +76,7 @@ const { storeState, fakeAudio, fakePlayer, audioCtxListeners, pauseListeners, dl
       getPauseSource: vi.fn(() => fakePlayer.pauseSource),
       isManualPause: vi.fn(() => fakePlayer.manualPause),
       isHardStopped: vi.fn(() => fakePlayer.hardStopped),
+      isGaplessActive: vi.fn(() => false),
       isActivePlaybackAudible: vi.fn(() => fakePlayer.audible),
       isNetworkStallActive: vi.fn(() => false),
       isStallRecoveryActive: vi.fn(() => false),
@@ -408,5 +409,55 @@ describe('Testing "usePlaybackKeepAlive" background keep-alive and interruption 
       vi.advanceTimersByTime(4000);
     });
     expect(attempts).toBe(1);
+  });
+
+  test('does not fire premature near-end requestTrackAdvance while Web Audio gapless owns playback', () => {
+    playerXMock.isGaplessActive.mockReturnValue(true);
+    fakePlayer.progressMs = 179_950; // 50ms before 180s track end (inside wallClockEndEpsilonMs)
+
+    act(() => {
+      // Advance past the 2.5s post-track-change guard
+      vi.advanceTimersByTime(3500);
+    });
+
+    expect(playerXMock.runBackgroundPlaybackTick).toHaveBeenCalled();
+    expect(playerXMock.requestTrackAdvance).not.toHaveBeenCalled();
+    playerXMock.isGaplessActive.mockReturnValue(false);
+  });
+
+  test('releases wake lock sentinel immediately if unmount happens while wakeLock.request is pending', async () => {
+    const releaseSpy = vi.fn(async () => undefined);
+    let resolveWakeLock!: (sentinel: { release: () => Promise<void>; addEventListener: () => void }) => void;
+    Object.defineProperty(navigator, 'wakeLock', {
+      configurable: true,
+      value: {
+        request: vi.fn(
+          () =>
+            new Promise((resolve) => {
+              resolveWakeLock = resolve;
+            })
+        ),
+      },
+    });
+
+    // Trigger fresh wakeLock effect by toggling playerPlaying off then on
+    storeState.playerModel.playerPlaying = false;
+    renderHost();
+    storeState.playerModel.playerPlaying = true;
+    renderHost();
+
+    // Unmount while wakeLock.request() is still pending
+    act(() => {
+      root.unmount();
+    });
+
+    resolveWakeLock({ release: releaseSpy, addEventListener: vi.fn() });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(releaseSpy).toHaveBeenCalledTimes(1);
+    delete (navigator as unknown as { wakeLock?: unknown }).wakeLock;
+    // Recreate root for afterEach cleanup
+    root = createRoot(container);
   });
 });

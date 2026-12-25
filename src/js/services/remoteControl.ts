@@ -507,13 +507,16 @@ export const executeRemoteCommand = async (
         return finish(true, `Playing track: ${label}`);
       }
 
-      // Fallback: check currently loaded track list
+      // Fallback: check currently loaded track list (map list key back to queue index for shuffle)
       const currentList = getState()?.sessionModel?.playingTrackList;
       if (Array.isArray(currentList)) {
-        const idx = currentList.findIndex((t: any) => String(t?.trackId) === String(trackId));
-        if (idx !== -1) {
-          await dispatch.playerModel.playerLoadIndex({ index: idx, play: true, progress: 0 });
-          return finish(true, `Playing track: ${currentList[idx]?.title || label}`);
+        const listIdx = currentList.findIndex((t: any) => String(t?.trackId) === String(trackId));
+        if (listIdx !== -1) {
+          const trackKeys = getState()?.sessionModel?.playingTrackKeys;
+          const queueIdx = Array.isArray(trackKeys) ? trackKeys.indexOf(listIdx) : listIdx;
+          const targetIdx = queueIdx !== -1 ? queueIdx : listIdx;
+          await dispatch.playerModel.playerLoadIndex({ index: targetIdx, play: true, progress: 0 });
+          return finish(true, `Playing track: ${currentList[listIdx]?.title || label}`);
         }
       }
 
@@ -590,6 +593,7 @@ export const createRemoteControlClient = (options: RemoteControlClientOptions): 
         body: JSON.stringify(body),
         cache: 'no-store',
       });
+      if (!running) return false;
       if (res.status === 401) {
         handleUnauthorized();
         return false;
@@ -653,6 +657,7 @@ export const createRemoteControlClient = (options: RemoteControlClientOptions): 
         cache: 'no-store',
       });
 
+      if (!running) return;
       if (res.status === 401) {
         handleUnauthorized();
         return;

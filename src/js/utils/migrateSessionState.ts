@@ -201,6 +201,11 @@ const migrateSessionState = (state: SessionState, playingState: SessionState = {
     migrated.currentTheme = renamedThemes[migrated.currentTheme];
   }
 
+  // [NOTE] remove legacy prebufferTrackCount setting (pre-buffering is now fixed to 1 upcoming track)
+  if ('prebufferTrackCount' in migrated) {
+    delete migrated.prebufferTrackCount;
+  }
+
   return migrated;
 };
 

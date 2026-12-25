@@ -20,7 +20,6 @@ import {
   subscribeRemoteStatus,
   subscribeRemoteToken,
 } from 'js/services/remoteControl';
-import { normalizePrebufferTrackCount } from 'js/services/trackPrebuffer';
 
 // ======================================================================
 // COMPONENT
@@ -137,34 +136,14 @@ const ServerSettings = () => {
 
 const PrebufferAndGaplessSettings = () => {
   const dispatch = useDispatch();
-  const prebufferTrackCount = useSelector(({ sessionModel }) =>
-    normalizePrebufferTrackCount(sessionModel.prebufferTrackCount)
-  );
   const optionGaplessPlayback = useSelector(({ sessionModel }) => sessionModel.optionGaplessPlayback !== false);
 
   const menuItems = [
     {
-      type: 'tabGroup',
-      key: 'prebufferTrackCount',
-      label: 'Pre-buffer upcoming tracks',
-      description:
-        'Downloads upcoming songs sequentially into local memory so playback continues seamlessly through cellular dead zones and border roaming. Uses a ~150 MB budget for 1–2 songs (~200 MB for 3 songs); Track +1 is always buffered.',
-      state: prebufferTrackCount,
-      options: [
-        { value: 1, label: '1 song' },
-        { value: 2, label: '2 songs (Default)' },
-        { value: 3, label: '3 songs' },
-      ],
-      onChange: (value) => {
-        dispatch.sessionModel.setSessionState({ prebufferTrackCount: normalizePrebufferTrackCount(value) });
-        dispatch.playerModel.updateNextTrack();
-      },
-    },
-    {
       key: 'optionGaplessPlayback',
       label: 'Gapless playback',
       description:
-        'Uses sample-accurate Web Audio scheduling for pre-buffered tracks (ideal for live and concept albums in FLAC), automatically falling back to standard audio playback for very long files or transcoded streams.',
+        'Automatically pre-buffers 1 upcoming track once the current track is buffered and uses sample-accurate Web Audio scheduling (ideal for live and concept albums in FLAC), automatically falling back to standard audio playback for very long files or transcoded streams.',
       state: optionGaplessPlayback,
       onChange: (value) => {
         dispatch.sessionModel.setSessionState({ optionGaplessPlayback: Boolean(value) });

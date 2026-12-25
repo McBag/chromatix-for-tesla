@@ -62,6 +62,14 @@ let pendingSeekIssued = false;
 let progressHasMoved = false;
 let intentionalPauseAt = 0;
 let lastWaitingAt = 0;
+let hiddenBurstTimerIds: number[] = [];
+
+const clearHiddenBurstTimers = (): void => {
+  if (hiddenBurstTimerIds.length > 0) {
+    hiddenBurstTimerIds.forEach((id) => window.clearTimeout(id));
+    hiddenBurstTimerIds = [];
+  }
+};
 
 // ======================================================================
 // INITIALISE
@@ -310,6 +318,7 @@ const ensureDashLoaded = (): void => {
 // ======================================================================
 
 export const unload = (): void => {
+  clearHiddenBurstTimers();
   if (!audioElement || !supported) return;
   if (pendingLoad) {
     pendingLoad = null;
@@ -411,6 +420,7 @@ export const loadTrack = (
 // ======================================================================
 
 export const pause = (): void => {
+  clearHiddenBurstTimers();
   snapshotElementPosition();
   intentionalPauseAt = Date.now();
   if (pendingLoad) {
@@ -438,6 +448,7 @@ export const restart = (): void => {
   intentionalPauseAt = 0;
   lastGoodPositionSec = 0;
   pendingSeekSec = null;
+  pendingSeekIssued = false;
   noteWatchdogPlaybackStart(0);
   if (!mediaPlayer && pendingLoad && supported) {
     pendingLoad.progress = 0;
@@ -675,10 +686,12 @@ export const handleBecameHidden = (): void => {
     recoverToSavedPosition(!isManualPause());
     return;
   }
+  clearHiddenBurstTimers();
   ensureActivePlayback();
   // Match native: long re-assert window — Tesla often re-pauses late after minimize.
   [0, 50, 200, 500, 1000, 2000, 4000, 8000, 15000, 30000, 60000, 120000].forEach((delayMs) => {
-    window.setTimeout(() => {
+    const id = window.setTimeout(() => {
+      hiddenBurstTimerIds = hiddenBurstTimerIds.filter((t) => t !== id);
       if (isManualPause()) return;
       if (!audioElement || needsReinit) return;
       if (isElementAtTrackEnd()) return;
@@ -686,6 +699,7 @@ export const handleBecameHidden = (): void => {
         ensureActivePlayback();
       }
     }, delayMs);
+    hiddenBurstTimerIds.push(id);
   });
 };
 

@@ -28,6 +28,25 @@ export const MAX_GAPLESS_BLOB_BYTES = 85 * 1024 * 1024;
 export const MAX_GAPLESS_DURATION_SEC = 720;
 /** Start decoding Track +1 once remaining time drops below this threshold (seconds). */
 export const GAPLESS_DECODE_LEAD_SEC = 25;
+/**
+ * Small future lookahead for fresh Web Audio starts so the audio render thread receives
+ * `start(startAt)` strictly before `startAt` arrives (preventing past-time clamping that
+ * shifts the actual start forward relative to `endCtxTime` and overlaps Track +1).
+ */
+export const GAPLESS_START_LOOKAHEAD_SEC = 0.025;
+/** Minimum render-clock lead for Track 1 (<audio>) -> Track 2 (Web Audio) handoffs. */
+const GAPLESS_HANDOFF_MIN_RENDER_LEAD_SEC = 0.01;
+/** Maximum accepted handoff delay window from `<audio>` Track 1 (seconds). */
+const GAPLESS_HANDOFF_MAX_DELAY_SEC = 0.6;
+/** Sanity cap for AudioContext output latency compensation (seconds). */
+const GAPLESS_MAX_OUTPUT_LATENCY_SEC = 0.5;
+/**
+ * Margin past `endCtxTime` before tick-based promotion can disconnect the finished source
+ * (> 1 render quantum of 128/44100 ≈ 2.9ms so Track N's final samples are never clipped).
+ */
+const GAPLESS_TICK_PAST_END_MARGIN_SEC = 0.005;
+/** Sub-sample scheduling comparison tolerance (seconds). */
+const GAPLESS_SCHEDULE_EPSILON_SEC = 1e-6;
 
 export interface GaplessCallbacks {
   onTrackPromoted: (newRemoteSrc: string) => void;
@@ -50,6 +69,7 @@ export interface GaplessStateSnapshot {
   currentTimeSec: number;
   durationSec: number;
   scheduledStartCtxTime: number | null;
+  outputLatencyMs: number;
   transitionsCount: number;
   lastTransitionGapMs: number | null;
 }
@@ -97,6 +117,8 @@ let active: ActiveTrackState | null = null;
 let decodedNext: { remoteSrc: string; buffer: AudioBuffer } | null = null;
 let scheduledNext: ScheduledNextState | null = null;
 let desiredNextRemoteSrc: string | null = null;
+let adoptedScheduledGen: number | null = null;
+let pendingNextAfterAdopted: string | null = null;
 
 let trackGeneration = 0;
 let loadGeneration = 0;
@@ -109,6 +131,69 @@ let lastTransitionGapMs: number | null = null;
 // ======================================================================
 // HELPERS
 // ======================================================================
+
+/** Sample-exact duration of an AudioBuffer (`buffer.length / buffer.sampleRate`). */
+export const getExactBufferDurationSec = (buffer: AudioBuffer): number => {
+  if (
+    typeof buffer.length === 'number' &&
+    typeof buffer.sampleRate === 'number' &&
+    buffer.length > 0 &&
+    buffer.sampleRate > 0
+  ) {
+    return buffer.length / buffer.sampleRate;
+  }
+  return buffer.duration;
+};
+
+const computeSpeakerAlignedStartCtxTime = (
+  audioCtx: AudioContext,
+  remainingSec: number
+): { targetCtxTime: number; outputLatencySec: number; usedTimestamp: boolean } => {
+  const ts = typeof audioCtx.getOutputTimestamp === 'function' ? audioCtx.getOutputTimestamp() : null;
+  const perfNow = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : 0;
+  if (
+    ts &&
+    perfNow > 0 &&
+    typeof ts.contextTime === 'number' &&
+    Number.isFinite(ts.contextTime) &&
+    ts.contextTime > 0 &&
+    typeof ts.performanceTime === 'number' &&
+    Number.isFinite(ts.performanceTime) &&
+    ts.performanceTime > 0
+  ) {
+    const elapsedSinceTsSec = Math.max(-0.05, Math.min(0.25, (perfNow - ts.performanceTime) / 1000));
+    const speakerCtxTime = ts.contextTime + elapsedSinceTsSec;
+    const measuredLatency = audioCtx.currentTime - speakerCtxTime;
+    if (measuredLatency >= 0 && measuredLatency <= GAPLESS_MAX_OUTPUT_LATENCY_SEC) {
+      return {
+        targetCtxTime: speakerCtxTime + remainingSec,
+        outputLatencySec: measuredLatency,
+        usedTimestamp: true,
+      };
+    }
+  }
+
+  const baseLatency =
+    typeof audioCtx.baseLatency === 'number' && Number.isFinite(audioCtx.baseLatency) && audioCtx.baseLatency > 0
+      ? audioCtx.baseLatency
+      : 0;
+  const outputLatency =
+    typeof audioCtx.outputLatency === 'number' && Number.isFinite(audioCtx.outputLatency) && audioCtx.outputLatency > 0
+      ? audioCtx.outputLatency
+      : 0;
+  const totalLatency = Math.min(GAPLESS_MAX_OUTPUT_LATENCY_SEC, baseLatency + outputLatency);
+  return {
+    targetCtxTime: audioCtx.currentTime + remainingSec - totalLatency,
+    outputLatencySec: totalLatency,
+    usedTimestamp: false,
+  };
+};
+
+/** Estimated delay (seconds) between `ctx.currentTime` (render clock) and speaker output. */
+export const getGaplessOutputLatencySec = (): number => {
+  if (!ctx || ctx.state === 'closed') return 0;
+  return computeSpeakerAlignedStartCtxTime(ctx, 0).outputLatencySec;
+};
 
 const getAudioContextCtor = (): typeof AudioContext | null => {
   if (typeof window === 'undefined') return null;
@@ -196,6 +281,8 @@ const stopAndDisconnectSource = (source: AudioBufferSourceNode | null | undefine
 };
 
 const cancelScheduledNext = (reason?: string): void => {
+  adoptedScheduledGen = null;
+  pendingNextAfterAdopted = null;
   if (!scheduledNext) return;
   stopAndDisconnectSource(scheduledNext.source);
   scheduledNext = null;
@@ -229,11 +316,11 @@ const scheduleNextIfReady = (): boolean => {
   if (!enabled || !ctx || !gainNode || !active || !active.playing || active.ended) return false;
   if (!desiredNextRemoteSrc) return false;
 
-  // Already scheduled for this exact track and boundary.
+  // Already scheduled for this exact track and sample-exact boundary.
   if (
     scheduledNext &&
     scheduledNext.remoteSrc === desiredNextRemoteSrc &&
-    Math.abs(scheduledNext.scheduledStartCtxTime - active.endCtxTime) < 0.001
+    Math.abs(scheduledNext.scheduledStartCtxTime - active.endCtxTime) < GAPLESS_SCHEDULE_EPSILON_SEC
   ) {
     return true;
   }
@@ -250,7 +337,8 @@ const scheduleNextIfReady = (): boolean => {
 
   cancelScheduledNext();
 
-  const startAt = Math.max(ctx.currentTime, active.endCtxTime);
+  const exactNextDuration = getExactBufferDurationSec(nextBuffer);
+  const startAt = active.endCtxTime >= ctx.currentTime ? active.endCtxTime : ctx.currentTime;
   const nextSource = ctx.createBufferSource();
   nextSource.buffer = nextBuffer;
   nextSource.connect(gainNode);
@@ -262,12 +350,12 @@ const scheduleNextIfReady = (): boolean => {
     buffer: nextBuffer,
     source: nextSource,
     scheduledStartCtxTime: startAt,
-    endCtxTime: startAt + nextBuffer.duration,
+    endCtxTime: startAt + exactNextDuration,
     generation: nextGen,
   };
 
   dlog(
-    `GAPLESS scheduled next in ${Math.max(0, startAt - ctx.currentTime).toFixed(2)}s dur=${nextBuffer.duration.toFixed(2)}s`
+    `GAPLESS scheduled next in ${Math.max(0, startAt - ctx.currentTime).toFixed(2)}s dur=${exactNextDuration.toFixed(3)}s`
   );
   return true;
 };
@@ -277,9 +365,18 @@ const handleActiveBoundaryReached = (trigger: 'onended' | 'tick'): void => {
   const finished = active;
 
   // Seamless hardware-clock promotion: Track +1 is ALREADY running from exact `endCtxTime`.
-  if (scheduledNext && (!desiredNextRemoteSrc || scheduledNext.remoteSrc === desiredNextRemoteSrc)) {
+  if (
+    scheduledNext &&
+    (adoptedScheduledGen === scheduledNext.generation ||
+      !desiredNextRemoteSrc ||
+      scheduledNext.remoteSrc === desiredNextRemoteSrc)
+  ) {
     const promoted = scheduledNext;
+    const wasAdopted = adoptedScheduledGen === promoted.generation;
+    const queuedNextAfter = pendingNextAfterAdopted;
     scheduledNext = null;
+    adoptedScheduledGen = null;
+    pendingNextAfterAdopted = null;
 
     // Measured scheduling delta between expected end of Track N and scheduled start of Track N+1.
     const gapMs = Math.max(0, (promoted.scheduledStartCtxTime - finished.endCtxTime) * 1000);
@@ -299,7 +396,9 @@ const handleActiveBoundaryReached = (trigger: 'onended' | 'tick'): void => {
     if (decodedNext && decodedNext.remoteSrc === promoted.remoteSrc) {
       decodedNext = null;
     }
-    if (desiredNextRemoteSrc === promoted.remoteSrc) {
+    if (queuedNextAfter) {
+      desiredNextRemoteSrc = queuedNextAfter;
+    } else if (desiredNextRemoteSrc === promoted.remoteSrc) {
       desiredNextRemoteSrc = null;
     }
 
@@ -317,17 +416,23 @@ const handleActiveBoundaryReached = (trigger: 'onended' | 'tick'): void => {
     };
 
     bindActiveSourceEnded(promoted.source, promoted.generation);
-    dlog(
-      `GAPLESS promoted trigger=${trigger} gap=${lastTransitionGapMs.toFixed(3)}ms dur=${promoted.buffer.duration.toFixed(2)}s`
-    );
-    callbacks.onTrackPromoted(promoted.remoteSrc);
+    if (desiredNextRemoteSrc) {
+      scheduleNextIfReady();
+    }
+    const promotedDur = getExactBufferDurationSec(promoted.buffer);
+    dlog(`GAPLESS promoted trigger=${trigger} gap=${lastTransitionGapMs.toFixed(3)}ms dur=${promotedDur.toFixed(3)}s`);
+    // If store already advanced early via adoptScheduledGaplessNext, avoid a second advance.
+    if (!wasAdopted) {
+      callbacks.onTrackPromoted(promoted.remoteSrc);
+    }
     return;
   }
 
   // No scheduled next track (end of queue, DASH next, or oversized fallback) -> normal track end.
+  const finishedDur = getExactBufferDurationSec(finished.buffer);
   finished.playing = false;
   finished.ended = true;
-  finished.pausedAtSec = finished.buffer.duration;
+  finished.pausedAtSec = finishedDur;
   if (finished.source) {
     finished.source.onended = null;
     try {
@@ -350,7 +455,18 @@ const startActiveBufferAt = (remoteSrc: string, buffer: AudioBuffer, offsetSec: 
     stopAndDisconnectSource(active.source);
   }
 
-  const clampedOffset = Math.min(Math.max(0, offsetSec), Math.max(0, buffer.duration - 0.01));
+  const exactDuration = getExactBufferDurationSec(buffer);
+  const hasSamples =
+    typeof buffer.length === 'number' &&
+    typeof buffer.sampleRate === 'number' &&
+    buffer.length > 0 &&
+    buffer.sampleRate > 0;
+  const rawClampedOffset = Math.min(Math.max(0, offsetSec), Math.max(0, exactDuration - 0.01));
+  const offsetSamples = hasSamples ? Math.min(buffer.length - 1, Math.floor(rawClampedOffset * buffer.sampleRate)) : 0;
+  const clampedOffset = hasSamples ? offsetSamples / buffer.sampleRate : rawClampedOffset;
+  const remainingDuration = hasSamples
+    ? Math.max(0, buffer.length - offsetSamples) / buffer.sampleRate
+    : Math.max(0, exactDuration - clampedOffset);
   const gen = ++trackGeneration;
 
   if (!play) {
@@ -360,7 +476,7 @@ const startActiveBufferAt = (remoteSrc: string, buffer: AudioBuffer, offsetSec: 
       source: null,
       startCtxTime: audioCtx.currentTime,
       startOffsetSec: clampedOffset,
-      endCtxTime: audioCtx.currentTime + (buffer.duration - clampedOffset),
+      endCtxTime: audioCtx.currentTime + remainingDuration,
       pausedAtSec: clampedOffset,
       playing: false,
       ended: false,
@@ -376,7 +492,7 @@ const startActiveBufferAt = (remoteSrc: string, buffer: AudioBuffer, offsetSec: 
   const source = audioCtx.createBufferSource();
   source.buffer = buffer;
   source.connect(gainNode);
-  const startAt = audioCtx.currentTime;
+  const startAt = audioCtx.currentTime + GAPLESS_START_LOOKAHEAD_SEC;
   source.start(startAt, clampedOffset);
   bindActiveSourceEnded(source, gen);
 
@@ -386,7 +502,7 @@ const startActiveBufferAt = (remoteSrc: string, buffer: AudioBuffer, offsetSec: 
     source,
     startCtxTime: startAt,
     startOffsetSec: clampedOffset,
-    endCtxTime: startAt + (buffer.duration - clampedOffset),
+    endCtxTime: startAt + remainingDuration,
     pausedAtSec: clampedOffset,
     playing: true,
     ended: false,
@@ -471,6 +587,14 @@ export const loadGaplessEntry = async (
     decodedNext = null;
   }
 
+  // Stop any previously playing/scheduled Web Audio sources immediately so the old track
+  // never bleeds over or fires a stale boundary promotion while the new track decodes.
+  cancelScheduledNext('load-entry');
+  if (active?.source) {
+    stopAndDisconnectSource(active.source);
+  }
+  active = null;
+
   const audioCtx = ensureContext();
   if (!audioCtx) return false;
 
@@ -487,8 +611,9 @@ export const loadGaplessEntry = async (
   // User skipped, stopped, or loaded another track while decoding.
   if (myLoadGen !== loadGeneration) return false;
 
-  if (buffer.duration > MAX_GAPLESS_DURATION_SEC) {
-    dlog(`GAPLESS skip-long dur=${buffer.duration.toFixed(0)}s fallback-to-audio`);
+  const exactDuration = getExactBufferDurationSec(buffer);
+  if (exactDuration > MAX_GAPLESS_DURATION_SEC) {
+    dlog(`GAPLESS skip-long dur=${exactDuration.toFixed(0)}s fallback-to-audio`);
     return false;
   }
 
@@ -514,7 +639,7 @@ export const loadGaplessEntry = async (
   const ok = startActiveBufferAt(canonical, buffer, opts.offsetSec ?? 0, finalPlay);
   if (ok) {
     dlog(
-      `GAPLESS active play=${finalPlay ? 1 : 0} pos=${(opts.offsetSec ?? 0).toFixed(1)}s dur=${buffer.duration.toFixed(2)}s`
+      `GAPLESS active play=${finalPlay ? 1 : 0} pos=${(opts.offsetSec ?? 0).toFixed(1)}s dur=${exactDuration.toFixed(3)}s`
     );
   }
   return ok;
@@ -537,8 +662,8 @@ export const adoptScheduledGaplessNext = (remoteSrc: string, offsetSec: number =
   // Manual skip well before the boundary must still jump immediately.
   if (untilStartSec > 0.35) return false;
 
-  if (untilStartSec <= 0.002) {
-    // Boundary already passed, promotion pending -> promote now.
+  // Only force-promote if the active track's final sample has already finished rendering.
+  if (ctx.currentTime >= active.endCtxTime + GAPLESS_TICK_PAST_END_MARGIN_SEC) {
     handleActiveBoundaryReached('tick');
     if (active && active.remoteSrc === canonical && active.playing && !active.ended) {
       dlog('GAPLESS adopt scheduled next (promoted on load)');
@@ -547,14 +672,31 @@ export const adoptScheduledGaplessNext = (remoteSrc: string, offsetSec: number =
     return false;
   }
 
-  // Boundary imminent: keep current track playing and let the scheduled start happen.
-  dlog(`GAPLESS adopt scheduled next (starts in ${(untilStartSec * 1000).toFixed(1)}ms)`);
+  // Boundary imminent: lock scheduledNext against subsequent setGaplessNextRemoteSrc(N+2)
+  // calls and let the hardware clock cross the exact sample boundary undisturbed.
+  adoptedScheduledGen = scheduledNext.generation;
+  dlog(`GAPLESS adopt scheduled next (starts in ${Math.max(0, untilStartSec * 1000).toFixed(1)}ms)`);
   return true;
 };
 
 /** Tell the gapless engine which canonical remote URL is next in queue. */
 export const setGaplessNextRemoteSrc = (remoteSrc: string | null): void => {
   const canonical = getCanonicalSrc(remoteSrc);
+
+  // If the store already adopted an imminent scheduled Track +1 and immediately queued Track +2,
+  // keep Track +1 armed on the hardware clock and defer Track +2 until Track +1 promotes.
+  if (scheduledNext && adoptedScheduledGen === scheduledNext.generation && canonical !== scheduledNext.remoteSrc) {
+    pendingNextAfterAdopted = canonical;
+    if (decodedNext && decodedNext.remoteSrc !== canonical && decodedNext.remoteSrc !== scheduledNext.remoteSrc) {
+      decodedNext = null;
+    }
+    if (decodeInFlightSrc && decodeInFlightSrc !== canonical) {
+      decodeGeneration += 1;
+      decodeInFlightSrc = null;
+    }
+    return;
+  }
+
   if (desiredNextRemoteSrc === canonical) {
     scheduleNextIfReady();
     return;
@@ -580,11 +722,16 @@ export const setGaplessNextRemoteSrc = (remoteSrc: string | null): void => {
  * Pre-decode Track +1 into `decodedNext` and schedule it at `active.endCtxTime`
  * when Web Audio is currently playing.
  */
-export const prepareGaplessNextEntry = async (entry: PrebufferEntry | null, durationMs?: number): Promise<boolean> => {
+export const prepareGaplessNextEntry = async (
+  entry: PrebufferEntry | null,
+  durationMs?: number,
+  opts?: { warmContext?: boolean }
+): Promise<boolean> => {
   if (!entry || !canUseGaplessForEntry(entry, durationMs)) return false;
 
   const canonical = getCanonicalSrc(entry.remoteSrc) ?? entry.remoteSrc;
-  if (desiredNextRemoteSrc && desiredNextRemoteSrc !== canonical) return false;
+  const expectedNext = pendingNextAfterAdopted ?? desiredNextRemoteSrc;
+  if (expectedNext && expectedNext !== canonical) return false;
 
   // Repeat-1 reuses `active.buffer` directly — zero extra decode or RAM!
   if (active && active.remoteSrc === canonical) {
@@ -609,14 +756,21 @@ export const prepareGaplessNextEntry = async (entry: PrebufferEntry | null, dura
       decodeInFlightSrc = null;
     }
     if (myDecodeGen !== decodeGeneration || !enabled) return false;
-    if (desiredNextRemoteSrc && desiredNextRemoteSrc !== canonical) return false;
-    if (buffer.duration > MAX_GAPLESS_DURATION_SEC) {
-      dlog(`GAPLESS next-skip-long dur=${buffer.duration.toFixed(0)}s`);
+    const latestExpectedNext = pendingNextAfterAdopted ?? desiredNextRemoteSrc;
+    if (latestExpectedNext && latestExpectedNext !== canonical) return false;
+    const exactDuration = getExactBufferDurationSec(buffer);
+    if (exactDuration > MAX_GAPLESS_DURATION_SEC) {
+      dlog(`GAPLESS next-skip-long dur=${exactDuration.toFixed(0)}s`);
       return false;
     }
 
     decodedNext = { remoteSrc: canonical, buffer };
-    dlog(`GAPLESS next-decoded dur=${buffer.duration.toFixed(2)}s`);
+    // Pre-warm the AudioContext render thread while Track 1 (<audio>) is still playing so
+    // `ctx.currentTime` and `getOutputTimestamp()` are already live before the handoff boundary.
+    if (opts?.warmContext !== false && audioCtx.state === 'suspended') {
+      void audioCtx.resume().catch(() => undefined);
+    }
+    dlog(`GAPLESS next-decoded dur=${exactDuration.toFixed(3)}s`);
     scheduleNextIfReady();
     return true;
   } catch {
@@ -650,8 +804,9 @@ export const isGaplessDecodeInFlightFor = (remoteSrc: string | null): boolean =>
 };
 
 /**
- * Hand off from cold `<audio>` Track 1 directly into pre-decoded Web Audio Track 2
- * with an optional sub-quantum delay (`delaySec`).
+ * Hand off from cold `<audio>` Track 1 directly into pre-decoded Web Audio Track 2.
+ * Compensates for Web Audio's output latency (`getOutputTimestamp` / `baseLatency + outputLatency`)
+ * so Track 2's first sample exits the speakers at the exact millisecond Track 1 ends.
  */
 export const startDecodedNextHandoff = (remoteSrc: string, delaySec: number = 0): boolean => {
   const canonical = getCanonicalSrc(remoteSrc);
@@ -675,8 +830,11 @@ export const startDecodedNextHandoff = (remoteSrc: string, delaySec: number = 0)
   }
 
   const gen = ++trackGeneration;
-  const clampedDelay = Math.max(0, Math.min(0.25, delaySec));
-  const startAt = audioCtx.currentTime + clampedDelay;
+  const clampedDelay = Math.max(0, Math.min(GAPLESS_HANDOFF_MAX_DELAY_SEC, Number.isFinite(delaySec) ? delaySec : 0));
+  const aligned = computeSpeakerAlignedStartCtxTime(audioCtx, clampedDelay);
+  const minRenderStart = audioCtx.currentTime + GAPLESS_HANDOFF_MIN_RENDER_LEAD_SEC;
+  const startAt = Math.max(minRenderStart, aligned.targetCtxTime);
+  const exactDuration = getExactBufferDurationSec(buffer);
 
   const source = audioCtx.createBufferSource();
   source.buffer = buffer;
@@ -690,7 +848,7 @@ export const startDecodedNextHandoff = (remoteSrc: string, delaySec: number = 0)
     source,
     startCtxTime: startAt,
     startOffsetSec: 0,
-    endCtxTime: startAt + buffer.duration,
+    endCtxTime: startAt + exactDuration,
     pausedAtSec: 0,
     playing: true,
     ended: false,
@@ -698,7 +856,11 @@ export const startDecodedNextHandoff = (remoteSrc: string, delaySec: number = 0)
   };
 
   transitionsCount += 1;
-  dlog(`GAPLESS handoff-from-audio delay=${(clampedDelay * 1000).toFixed(1)}ms dur=${buffer.duration.toFixed(2)}s`);
+  const speakerDeltaMs = Math.max(0, (startAt - aligned.targetCtxTime) * 1000);
+  lastTransitionGapMs = Math.round(speakerDeltaMs * 1000) / 1000;
+  dlog(
+    `GAPLESS handoff-from-audio rem=${(clampedDelay * 1000).toFixed(1)}ms lat=${(aligned.outputLatencySec * 1000).toFixed(1)}ms${aligned.usedTimestamp ? '(ts)' : ''} renderLead=${((startAt - audioCtx.currentTime) * 1000).toFixed(1)}ms dur=${exactDuration.toFixed(3)}s`
+  );
   return true;
 };
 
@@ -720,6 +882,7 @@ export const resumeGapless = async (): Promise<boolean> => {
   const audioCtx = ensureContext();
   if (!audioCtx || !gainNode) return false;
 
+  const myLoadGen = ++loadGeneration;
   if (audioCtx.state === 'suspended' || audioCtx.state === ('interrupted' as AudioContextState)) {
     try {
       await audioCtx.resume();
@@ -728,13 +891,15 @@ export const resumeGapless = async (): Promise<boolean> => {
     }
   }
 
-  if (!active || active.ended) return false;
+  if (myLoadGen !== loadGeneration || !active || active.ended) return false;
   return startActiveBufferAt(active.remoteSrc, active.buffer, active.pausedAtSec, true);
 };
 
 export const seekGapless = (targetSec: number): boolean => {
   if (!active) return false;
-  const clamped = Math.min(Math.max(0, targetSec), Math.max(0, active.buffer.duration - 0.01));
+  const exactDuration = getExactBufferDurationSec(active.buffer);
+  const clamped = Math.min(Math.max(0, targetSec), Math.max(0, exactDuration - 0.01));
+  cancelScheduledNext('seek');
   active.ended = false;
   if (active.playing) {
     return startActiveBufferAt(active.remoteSrc, active.buffer, clamped, true);
@@ -753,7 +918,9 @@ export const tickGapless = (): void => {
     return;
   }
 
-  if (ctx.currentTime >= active.endCtxTime - 0.002) {
+  // Only fire tick-based promotion strictly PAST endCtxTime + 1 render quantum so the
+  // finishing track's final samples are never disconnected prematurely.
+  if (ctx.currentTime >= active.endCtxTime + GAPLESS_TICK_PAST_END_MARGIN_SEC) {
     handleActiveBoundaryReached('tick');
     return;
   }
@@ -786,16 +953,17 @@ export const hasGaplessTrackFor = (remoteSrc: string | null): boolean => {
 
 export const getGaplessCurrentTimeSec = (): number => {
   if (!active) return 0;
-  if (!active.playing || !ctx) return active.pausedAtSec;
+  const exactDuration = getExactBufferDurationSec(active.buffer);
+  if (!active.playing || !ctx) return Math.min(exactDuration, active.pausedAtSec);
   const elapsed = ctx.currentTime - active.startCtxTime;
-  return Math.min(active.buffer.duration, Math.max(0, active.startOffsetSec + elapsed));
+  return Math.min(exactDuration, Math.max(0, active.startOffsetSec + elapsed));
 };
 
-export const getGaplessDurationSec = (): number => active?.buffer.duration ?? 0;
+export const getGaplessDurationSec = (): number => (active ? getExactBufferDurationSec(active.buffer) : 0);
 
 export const getGaplessRemainingSec = (): number => {
   if (!active) return Number.POSITIVE_INFINITY;
-  return Math.max(0, active.buffer.duration - getGaplessCurrentTimeSec());
+  return Math.max(0, getExactBufferDurationSec(active.buffer) - getGaplessCurrentTimeSec());
 };
 
 export const stopGapless = (opts?: { closeContext?: boolean }): void => {
@@ -848,6 +1016,7 @@ export const getGaplessSnapshot = (): GaplessStateSnapshot => ({
   currentTimeSec: getGaplessCurrentTimeSec(),
   durationSec: getGaplessDurationSec(),
   scheduledStartCtxTime: scheduledNext?.scheduledStartCtxTime ?? null,
+  outputLatencyMs: Math.round(getGaplessOutputLatencySec() * 1000 * 10) / 10,
   transitionsCount,
   lastTransitionGapMs,
 });

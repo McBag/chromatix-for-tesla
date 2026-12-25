@@ -29,7 +29,7 @@ const useScrollToTrack = (): void => {
       if (playingVariant === 'artists' && viewArtistAlbums !== 'track') {
         dispatch.sessionModel.setSessionState({ viewArtistAlbums: 'track' });
       } else {
-        const trackDetail = playingTrackList?.[playingTrackKeys[playingTrackIndex]];
+        const trackDetail = playingTrackList?.[playingTrackKeys?.[playingTrackIndex]];
         trackId = trackDetail?.trackId;
       }
     }

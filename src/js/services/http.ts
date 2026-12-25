@@ -103,12 +103,13 @@ const request = async <T = any>(
 
   let controller: AbortController | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let onExternalAbort: (() => void) | undefined;
   let timedOut = false;
   let signal = config.signal;
 
   if (config.timeout && config.timeout > 0) {
     controller = new AbortController();
-    const onExternalAbort = () => controller?.abort();
+    onExternalAbort = () => controller?.abort();
     if (config.signal) {
       if (config.signal.aborted) {
         controller.abort();
@@ -160,6 +161,9 @@ const request = async <T = any>(
     throw err;
   } finally {
     if (timer !== undefined) clearTimeout(timer);
+    if (config.signal && onExternalAbort) {
+      config.signal.removeEventListener('abort', onExternalAbort);
+    }
   }
 };
 

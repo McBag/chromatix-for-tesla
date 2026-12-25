@@ -47,6 +47,7 @@ import {
   GAPLESS_DECODE_LEAD_SEC,
   getGaplessCurrentTimeSec,
   getGaplessDurationSec,
+  getGaplessOutputLatencySec,
   getGaplessRemainingSec,
   getGaplessSnapshot,
   hasDecodedNextFor,
@@ -77,7 +78,6 @@ import {
 } from './player.gapless';
 import {
   clearPrebuffer,
-  configurePrebuffer,
   getCanonicalSrc,
   getPlayableSrc,
   getPrebufferEntry,
@@ -192,11 +192,19 @@ let activeRemoteBuffering = false;
 let gaplessHandoffArmedSrc: string | null = null;
 let gaplessTimerId: number | null = null;
 let gaplessTimerTargetWallMs = 0;
+let handoffFadeTimerId: number | null = null;
 let gaplessGeneration = 0;
 let gaplessLoadInFlightToken: number | null = null;
 let pendingPlayReadyToken: number | null = null;
 let pendingPlayReadyElement: HTMLAudioElement | null = null;
 let trackEndPollMsCurrent = trackEndPollMs;
+
+const clearHandoffFadeTimer = (): void => {
+  if (handoffFadeTimerId != null) {
+    window.clearTimeout(handoffFadeTimerId);
+    handoffFadeTimerId = null;
+  }
+};
 
 const isGaplessLoadInFlight = (): boolean =>
   gaplessLoadInFlightToken !== null && gaplessLoadInFlightToken === activePlayToken;
@@ -339,6 +347,7 @@ export const init = ({
       endNetworkStall('gapless-promote');
       noteWatchdogPlaybackStart(0);
       setMediaSessionPlaying();
+      syncHiddenMediaSession(0, expectedDurationSec > 0 ? expectedDurationSec : undefined, { force: true });
       ensureAudioKeepAlive();
       onCanPlayCb();
       if (nextTrackSrc && sameSrc(nextTrackSrc, newRemoteSrc)) {
@@ -987,6 +996,13 @@ const clearGaplessTimer = (): void => {
   gaplessTimerTargetWallMs = 0;
 };
 
+const getDecodedHandoffWindowMs = (isHidden: boolean): number => {
+  const latencyMs = Math.ceil(getGaplessOutputLatencySec() * 1000);
+  // Wake early enough so (remaining - outputLatency) stays safely > 100ms in the future
+  // on the Web Audio render clock, even with latencyHint: 'playback' (50-100ms).
+  return Math.min(500, Math.max(isHidden ? 320 : 180, latencyMs + 120));
+};
+
 const scheduleGaplessTimer = (): void => {
   if (pausedByUser || isGaplessActive() || !playerElement || !nextTrackSrc) {
     clearGaplessTimer();
@@ -1000,7 +1016,7 @@ const scheduleGaplessTimer = (): void => {
   const remaining = remainingMsOf(playerElement);
   const isHidden = typeof document !== 'undefined' && document.hidden;
   const hasDecodedNext = isGaplessEnabled() && hasDecodedNextFor(nextTrackSrc);
-  const lead = hasDecodedNext ? (isHidden ? 200 : 100) : gaplessLeadMs();
+  const lead = hasDecodedNext ? Math.max(40, getDecodedHandoffWindowMs(isHidden) - 15) : gaplessLeadMs();
   if (!Number.isFinite(remaining) || remaining <= 0 || remaining <= lead) {
     clearGaplessTimer();
     return;
@@ -1012,10 +1028,13 @@ const scheduleGaplessTimer = (): void => {
   }
 
   const nextTargetWallMs = Date.now() + delayMs;
+  // Tight tolerance near track end so Track 1 -> Track 2 handoff hits the exact window,
+  // while keeping wide 1000ms tolerance mid-song to avoid timer churn.
+  const toleranceMs = remaining <= 2000 ? 25 : remaining <= 15000 ? 150 : gaplessTimerRescheduleToleranceMs;
   if (
     gaplessTimerId != null &&
     gaplessTimerTargetWallMs > 0 &&
-    Math.abs(nextTargetWallMs - gaplessTimerTargetWallMs) <= gaplessTimerRescheduleToleranceMs
+    Math.abs(nextTargetWallMs - gaplessTimerTargetWallMs) <= toleranceMs
   ) {
     return;
   }
@@ -1056,6 +1075,7 @@ const tryStartDecodedNextFromAudio = (delaySec: number): boolean => {
   endNetworkStall('gapless-handoff');
   noteWatchdogPlaybackStart(0);
   setMediaSessionPlaying();
+  syncHiddenMediaSession(0, expectedDurationSec > 0 ? expectedDurationSec : undefined, { force: true });
   ensureAudioKeepAlive();
   onCanPlayCb();
 
@@ -1063,16 +1083,18 @@ const tryStartDecodedNextFromAudio = (delaySec: number): boolean => {
   if (fadingElement) {
     fadingElement.loop = false;
   }
+  clearHandoffFadeTimer();
   if (delaySec <= 0) {
     pauseElementIntentionally(fadingElement);
   } else if (typeof window !== 'undefined' && fadingElement) {
-    window.setTimeout(
+    handoffFadeTimerId = window.setTimeout(
       () => {
+        handoffFadeTimerId = null;
         if (isGaplessActive() && fadingElement === playerElement) {
           pauseElementIntentionally(fadingElement);
         }
       },
-      Math.ceil(delaySec * 1000) + 50
+      Math.ceil(delaySec * 1000) + 60
     );
   }
 
@@ -1136,7 +1158,7 @@ const maybePrepareNextGapless = (): void => {
 
   const entry = getPrebufferEntry(targetNextSrc);
   if (entry && canUseGaplessForEntry(entry)) {
-    void prepareGaplessNextEntry(entry).then((ready) => {
+    void prepareGaplessNextEntry(entry, undefined, { warmContext: !pausedByUser }).then((ready) => {
       // If Web Audio decoding failed or the decoded track exceeded MAX_GAPLESS_DURATION_SEC,
       // upgrade the deferred standby blob so <audio> A/B fallback is ready in time.
       if (!ready && nextTrackSrc && sameSrc(nextTrackSrc, targetNextSrc)) {
@@ -1281,7 +1303,7 @@ export const setNextTrack = (trackSrc: string | null, opts?: { deferStandbyUntil
 };
 
 /**
- * Configure multi-track pre-buffering for the active queue window (current + next 1..3 tracks).
+ * Configure single-track pre-buffering for the active queue window (current + next 1 track).
  */
 export const setUpcomingTracks = (
   currentSrc: string | null,
@@ -1316,10 +1338,6 @@ export const setUpcomingTracks = (
       }
     },
   });
-};
-
-export const setPrebufferTrackCount = (count: number): void => {
-  configurePrebuffer({ maxUpcomingTracks: count });
 };
 
 export const setGaplessEnabled = (value: boolean): void => {
@@ -1409,10 +1427,10 @@ export const maybeWarmStartNext = (): void => {
   const remaining = remainingMsOf(playerElement);
   const isHidden = typeof document !== 'undefined' && document.hidden;
 
-  // Cold <audio> Track 1 -> pre-decoded Web Audio Track 2: schedule right at exact EOF
-  // without pausing Track 1 early so zero samples are clipped.
+  // Cold <audio> Track 1 -> pre-decoded Web Audio Track 2: schedule right at exact speaker EOF
+  // (compensating for Web Audio's outputLatency / baseLatency) without pausing Track 1 early.
   if (isGaplessEnabled() && hasDecodedNextFor(nextTrackSrc)) {
-    const handoffWindowMs = isHidden ? 220 : 120;
+    const handoffWindowMs = getDecodedHandoffWindowMs(isHidden);
     const hasPlayed = (playerElement.currentTime || 0) > 0.2 || playerElement.ended;
     if (
       hasPlayed &&
@@ -1958,6 +1976,13 @@ export const recoverToSavedPosition = (
   play: boolean = true,
   opts?: { force?: boolean; minSeekDriftSec?: number }
 ): void => {
+  // Never wake the legacy <audio> element (still holding Track 1's src) while Web Audio owns playback.
+  if (isGaplessActive()) {
+    if (play && !pausedByUser) {
+      void resumeGapless();
+    }
+    return;
+  }
   const element = getCurrentPlayerElement();
   if (!element?.src) return;
   if (pausedByUser && !play) return;
@@ -2123,6 +2148,7 @@ export const unload = (opts?: { preserveKeepAlive?: boolean; keepMediaSessionPau
   console.log('%c--- player - unload ---', 'color:#a18507');
   clearPendingPlaybackRecoveryTimers();
   clearPendingPlayReady();
+  clearHandoffFadeTimer();
   gaplessLoadInFlightToken = null;
   stopHiddenLoadRecovery();
   clearWaitingWatchdog();
@@ -2290,20 +2316,26 @@ const reloadElementAndPlay = (element: HTMLAudioElement, playToken: number, onSu
     // tab throttling the network). Without this, the once:true listener would
     // never fire and playback would stay dead after a transient error burst.
     let started = false;
+    let fallbackTimerId: number | null = null;
     const guardedStart = () => {
       if (started) return;
       started = true;
+      if (fallbackTimerId != null) {
+        window.clearTimeout(fallbackTimerId);
+        fallbackTimerId = null;
+      }
       element.removeEventListener('canplay', guardedStart);
       element.removeEventListener('loadeddata', guardedStart);
       startAfterReady();
     };
     element.addEventListener('canplay', guardedStart, { once: true });
     element.addEventListener('loadeddata', guardedStart, { once: true });
-    window.setTimeout(() => {
+    fallbackTimerId = window.setTimeout(() => {
+      fallbackTimerId = null;
       if (started) return;
       if (pausedByUser || playToken !== activePlayToken) return;
       // Force a play attempt even if canplay never fired.
-      startAfterReady();
+      guardedStart();
     }, reloadReadyTimeoutMs);
   }
 };
@@ -2350,7 +2382,12 @@ const beginPlaybackWhenReady = (element: HTMLAudioElement, playToken: number, on
   pendingPlayReadyToken = playToken;
 
   let started = false;
+  let fallbackTimerId: number | null = null;
   const clearPending = () => {
+    if (fallbackTimerId != null) {
+      window.clearTimeout(fallbackTimerId);
+      fallbackTimerId = null;
+    }
     if (pendingPlayReadyElement === element && pendingPlayReadyToken === playToken) {
       clearPendingPlayReady();
     }
@@ -2365,6 +2402,7 @@ const beginPlaybackWhenReady = (element: HTMLAudioElement, playToken: number, on
     element.removeEventListener(readyEvent, guardedStart);
     element.removeEventListener('canplay', guardedStart);
     element.removeEventListener('loadeddata', guardedStart);
+    element.removeEventListener('canplaythrough', guardedStart);
     onStart();
   };
 
@@ -2375,7 +2413,8 @@ const beginPlaybackWhenReady = (element: HTMLAudioElement, playToken: number, on
     element.addEventListener('canplaythrough', guardedStart, { once: true });
   }
 
-  window.setTimeout(() => {
+  fallbackTimerId = window.setTimeout(() => {
+    fallbackTimerId = null;
     if (started || pausedByUser || playToken !== activePlayToken) {
       clearPending();
       return;
@@ -2480,6 +2519,7 @@ export const loadTrack = (
   gaplessGeneration += 1;
   gaplessLoadInFlightToken = null;
   clearPendingPlayReady();
+  clearHandoffFadeTimer();
   stopHiddenLoadRecovery();
   clearWaitingWatchdog();
   resetTrackAdvanceLatch();
@@ -2551,6 +2591,9 @@ export const loadTrack = (
     expectedDurationSec = getGaplessDurationSec() || expectedDurationSec;
     if (play) {
       endNetworkStall('gapless-promoted-load');
+      syncHiddenMediaSession(getGaplessCurrentTimeSec(), expectedDurationSec > 0 ? expectedDurationSec : undefined, {
+        force: true,
+      });
       onCanPlayCb();
       if (!trackEndPollId) {
         startTrackEndPolling();
@@ -2680,6 +2723,7 @@ export const loadTrack = (
 export const pause = (source: PauseSource = 'user'): void => {
   gaplessLoadInFlightToken = null;
   clearPendingPlayReady();
+  clearHandoffFadeTimer();
   if (isGaplessActive()) {
     lastGoodPositionSec = pauseGapless();
   } else {
@@ -2914,6 +2958,7 @@ export const setVolume = (volumeLevel: number): void => {
 
 export const setProgress = (progress: number): void => {
   const target = Math.max(0, progress / 1000);
+  clearHandoffFadeTimer();
   if (isGaplessActive()) {
     pauseElementIntentionally(playerElement);
     lastGoodPositionSec = target;

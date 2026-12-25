@@ -68,7 +68,7 @@ const NowPlaying = () => {
   const currentService = useSelector(({ appModel }) => appModel.currentService);
   const platformOpts = platformFeatures[currentService] || {};
 
-  const trackCurrent = playingTrackList?.[playingTrackKeys[playingTrackIndex]];
+  const trackCurrent = playingTrackList?.[playingTrackKeys?.[playingTrackIndex]];
 
   const thumbSrc = trackCurrent?.thumbMd || trackCurrent?.thumbSm;
 

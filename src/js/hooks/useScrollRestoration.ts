@@ -39,8 +39,12 @@ const useScrollRestoration = (): null => {
     }
 
     // Store the scroll position history in session storage
-    sessionStorage.setItem(windowPosKey, JSON.stringify(windowScrollPositions.current));
-    sessionStorage.setItem(contentPosKey, JSON.stringify(contentScrollPositions.current));
+    try {
+      sessionStorage.setItem(windowPosKey, JSON.stringify(windowScrollPositions.current));
+      sessionStorage.setItem(contentPosKey, JSON.stringify(contentScrollPositions.current));
+    } catch {
+      // ignore storage quota / private mode errors
+    }
 
     // Scroll to the top of the page on normal navigation
     if (action === 'PUSH' || action === 'REPLACE') {
@@ -79,13 +83,17 @@ const useScrollRestoration = (): null => {
 
     if (pageAccessedByReload) {
       // Load the scroll position history from session storage
-      const storedWindowScrollPositions = sessionStorage.getItem(windowPosKey);
-      const storedContentScrollPositions = sessionStorage.getItem(contentPosKey);
-      if (storedWindowScrollPositions) {
-        windowScrollPositions.current = JSON.parse(storedWindowScrollPositions);
-      }
-      if (storedContentScrollPositions) {
-        contentScrollPositions.current = JSON.parse(storedContentScrollPositions);
+      try {
+        const storedWindowScrollPositions = sessionStorage.getItem(windowPosKey);
+        const storedContentScrollPositions = sessionStorage.getItem(contentPosKey);
+        if (storedWindowScrollPositions) {
+          windowScrollPositions.current = JSON.parse(storedWindowScrollPositions);
+        }
+        if (storedContentScrollPositions) {
+          contentScrollPositions.current = JSON.parse(storedContentScrollPositions);
+        }
+      } catch {
+        // ignore corrupted / inaccessible sessionStorage
       }
     }
 

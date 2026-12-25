@@ -106,6 +106,14 @@ const cookieSet = (key: string, value: string | null): void => {
 
 // --- IndexedDB ---
 
+const closeDbSafely = (db: IDBDatabase | null | undefined): void => {
+  try {
+    db?.close?.();
+  } catch {
+    // ignore
+  }
+};
+
 const openDb = (): Promise<IDBDatabase | null> =>
   new Promise((resolve) => {
     if (typeof indexedDB === 'undefined') {
@@ -117,6 +125,8 @@ const openDb = (): Promise<IDBDatabase | null> =>
       if (!done) {
         done = true;
         resolve(db);
+      } else if (db) {
+        closeDbSafely(db);
       }
     };
     const timer = setTimeout(() => finish(null), IDB_TIMEOUT_MS);
@@ -148,7 +158,15 @@ const idbGetAll = async (): Promise<Record<string, string>> => {
   if (!db) return {};
   return new Promise((resolve) => {
     const out: Record<string, string> = {};
-    const timer = setTimeout(() => resolve(out), IDB_TIMEOUT_MS);
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      closeDbSafely(db);
+      resolve(out);
+    };
+    const timer = setTimeout(finish, IDB_TIMEOUT_MS);
     try {
       const tx = db.transaction(IDB_STORE, 'readonly');
       const store = tx.objectStore(IDB_STORE);
@@ -158,17 +176,11 @@ const idbGetAll = async (): Promise<Record<string, string>> => {
           if (typeof req.result === 'string') out[key] = req.result;
         };
       });
-      tx.oncomplete = () => {
-        clearTimeout(timer);
-        resolve(out);
-      };
-      tx.onerror = () => {
-        clearTimeout(timer);
-        resolve(out);
-      };
+      tx.oncomplete = finish;
+      tx.onerror = finish;
+      tx.onabort = finish;
     } catch {
-      clearTimeout(timer);
-      resolve(out);
+      finish();
     }
   });
 };
@@ -177,7 +189,15 @@ const idbWrite = async (entries: Record<string, string | null>): Promise<void> =
   const db = await openDb();
   if (!db) return;
   await new Promise<void>((resolve) => {
-    const timer = setTimeout(() => resolve(), IDB_TIMEOUT_MS);
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      closeDbSafely(db);
+      resolve();
+    };
+    const timer = setTimeout(finish, IDB_TIMEOUT_MS);
     try {
       const tx = db.transaction(IDB_STORE, 'readwrite');
       const store = tx.objectStore(IDB_STORE);
@@ -185,17 +205,11 @@ const idbWrite = async (entries: Record<string, string | null>): Promise<void> =
         if (value == null) store.delete(key);
         else store.put(value, key);
       });
-      tx.oncomplete = () => {
-        clearTimeout(timer);
-        resolve();
-      };
-      tx.onerror = () => {
-        clearTimeout(timer);
-        resolve();
-      };
+      tx.oncomplete = finish;
+      tx.onerror = finish;
+      tx.onabort = finish;
     } catch {
-      clearTimeout(timer);
-      resolve();
+      finish();
     }
   });
 };

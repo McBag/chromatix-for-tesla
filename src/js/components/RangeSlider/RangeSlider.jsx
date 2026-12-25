@@ -44,7 +44,8 @@ export const RangeSlider = ({
   handleMouseUp,
 }) => {
   const colorClass = 'color' + color.charAt(0).toUpperCase() + color.slice(1);
-  const widthPercent = ((value - min) / (max - min)) * 100;
+  const span = max - min;
+  const widthPercent = span > 0 ? Math.min(100, Math.max(0, ((value - min) / span) * 100)) : 0;
 
   const handleChangeRef = useRef(handleChange);
   handleChangeRef.current = handleChange;

@@ -617,5 +617,25 @@ describe('Testing "player.dash" module', () => {
       expect(mockMediaPlayer.initialize).toHaveBeenCalledTimes(1);
       expect(mockMediaPlayer.initialize.mock.calls[0][1]).toBe('http://example.com/manifest2.mpd');
     });
+
+    test('pause() and unload() clear pending handleBecameHidden burst timers', async () => {
+      vi.useFakeTimers();
+      try {
+        defaultInit();
+        player.loadTrack('http://example.com/manifest.mpd', 0, true, 180000);
+        await vi.advanceTimersByTimeAsync(50);
+
+        player.handleBecameHidden();
+        mockMediaPlayer.play.mockClear();
+
+        // Pause clears the 12 scheduled hidden-burst timers
+        player.pause();
+        elementA().paused = true;
+        vi.advanceTimersByTime(130000);
+        expect(mockMediaPlayer.play).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 });

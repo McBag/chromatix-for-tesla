@@ -410,7 +410,7 @@ const effects = (dispatch) => {
 
     dismissErrorLogin(payload, rootState) {
       // console.log('%c--- dismissErrorLogin ---', 'color:#07a098');
-      if (rootState.appModel.isInited) {
+      if (rootState.appModel.inited) {
         dispatch.appModel.setAppState({
           errorLogin: false,
         });
@@ -787,6 +787,7 @@ const effects = (dispatch) => {
         allArtistGenreItems,
         allArtistStyleItems,
         allArtistMoodItems,
+        allArtistTagItems,
       });
     },
 
@@ -996,10 +997,12 @@ const effects = (dispatch) => {
       dispatch.appModel.setAppState({
         allArtistAlbums,
         allArtistRelatedAlbums,
+        allArtistAppearanceAlbums,
         allAlbumCollectionItems,
         allAlbumGenreItems,
         allAlbumStyleItems,
         allAlbumMoodItems,
+        allAlbumTagItems,
       });
     },
 

@@ -25,13 +25,31 @@ import store, { flushStorePersistence } from 'js/store/store';
 
 const isLocal = import.meta.env.VITE_ENV === 'local';
 const MAX_PLAYBACK_RECOVERIES = 5;
+const FIXED_PREBUFFER_TRACKS = 1;
 let playbackRecoveryCount = 0;
 let loadstartTimeoutId = null;
+let errorNextTimeoutId = null;
+let adjacentPrefetchTimerIds = [];
+let lifecycleListenersBound = false;
 
 const clearLoadStartTimer = () => {
   if (loadstartTimeoutId != null) {
     clearTimeout(loadstartTimeoutId);
     loadstartTimeoutId = null;
+  }
+};
+
+const clearErrorNextTimer = () => {
+  if (errorNextTimeoutId != null) {
+    clearTimeout(errorNextTimeoutId);
+    errorNextTimeoutId = null;
+  }
+};
+
+const clearAdjacentPrefetchTimers = () => {
+  if (adjacentPrefetchTimerIds.length > 0) {
+    adjacentPrefetchTimerIds.forEach((id) => window.clearTimeout(id));
+    adjacentPrefetchTimerIds = [];
   }
 };
 
@@ -158,14 +176,17 @@ const resolveAdjacentAlbum = async (rootState, { libraryId, playingAlbumId, play
 
 /** Schedule prefetch retries — Tesla background tabs throttle a single setTimeout(0). */
 const scheduleAdjacentPrefetch = (dispatch, delaysMs = [0, 1500, 5000, 15000, 30000]) => {
+  clearAdjacentPrefetchTimers();
   delaysMs.forEach((ms) => {
-    window.setTimeout(() => {
+    const id = window.setTimeout(() => {
+      adjacentPrefetchTimerIds = adjacentPrefetchTimerIds.filter((t) => t !== id);
       try {
         dispatch.playerModel.prefetchAdjacentAlbum();
       } catch {
         // ignore
       }
     }, ms);
+    adjacentPrefetchTimerIds.push(id);
   });
 };
 
@@ -252,7 +273,6 @@ const effects = (dispatch) => ({
       onEnded,
       onError: dispatch.playerModel.playerError,
     });
-    playerX.setPrebufferTrackCount?.(rootState.sessionModel.prebufferTrackCount ?? 2);
     playerX.setGaplessEnabled?.(rootState.sessionModel.optionGaplessPlayback !== false);
     playerX.hydratePauseLockState();
     if (playerX.isManualPause()) {
@@ -277,35 +297,37 @@ const effects = (dispatch) => ({
       playerInited: true,
     });
 
-    // handle quit — save live progress and unload so streams do not linger after navigation away
-    window.addEventListener('beforeunload', () => {
-      const liveProgress = playerX.getPlaybackProgressMs();
-      if (liveProgress > 0) {
-        dispatch.sessionModel.setPlayingTrackProgress(liveProgress);
-      }
-      flushStorePersistence();
-      dispatch.playerModel.playerLogQuit();
-      playerX.unload();
-    });
+    if (!lifecycleListenersBound) {
+      lifecycleListenersBound = true;
+      // handle quit — save live progress and unload so streams do not linger after navigation away
+      window.addEventListener('beforeunload', () => {
+        const liveProgress = playerX.getPlaybackProgressMs();
+        if (liveProgress > 0) {
+          dispatch.sessionModel.setPlayingTrackProgress(liveProgress);
+        }
+        flushStorePersistence();
+        dispatch.playerModel.playerLogQuit();
+        playerX.unload();
+      });
 
-    // Tesla may discard the tab without beforeunload. Save the live position (the store
-    // only gets it every 30 s while playing) so a reload resumes at the right spot.
-    const saveLiveProgress = () => {
-      const liveProgress = playerX.getPlaybackProgressMs();
-      if (liveProgress > 0) {
-        dispatch.sessionModel.setPlayingTrackProgress(liveProgress);
-      }
-      flushStorePersistence();
-    };
-    window.addEventListener('pagehide', saveLiveProgress);
-    document.addEventListener('visibilitychange', () => {
-      if (document.hidden) saveLiveProgress();
-    });
+      // Tesla may discard the tab without beforeunload. Save the live position (the store
+      // only gets it every 30 s while playing) so a reload resumes at the right spot.
+      const saveLiveProgress = () => {
+        const liveProgress = playerX.getPlaybackProgressMs();
+        if (liveProgress > 0) {
+          dispatch.sessionModel.setPlayingTrackProgress(liveProgress);
+        }
+        flushStorePersistence();
+      };
+      window.addEventListener('pagehide', saveLiveProgress);
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) saveLiveProgress();
+      });
+    }
   },
 
   playerRefresh(payload, rootState) {
     console.log('%c--- playerRefresh ---', 'color:#5c16b1');
-    playerX.setPrebufferTrackCount?.(rootState.sessionModel.prebufferTrackCount ?? 2);
     playerX.setGaplessEnabled?.(rootState.sessionModel.optionGaplessPlayback !== false);
     dispatch.playerModel.volumeRefresh();
     const playingTrackIndex = rootState.sessionModel.playingTrackIndex;
@@ -357,6 +379,8 @@ const effects = (dispatch) => ({
   playerUnload(payload, rootState) {
     console.log('%c--- playerUnload ---', 'color:#5c16b1');
     clearLoadStartTimer();
+    clearErrorNextTimer();
+    clearAdjacentPrefetchTimers();
     dispatch.playerModel.setPlayerState({
       playerPlaying: false,
       playerLoading: false,
@@ -379,8 +403,13 @@ const effects = (dispatch) => ({
       return;
     }
 
+    const MEDIA_ERR_ABORTED = typeof MediaError !== 'undefined' ? MediaError.MEDIA_ERR_ABORTED : 1;
+    const MEDIA_ERR_NETWORK = typeof MediaError !== 'undefined' ? MediaError.MEDIA_ERR_NETWORK : 2;
+    const MEDIA_ERR_DECODE = typeof MediaError !== 'undefined' ? MediaError.MEDIA_ERR_DECODE : 3;
+    const MEDIA_ERR_SRC_NOT_SUPPORTED = typeof MediaError !== 'undefined' ? MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED : 4;
+
     // Intentional abort during loadTrack src change — not a real error.
-    if (mediaError?.code === MediaError.MEDIA_ERR_ABORTED) {
+    if (mediaError?.code === MEDIA_ERR_ABORTED) {
       return;
     }
 
@@ -390,19 +419,19 @@ const effects = (dispatch) => ({
     // Attempt to determine the error type
     if (mediaError) {
       switch (mediaError.code) {
-        case MediaError.MEDIA_ERR_ABORTED:
+        case MEDIA_ERR_ABORTED:
           errorCode = 'MEDIA_ERR_ABORTED';
           errorMessage = 'Fetching process aborted by user';
           break;
-        case MediaError.MEDIA_ERR_NETWORK:
+        case MEDIA_ERR_NETWORK:
           errorCode = 'MEDIA_ERR_NETWORK';
           errorMessage = 'Network error occurred while fetching the media';
           break;
-        case MediaError.MEDIA_ERR_DECODE:
+        case MEDIA_ERR_DECODE:
           errorCode = 'MEDIA_ERR_DECODE';
           errorMessage = 'Media decoding error - file might be corrupted or unsupported format';
           break;
-        case MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED:
+        case MEDIA_ERR_SRC_NOT_SUPPORTED:
           errorCode = 'MEDIA_ERR_SRC_NOT_SUPPORTED';
           errorMessage = 'Media source not supported - check format or CORS issues';
           break;
@@ -417,8 +446,7 @@ const effects = (dispatch) => ({
     const playerTrackLoaded = rootState.playerModel.playerTrackLoaded;
     const playerPlaying = rootState.playerModel.playerPlaying;
     const manualPause = rootState.sessionModel._manualPause;
-    const isTransient =
-      mediaError?.code === MediaError.MEDIA_ERR_NETWORK || mediaError?.code === MediaError.MEDIA_ERR_DECODE;
+    const isTransient = mediaError?.code === MEDIA_ERR_NETWORK || mediaError?.code === MEDIA_ERR_DECODE;
 
     // Always log the error so we can diagnose it
     console.error('%c--- player - error ---', 'color:#f00', {
@@ -459,11 +487,18 @@ const effects = (dispatch) => ({
       }
 
       // Unknown / "format" error: offline loads fail like that too. Only skip the track
-      // when the server is reachable (a really broken file).
+      // when the server is reachable (a really broken file) and the same track is still active.
       const failedSrc = playerElement.src;
+      const failedTrackIndex = rootState.sessionModel.playingTrackIndex;
+      const failedTrackKey = rootState.sessionModel.playingTrackKeys?.[failedTrackIndex];
       playerX.probeNetwork(failedSrc).then((reachable) => {
         const latest = store.getState();
         if (latest.sessionModel._manualPause || playerX.isManualPause()) return;
+        const latestIndex = latest.sessionModel.playingTrackIndex;
+        const latestKey = latest.sessionModel.playingTrackKeys?.[latestIndex];
+        if (latestIndex !== failedTrackIndex || latestKey !== failedTrackKey) return;
+        const currentEl = playerX.getCurrentPlayerElement?.();
+        if (currentEl && currentEl.src && failedSrc && currentEl.src !== failedSrc) return;
         if (!reachable) {
           playerX.noteNetworkFailure(action === 'probe-transient' ? 'dash-error' : 'load-failed-unreachable');
           return;
@@ -568,7 +603,9 @@ const effects = (dispatch) => ({
           playingRepeatOnce: false,
         });
       }
-      setTimeout(function () {
+      clearErrorNextTimer();
+      errorNextTimeoutId = setTimeout(function () {
+        errorNextTimeoutId = null;
         dispatch.playerModel.playerErrorNext();
       }, 700);
     }
@@ -726,6 +763,10 @@ const effects = (dispatch) => ({
     // handle playing an album before tracks are loaded
     if (!currentAlbumTracks) {
       await bridge.getAlbumTracks(libraryId, albumId);
+      const loadedAlbumTracks = store.getState().appModel.allAlbumTracks[libraryId + '-' + albumId];
+      if (!loadedAlbumTracks || loadedAlbumTracks.length === 0) {
+        return;
+      }
       await dispatch.playerModel.playerLoadAlbum(payload);
       return;
     }
@@ -785,6 +826,10 @@ const effects = (dispatch) => ({
     // handle playing a playlist before tracks are loaded
     if (!currentPlaylistTracks) {
       await bridge.getPlaylistTracks(libraryId, playlistId);
+      const loadedPlaylistTracks = store.getState().appModel.allPlaylistTracks[libraryId + '-' + playlistId];
+      if (!loadedPlaylistTracks || loadedPlaylistTracks.length === 0) {
+        return;
+      }
       dispatch.playerModel.playerLoadPlaylist(payload);
       return;
     }
@@ -823,6 +868,12 @@ const effects = (dispatch) => ({
     // handle playing a folder before tracks are loaded
     if (!currentFolderItems) {
       await bridge.getFolderItems(folderId);
+      const loadedFolderItems = store
+        .getState()
+        .appModel.allFolderItems[libraryId + '-' + folderId]?.filter((entry) => entry.kind === 'track');
+      if (!loadedFolderItems || loadedFolderItems.length === 0) {
+        return;
+      }
       dispatch.playerModel.playerLoadFolder(payload);
       return;
     }
@@ -851,6 +902,8 @@ const effects = (dispatch) => ({
 
   playerLoadTrackList(payload, rootState) {
     // console.log('%c--- playerLoadTrackList ---', 'color:#5c16b1');
+    clearErrorNextTimer();
+    clearAdjacentPrefetchTimers();
     dispatch.playerModel.setPlayerState({
       playerPlaying: true,
       playerTrackLoaded: true,
@@ -886,6 +939,7 @@ const effects = (dispatch) => ({
 
   playerLoadIndex(payload, rootState) {
     // console.log('%c--- playerLoadIndex ---', 'color:#5c16b1');
+    clearErrorNextTimer();
     try {
       const currentService = rootState.appModel.currentService;
       const disableRepeatOnceOnTrackChange = rootState.sessionModel.disableRepeatOnceOnTrackChange;
@@ -1062,6 +1116,7 @@ const effects = (dispatch) => ({
       dispatch.sessionModel.setPlayingTrackProgress(liveProgress);
     }
     clearLoadStartTimer();
+    clearErrorNextTimer();
     dispatch.sessionModel.setSessionState({ _manualPause: true });
     playerX.pause(pauseSource);
     // log playback state to server
@@ -1123,6 +1178,8 @@ const effects = (dispatch) => ({
       dispatch.sessionModel.setPlayingTrackProgress(liveProgress);
     }
     clearLoadStartTimer();
+    clearErrorNextTimer();
+    clearAdjacentPrefetchTimers();
     dispatch.sessionModel.setSessionState({ _manualPause: true });
     playerX.hardStop();
     dispatch.playerModel.setPlayerState({
@@ -1288,10 +1345,8 @@ const effects = (dispatch) => ({
     const playingTrackList = rootState.sessionModel.playingTrackList;
     const playingRepeatAll = rootState.sessionModel.playingRepeatAll;
     const playingRepeatOnce = rootState.sessionModel.playingRepeatOnce;
-    const prebufferTrackCount = rootState.sessionModel.prebufferTrackCount ?? 2;
     const optionGaplessPlayback = rootState.sessionModel.optionGaplessPlayback !== false;
 
-    playerX.setPrebufferTrackCount?.(prebufferTrackCount);
     playerX.setGaplessEnabled?.(optionGaplessPlayback);
 
     if (playingTrackIndex == null || !playingTrackKeys || !playingTrackList) {
@@ -1316,7 +1371,7 @@ const effects = (dispatch) => ({
 
     const currentTrack = resolveTrack(playingTrackIndex);
     const total = playingTrackCount ?? playingTrackKeys.length;
-    const maxLookahead = Math.min(3, Math.max(1, Number(prebufferTrackCount) || 2));
+    const maxLookahead = FIXED_PREBUFFER_TRACKS;
     const upcomingTracks = [];
 
     if (playingRepeatOnce) {
@@ -1795,10 +1850,6 @@ export const playerModel = {
 // ======================================================================
 // HELPER FUNCTIONS
 // ======================================================================
-
-const toUpperFirst = (string) => {
-  return string?.charAt(0).toUpperCase() + string?.slice(1);
-};
 
 // Prepares a track for playback using the current connection details, since a restored queue may
 // predate the current login. Plex gets a freshly computed dashSrc; Jellyfin gets the current access

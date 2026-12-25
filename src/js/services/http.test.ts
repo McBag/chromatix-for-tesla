@@ -124,4 +124,22 @@ describe('Testing "http" fetch wrapper', () => {
     vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new TypeError('Failed to fetch'));
     await expect(http.get('https://example.com/down')).rejects.toMatchObject({ code: 'ERR_NETWORK' });
   });
+
+  test('Removes external AbortSignal listener after a timed request completes', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+
+    const controller = new AbortController();
+    const addSpy = vi.spyOn(controller.signal, 'addEventListener');
+    const removeSpy = vi.spyOn(controller.signal, 'removeEventListener');
+
+    await http.get('https://example.com/timed', { timeout: 5000, signal: controller.signal });
+
+    expect(addSpy).toHaveBeenCalledWith('abort', expect.any(Function), { once: true });
+    expect(removeSpy).toHaveBeenCalledWith('abort', addSpy.mock.calls[0][1]);
+  });
 });

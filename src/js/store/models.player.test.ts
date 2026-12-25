@@ -26,6 +26,8 @@ vi.mock('js/services/bridge', () => ({
   logPlaybackProgress: vi.fn(),
   logPlaybackStop: vi.fn(),
   logPlaybackQuit: vi.fn(),
+  getAlbumTracks: vi.fn(async () => undefined),
+  getPlaylistTracks: vi.fn(async () => undefined),
 }));
 
 vi.mock('js/services/player', () => ({
@@ -51,10 +53,13 @@ vi.mock('js/services/player', () => ({
   loadTrack: vi.fn(() => true),
   setNextTrack: vi.fn(),
   setUpcomingTracks: vi.fn(),
-  setPrebufferTrackCount: vi.fn(),
   setGaplessEnabled: vi.fn(),
   hasActiveSource: vi.fn(() => Boolean(mockElement.src && !mockElement.error)),
   isGaplessActive: vi.fn(() => false),
+  isBrowserOffline: vi.fn(() => false),
+  isNetworkStallActive: vi.fn(() => false),
+  probeNetwork: vi.fn(async () => true),
+  noteNetworkFailure: vi.fn(),
   setAdvanceLatchKey: vi.fn(),
 }));
 
@@ -67,6 +72,7 @@ vi.mock('js/store/store', () => ({
   flushStorePersistence: vi.fn(),
 }));
 
+import * as bridge from 'js/services/bridge';
 import * as playerX from 'js/services/player';
 import { playerModel } from './models.player';
 
@@ -79,8 +85,9 @@ const createPlayerTestStore = (sessionOverrides: Record<string, unknown> = {}) =
           volumeLevel: 100,
           volumeMuted: false,
           _manualPause: false,
-          prebufferTrackCount: 2,
           optionGaplessPlayback: true,
+          currentLibrary: { libraryId: 'lib1' },
+          currentServer: { serverId: 'srv1' },
           playingRepeatAll: false,
           playingRepeatOnce: false,
           playingTrackIndex: 0,
@@ -106,8 +113,15 @@ const createPlayerTestStore = (sessionOverrides: Record<string, unknown> = {}) =
           currentService: 'plex',
           serverBaseUrl: 'https://example.com',
           userToken: 'tok',
+          allAlbumTracks: {},
+          allPlaylistTracks: {},
+          allFolderItems: {},
         },
-        reducers: {},
+        reducers: {
+          addNotification(state: Record<string, unknown>) {
+            return state;
+          },
+        },
       },
     },
   });
@@ -223,7 +237,7 @@ describe('playerModel playerLoading state hygiene', () => {
     expect(store.getState().playerModel.playerLoading).toBe(false);
   });
 
-  test('updateNextTrack forwards 1..3 upcoming tracks and settings (normal, Repeat-1, Repeat-All)', () => {
+  test('updateNextTrack always forwards exactly 1 upcoming track even with legacy prebufferTrackCount', () => {
     const tracks = [1, 2, 3, 4].map((n) => ({
       trackId: `t${n}`,
       title: `Track ${n}`,
@@ -232,7 +246,7 @@ describe('playerModel playerLoading state hygiene', () => {
     }));
 
     const store = createPlayerTestStore({
-      prebufferTrackCount: 3,
+      prebufferTrackCount: 3, // legacy value in localStorage must be ignored
       optionGaplessPlayback: true,
       playingTrackIndex: 0,
       playingTrackKeys: [0, 1, 2, 3],
@@ -243,12 +257,9 @@ describe('playerModel playerLoading state hygiene', () => {
     vi.mocked(playerX.setUpcomingTracks).mockClear();
     store.dispatch.playerModel.updateNextTrack();
 
-    expect(playerX.setPrebufferTrackCount).toHaveBeenLastCalledWith(3);
     expect(playerX.setGaplessEnabled).toHaveBeenLastCalledWith(true);
     expect(playerX.setUpcomingTracks).toHaveBeenLastCalledWith(expect.objectContaining({ src: tracks[0].src }), [
       expect.objectContaining({ src: tracks[1].src }),
-      expect.objectContaining({ src: tracks[2].src }),
-      expect.objectContaining({ src: tracks[3].src }),
     ]);
 
     // Repeat-1: upcoming window contains only the current track
@@ -258,7 +269,7 @@ describe('playerModel playerLoading state hygiene', () => {
       expect.objectContaining({ src: tracks[0].src }),
     ]);
 
-    // Repeat-All at last track wraps around to Track 1 & Track 2 when prebufferTrackCount=2
+    // Repeat-All at last track wraps around to Track 1 only (fixed 1-track lookahead)
     store.dispatch.sessionModel.setSessionState({
       playingRepeatOnce: false,
       playingRepeatAll: true,
@@ -267,11 +278,85 @@ describe('playerModel playerLoading state hygiene', () => {
       optionGaplessPlayback: false,
     });
     store.dispatch.playerModel.updateNextTrack();
-    expect(playerX.setPrebufferTrackCount).toHaveBeenLastCalledWith(2);
     expect(playerX.setGaplessEnabled).toHaveBeenLastCalledWith(false);
     expect(playerX.setUpcomingTracks).toHaveBeenLastCalledWith(expect.objectContaining({ src: tracks[3].src }), [
       expect.objectContaining({ src: tracks[0].src }),
-      expect.objectContaining({ src: tracks[1].src }),
     ]);
+  });
+
+  test('playerLoadAlbum and playerLoadPlaylist stop cleanly instead of infinitely recursing when tracks fail to load', async () => {
+    const store = createPlayerTestStore();
+    vi.mocked(bridge.getAlbumTracks).mockClear();
+    vi.mocked(bridge.getPlaylistTracks).mockClear();
+
+    await store.dispatch.playerModel.playerLoadAlbum({ albumId: 'missing-album' });
+    await store.dispatch.playerModel.playerLoadPlaylist({ playlistId: 'missing-playlist' });
+
+    expect(bridge.getAlbumTracks).toHaveBeenCalledTimes(1);
+    expect(bridge.getPlaylistTracks).toHaveBeenCalledTimes(1);
+  });
+
+  test('stale probeNetwork resolution after switching tracks does not skip the newly selected track', async () => {
+    const tracks = [
+      { trackId: 't1', title: 'Track 1', artist: 'Artist', src: 'https://example.com/t1.flac' },
+      { trackId: 't2', title: 'Track 2', artist: 'Artist', src: 'https://example.com/t2.flac' },
+      { trackId: 't3', title: 'Track 3', artist: 'Artist', src: 'https://example.com/t3.flac' },
+    ];
+    let resolveProbe!: (reachable: boolean) => void;
+    vi.mocked(playerX.probeNetwork).mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveProbe = resolve;
+        })
+    );
+
+    const store = createPlayerTestStore({
+      playingTrackIndex: 0,
+      playingTrackKeys: [0, 1, 2],
+      playingTrackCount: 3,
+      playingTrackList: tracks,
+    });
+    store.dispatch.playerModel.playerInit();
+    store.dispatch.playerModel.setPlayerState({ playerPlaying: true, playerTrackLoaded: true });
+
+    mockElement.src = tracks[0].src;
+    mockElement.error = { code: 4, message: 'unsupported' };
+    store.dispatch.playerModel.playerError({ event: new Event('error'), playerElement: mockElement });
+
+    // User switches to Track 2 before probeNetwork settles
+    mockElement.src = tracks[1].src;
+    mockElement.error = null;
+    store.dispatch.playerModel.playerLoadIndex({ index: 1, play: true });
+
+    resolveProbe(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    vi.advanceTimersByTime(1000);
+
+    // Must still be on Track 2 without error flag or skipping to Track 3
+    expect(store.getState().sessionModel.playingTrackIndex).toBe(1);
+    expect(store.getState().playerModel.playerTrackError).toBe(false);
+  });
+
+  test('loading another track cancels any pending 700ms playerErrorNext auto-skip timer', () => {
+    const tracks = [
+      { trackId: 't1', title: 'Track 1', artist: 'Artist', src: 'https://example.com/t1.flac' },
+      { trackId: 't2', title: 'Track 2', artist: 'Artist', src: 'https://example.com/t2.flac' },
+      { trackId: 't3', title: 'Track 3', artist: 'Artist', src: 'https://example.com/t3.flac' },
+    ];
+    const store = createPlayerTestStore({
+      playingTrackIndex: 0,
+      playingTrackKeys: [0, 1, 2],
+      playingTrackCount: 3,
+      playingTrackList: tracks,
+    });
+    store.dispatch.playerModel.setPlayerState({ playerPlaying: true, playerTrackLoaded: true });
+
+    store.dispatch.playerModel.playerErrorPlayback(true);
+    // User manually selects Track 2 before the 700ms auto-skip fires
+    store.dispatch.playerModel.playerLoadIndex({ index: 1, play: true });
+    vi.advanceTimersByTime(1000);
+
+    expect(store.getState().sessionModel.playingTrackIndex).toBe(1);
   });
 });

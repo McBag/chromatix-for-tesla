@@ -426,10 +426,25 @@ export const watchStore = (store: any): void => {
 // CONTROL BAR HEIGHT
 // ----------------------------------------------------------------------
 
+let controlBarWatchTimer: number | null = null;
+let controlBarObserver: ResizeObserver | null = null;
+
+const stopControlBarWatch = (): void => {
+  if (controlBarWatchTimer != null) {
+    window.clearInterval(controlBarWatchTimer);
+    controlBarWatchTimer = null;
+  }
+  if (controlBarObserver) {
+    controlBarObserver.disconnect();
+    controlBarObserver = null;
+  }
+};
+
 const watchControlBar = (): void => {
+  stopControlBarWatch();
   let observed: Element | null = null;
   let lastHeight = -1;
-  const ro =
+  controlBarObserver =
     typeof ResizeObserver !== 'undefined'
       ? new ResizeObserver((items) => {
           const h = Math.round(items[0]?.contentRect?.height ?? -1);
@@ -439,13 +454,16 @@ const watchControlBar = (): void => {
           }
         })
       : null;
-  window.setInterval(() => {
-    if (!active) return;
+  controlBarWatchTimer = window.setInterval(() => {
+    if (!active) {
+      stopControlBarWatch();
+      return;
+    }
     const el = document.querySelector('[data-debug-controlbar]');
-    if (el && el !== observed && ro) {
-      if (observed) ro.unobserve(observed);
+    if (el && el !== observed && controlBarObserver) {
+      if (observed) controlBarObserver.unobserve(observed);
       observed = el;
-      ro.observe(el);
+      controlBarObserver.observe(el);
     }
   }, 1000);
 };
@@ -635,6 +653,11 @@ const buildOverlay = (): void => {
   close.onclick = () => {
     active = false;
     stopDebugLogging();
+    stopControlBarWatch();
+    if (persistTimer != null) {
+      window.clearTimeout(persistTimer);
+      persistTimer = null;
+    }
     try {
       localStorage.removeItem(FLAG_KEY);
       sessionStorage.removeItem(STORAGE_KEY);

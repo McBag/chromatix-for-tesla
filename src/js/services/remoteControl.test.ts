@@ -250,6 +250,21 @@ describe('remoteControl command execution', () => {
     });
   });
 
+  test('playTrack fallback maps playingTrackList index through playingTrackKeys when shuffled', async () => {
+    const { deps, dispatch } = makeMockDeps({
+      sessionModel: {
+        playingShuffle: true,
+        playingTrackKeys: [1, 0], // shuffled order: queue index 0 = list[1] (t2), queue index 1 = list[0] (t1)
+        playingTrackIndex: 0,
+      },
+    });
+
+    const res = await executeRemoteCommand({ id: 16, command: 'playTrack', trackId: 't1' }, deps);
+    expect(res.ok).toBe(true);
+    // t1 is at playingTrackList[0], which is at playingTrackKeys[1] -> queue index 1
+    expect(dispatch.playerModel.playerLoadIndex).toHaveBeenCalledWith({ index: 1, play: true, progress: 0 });
+  });
+
   test('returns ok=false when search finds no matching item', async () => {
     const { deps } = makeMockDeps();
     (deps.searchLibraryResults as any).mockResolvedValue([]);
@@ -397,6 +412,37 @@ describe('remoteControl polling client', () => {
     // Advancing further produces zero extra requests
     await vi.advanceTimersByTimeAsync(10000);
     expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  test('stop() while a 401 poll is in flight keeps status inactive instead of flipping to unauthorized', async () => {
+    const { deps } = makeMockDeps();
+    let resolveFetch!: (res: any) => void;
+    const fetchMock = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveFetch = resolve;
+        })
+    );
+
+    const client = createRemoteControlClient({
+      token: 'wrong-token',
+      deps,
+      pollIntervalMs: 1000,
+      maxConsecutive401: 1,
+      fetchImpl: fetchMock as any,
+    });
+
+    client.start();
+    expect(getRemoteStatus()).toBe('active');
+
+    // Stop before the in-flight 401 resolves
+    client.stop();
+    expect(getRemoteStatus()).toBe('inactive');
+
+    resolveFetch({ ok: false, status: 401, json: async () => ({ error: 'unauthorized' }) });
+    await vi.advanceTimersByTimeAsync(10);
+
+    expect(getRemoteStatus()).toBe('inactive');
   });
 });
 

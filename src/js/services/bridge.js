@@ -2930,21 +2930,24 @@ export const logPlaybackPause = (currentTrack, currentTime) => {
 };
 
 export const logPlaybackStop = (currentTrack) => {
-  const { duration } = currentTrack;
+  const { duration } = currentTrack || {};
   logPlaybackStatus(currentTrack, 'stopped', duration);
 };
 
 export const logPlaybackStatus = (currentTrack, state, currentTime) => {
   const optionLogPlaybackToServer = store.getState().sessionModel.optionLogPlaybackToServer;
   if (optionLogPlaybackToServer) {
-    const accessToken = store.getState().sessionModel.currentServer.accessToken;
+    const currentServer = store.getState().sessionModel.currentServer;
     const currentService = store.getState().appModel.currentService;
     const serverBaseUrl = store.getState().appModel.serverBaseUrl;
+    const tools = serviceTools[currentService];
+    if (!currentServer?.accessToken || !serverBaseUrl || !tools?.logPlaybackStatus) return;
+    const accessToken = currentServer.accessToken;
     const sessionId = store.getState().sessionModel.sessionId;
-    const userId = currentService === 'jellyfin' ? store.getState().appModel.currentAccount.userId : null;
+    const userId = currentService === 'jellyfin' ? store.getState().appModel.currentAccount?.userId : null;
     const { trackId, trackKey, duration } = currentTrack || {};
 
-    serviceTools[currentService]
+    tools
       .logPlaybackStatus({
         accessToken,
         currentTime,
@@ -2966,14 +2969,17 @@ export const logPlaybackStatus = (currentTrack, state, currentTime) => {
 export const logPlaybackQuit = (currentTrack, currentTime) => {
   const optionLogPlaybackToServer = store.getState().sessionModel.optionLogPlaybackToServer;
   if (optionLogPlaybackToServer) {
-    const accessToken = store.getState().sessionModel.currentServer.accessToken;
+    const currentServer = store.getState().sessionModel.currentServer;
     const currentService = store.getState().appModel.currentService;
     const serverBaseUrl = store.getState().appModel.serverBaseUrl;
+    const tools = serviceTools[currentService];
+    if (!currentServer?.accessToken || !serverBaseUrl || !tools?.logPlaybackQuit) return;
+    const accessToken = currentServer.accessToken;
     const sessionId = store.getState().sessionModel.sessionId;
-    const userId = currentService === 'jellyfin' ? store.getState().appModel.currentAccount.userId : null;
+    const userId = currentService === 'jellyfin' ? store.getState().appModel.currentAccount?.userId : null;
     const { trackId, trackKey, duration } = currentTrack || {};
 
-    serviceTools[currentService].logPlaybackQuit({
+    tools.logPlaybackQuit({
       accessToken,
       currentTime,
       duration,

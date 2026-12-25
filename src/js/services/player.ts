@@ -280,24 +280,16 @@ export const setNextTrack = (track: PlayerTrack | string | null): void => {
 };
 
 /**
- * Configure multi-track pre-buffering and gapless next-track scheduling for the
- * active queue window (current track + next 1..3 tracks).
+ * Configure single-track pre-buffering and gapless next-track scheduling for the
+ * active queue window (current track + next 1 upcoming track).
  */
 export const setUpcomingTracks = (currentTrack: PlayerTrack | null, upcomingTracks: PlayerTrack[]): void => {
   const currentSrc = currentTrack && !isDashTrack(currentTrack) && currentTrack.src ? currentTrack.src : null;
   const firstTrack = upcomingTracks?.[0] ?? null;
   // Never let native gapless/standby jump over a DASH Track +1 to a native Track +2.
   const firstNativeNext = firstTrack && !isDashTrack(firstTrack) && firstTrack.src ? firstTrack.src : null;
-  const upcomingNativeSrcs: string[] = [];
-  for (const track of upcomingTracks || []) {
-    if (!track?.src || isDashTrack(track)) continue;
-    upcomingNativeSrcs.push(track.src);
-  }
+  const upcomingNativeSrcs = firstNativeNext ? [firstNativeNext] : [];
   nativeX.setUpcomingTracks(currentSrc, upcomingNativeSrcs, firstNativeNext);
-};
-
-export const setPrebufferTrackCount = (count: number): void => {
-  nativeX.setPrebufferTrackCount(count);
 };
 
 export const setGaplessEnabled = (enabled: boolean): void => {

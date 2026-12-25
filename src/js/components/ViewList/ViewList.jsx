@@ -151,7 +151,7 @@ const ViewListTracks = ({
   const playingTrackIndex = useSelector(({ sessionModel }) => sessionModel.playingTrackIndex);
   const playingTrackKeys = useSelector(({ sessionModel }) => sessionModel.playingTrackKeys);
 
-  const playingTrackCurrent = playingTrackList?.[playingTrackKeys[playingTrackIndex]];
+  const playingTrackCurrent = playingTrackList?.[playingTrackKeys?.[playingTrackIndex]];
 
   const { tableVariant, tableOptions, gridTemplateColumns, handleSortFunction } = useTableOptions(
     variant,
@@ -199,7 +199,7 @@ const ViewListTracks = ({
         (playingAlbumId === albumId || (!playingAlbumId && !albumId)) &&
         (playingPlaylistId === playlistId || (!playingPlaylistId && !playlistId)) &&
         (playingFolderId === folderId || (!playingFolderId && !folderId)) &&
-        playingTrackCurrent.trackId === trackId
+        playingTrackCurrent?.trackId === trackId
       );
     },
 
@@ -504,9 +504,6 @@ const rowHeightDefault = 50;
 const rowHeightSmall = 39;
 const fixedElementCount = 1; // 1 for the header
 
-// State
-let innerRef;
-
 const TableBodyVirtual = ({
   entries,
   collectionId,
@@ -530,7 +527,7 @@ const TableBodyVirtual = ({
   isDraggable,
 }) => {
   // Element refs
-  innerRef = useRef(null);
+  const innerRef = useRef(null);
   const outerRef = useRef(null);
 
   const rowHeightActualForDrag = noArtworkVisible ? rowHeightSmall : rowHeightDefault;
@@ -607,6 +604,14 @@ const TableBodyVirtual = ({
     },
     [entries, discCount, orderKey, rowHeightActual]
   );
+
+  // Helper to determine the header height
+  const measureElement = useCallback((element) => {
+    if (!innerRef.current) return tableHeadHeight;
+    const innerTop = innerRef.current.getBoundingClientRect().top;
+    const elementTop = element.getBoundingClientRect().top;
+    return Math.round(elementTop - innerTop);
+  }, []);
 
   // Setup the virtualizer
   const rowVirtualizer = useVirtualizer({
@@ -789,13 +794,6 @@ const TableBodyVirtual = ({
 //   }
 //   return indexes;
 // };
-
-// Helper to determine the header height
-const measureElement = (element) => {
-  const innerTop = innerRef.current.getBoundingClientRect().top;
-  const elementTop = element.getBoundingClientRect().top;
-  return Math.round(elementTop - innerTop);
-};
 
 // ======================================================================
 // GROUP ROW

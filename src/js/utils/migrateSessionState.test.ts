@@ -71,6 +71,12 @@ describe('Testing "migrateSessionState" function', () => {
     expect(migrateSessionState({ currentTheme: 'white-pink' }).currentTheme).toBe('white-magenta');
   });
 
+  test('Removes legacy prebufferTrackCount without crashing on old localStorage values', () => {
+    const result = migrateSessionState({ prebufferTrackCount: 3, optionGaplessPlayback: true });
+    expect('prebufferTrackCount' in result).toBe(false);
+    expect(result.optionGaplessPlayback).toBe(true);
+  });
+
   test('Leaves current theme keys untouched', () => {
     expect(migrateSessionState({ currentTheme: 'chromatix-teal' }).currentTheme).toBe('chromatix-teal');
   });

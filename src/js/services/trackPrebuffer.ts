@@ -1,11 +1,12 @@
 // ======================================================================
-// MULTI-TRACK FLAC PRE-BUFFER MANAGER
+// SINGLE-TRACK FLAC PRE-BUFFER MANAGER
 // ======================================================================
 //
-// Sequentially pre-fetches the next 1..3 queued audio tracks into local
-// Blobs (and Object URLs) within a strict Tesla-safe byte budget so:
-//   1. Cellular dead zones / border roaming (1-4 min offline) play right
-//      through Track +1, +2 (and +3 if configured) with zero network calls.
+// Pre-fetches the next 1 upcoming queued audio track into a local Blob
+// (and Object URL) within a Tesla-safe byte budget once the currently
+// playing track is fully buffered, so:
+//   1. Cellular dead zones / border roaming play seamlessly into Track +1
+//      with zero network calls.
 //   2. Decoded Web Audio gapless playback can decode Track +1 from local
 //      memory with zero network latency.
 //   3. Played and stale tracks are revoked (`URL.revokeObjectURL`) and
@@ -18,13 +19,11 @@ import { dlog } from 'js/debug/audioDebug';
 // ======================================================================
 
 export const MIN_PREBUFFER_TRACKS = 1;
-export const DEFAULT_PREBUFFER_TRACKS = 2;
-export const MAX_PREBUFFER_TRACKS = 3;
+export const DEFAULT_PREBUFFER_TRACKS = 1;
+export const MAX_PREBUFFER_TRACKS = 1;
 
-/** 150 MB RAM budget for 1-2 pre-buffered tracks (typical 25-90 MB FLACs). */
+/** 150 MB RAM budget for the single pre-buffered upcoming track (typical 25-90 MB FLACs). */
 export const PREBUFFER_BUDGET_BYTES_STANDARD = 150 * 1024 * 1024;
-/** 200 MB RAM budget when user selects 3 pre-buffered tracks. */
-export const PREBUFFER_BUDGET_BYTES_EXTENDED = 200 * 1024 * 1024;
 
 /** Cooldown before retrying a URL whose pre-fetch failed (prevents tight error loops). */
 const FAILURE_BACKOFF_MS = 15_000;
@@ -71,16 +70,10 @@ export interface QueueWindowParams {
 // HELPERS
 // ======================================================================
 
-export const normalizePrebufferTrackCount = (value: unknown): 1 | 2 | 3 => {
-  const n = Number(value);
-  if (n === 1) return 1;
-  if (n === 2) return 2;
-  if (n === 3) return 3;
-  return DEFAULT_PREBUFFER_TRACKS;
-};
+/** Always normalises any legacy stored track count (1/2/3/invalid) to the fixed depth of 1. */
+export const normalizePrebufferTrackCount = (_value?: unknown): 1 => DEFAULT_PREBUFFER_TRACKS;
 
-export const getBudgetBytesForTrackCount = (count: number): number =>
-  normalizePrebufferTrackCount(count) >= 3 ? PREBUFFER_BUDGET_BYTES_EXTENDED : PREBUFFER_BUDGET_BYTES_STANDARD;
+export const getBudgetBytesForTrackCount = (_count?: number): number => PREBUFFER_BUDGET_BYTES_STANDARD;
 
 const fmtMB = (bytes: number): string => (bytes / (1024 * 1024)).toFixed(1);
 
@@ -132,7 +125,7 @@ const inferContentType = (src: string, headerType: string | null): string => {
 // MANAGER STATE
 // ======================================================================
 
-let maxUpcomingTracks: 1 | 2 | 3 = DEFAULT_PREBUFFER_TRACKS;
+let maxUpcomingTracks: 1 = DEFAULT_PREBUFFER_TRACKS;
 let budgetBytesOverride: number | null = null;
 let pinnedRemoteSrc: string | null = null;
 let upcomingQueue: string[] = [];
@@ -521,7 +514,7 @@ const pumpPrefetchQueue = async (): Promise<void> => {
 // PUBLIC API
 // ======================================================================
 
-/** Configure how many upcoming tracks (1..3) to pre-buffer and optional test budget override. */
+/** Configure pre-buffer options (upcoming count is fixed to 1; optional test budget override). */
 export const configurePrebuffer = (opts: { maxUpcomingTracks?: number; budgetBytes?: number | null }): void => {
   if (opts.maxUpcomingTracks !== undefined) {
     maxUpcomingTracks = normalizePrebufferTrackCount(opts.maxUpcomingTracks);
@@ -557,8 +550,8 @@ export const pinCurrentTrack = (src: string | null): void => {
 };
 
 /**
- * Update the active pre-buffer queue window (`currentSrc` + next 1..3 upcoming tracks).
- * Immediately aborts obsolete fetches, revokes stale blobs, and downloads missing slots sequentially.
+ * Update the active pre-buffer queue window (`currentSrc` + next 1 upcoming track).
+ * Immediately aborts obsolete fetches, revokes stale blobs, and downloads Track +1.
  */
 export const setQueueWindow = ({
   currentSrc,

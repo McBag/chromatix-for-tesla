@@ -11,10 +11,11 @@ import {
   getPrebufferStats,
   hasPrebufferedTrack,
   isPrebufferedBlobUrl,
+  MAX_PREBUFFER_TRACKS,
+  MIN_PREBUFFER_TRACKS,
   normalizePrebufferTrackCount,
   pinCurrentTrack,
   PREBUFFER_BLOB_BATCH_BYTES,
-  PREBUFFER_BUDGET_BYTES_EXTENDED,
   PREBUFFER_BUDGET_BYTES_STANDARD,
   isPrebufferYielded,
   resetPrebufferForTest,
@@ -57,7 +58,7 @@ const makeStreamResponse = (
   } as unknown as Response;
 };
 
-describe('Testing "trackPrebuffer" multi-track FLAC pre-buffer manager', () => {
+describe('Testing "trackPrebuffer" single-track FLAC pre-buffer manager', () => {
   let blobSeq = 0;
   let createObjectURLSpy: ReturnType<typeof vi.fn>;
   let revokeObjectURLSpy: ReturnType<typeof vi.fn>;
@@ -82,18 +83,23 @@ describe('Testing "trackPrebuffer" multi-track FLAC pre-buffer manager', () => {
     vi.restoreAllMocks();
   });
 
-  test('Uses default 2 tracks / 150 MB budget and 200 MB budget for 3 tracks', () => {
-    expect(DEFAULT_PREBUFFER_TRACKS).toBe(2);
+  test('Fixes pre-buffer depth to 1 upcoming track / 150 MB budget and normalizes legacy values (2/3) to 1', () => {
+    expect(MIN_PREBUFFER_TRACKS).toBe(1);
+    expect(DEFAULT_PREBUFFER_TRACKS).toBe(1);
+    expect(MAX_PREBUFFER_TRACKS).toBe(1);
     expect(normalizePrebufferTrackCount(1)).toBe(1);
-    expect(normalizePrebufferTrackCount(2)).toBe(2);
-    expect(normalizePrebufferTrackCount(3)).toBe(3);
-    expect(normalizePrebufferTrackCount(99)).toBe(2);
+    expect(normalizePrebufferTrackCount(2)).toBe(1);
+    expect(normalizePrebufferTrackCount(3)).toBe(1);
+    expect(normalizePrebufferTrackCount('3')).toBe(1);
+    expect(normalizePrebufferTrackCount(null)).toBe(1);
+    expect(normalizePrebufferTrackCount(undefined)).toBe(1);
+    expect(normalizePrebufferTrackCount(99)).toBe(1);
     expect(getBudgetBytesForTrackCount(1)).toBe(PREBUFFER_BUDGET_BYTES_STANDARD);
     expect(getBudgetBytesForTrackCount(2)).toBe(PREBUFFER_BUDGET_BYTES_STANDARD);
-    expect(getBudgetBytesForTrackCount(3)).toBe(PREBUFFER_BUDGET_BYTES_EXTENDED);
+    expect(getBudgetBytesForTrackCount(3)).toBe(PREBUFFER_BUDGET_BYTES_STANDARD);
   });
 
-  test('Fetches upcoming tracks sequentially (+1 completes before +2 starts) and maps blob URLs', async () => {
+  test('Fetches only the next 1 upcoming track (+1) and maps blob URLs', async () => {
     const order: string[] = [];
     let resolveFirst!: (res: Response) => void;
 
@@ -119,18 +125,18 @@ describe('Testing "trackPrebuffer" multi-track FLAC pre-buffer manager', () => {
     });
 
     await flushMicrotasks();
-    // Only Track +1 started so far (strict sequential order)
+    // Only Track +1 started
     expect(order).toEqual(['https://music.example.invalid/t2.flac']);
 
     resolveFirst(makeStreamResponse([new Uint8Array(2048)], { contentType: 'audio/flac' }));
     await flushMicrotasks(20);
 
-    // Default maxUpcomingTracks=2 -> +1 and +2 buffered, +3 NOT fetched
-    expect(order).toEqual(['https://music.example.invalid/t2.flac', 'https://music.example.invalid/t3.flac']);
+    // Fixed maxUpcomingTracks=1 -> ONLY +1 buffered, +2 and +3 NOT fetched
+    expect(order).toEqual(['https://music.example.invalid/t2.flac']);
     expect(hasPrebufferedTrack('https://music.example.invalid/t2.flac')).toBe(true);
-    expect(hasPrebufferedTrack('https://music.example.invalid/t3.flac')).toBe(true);
+    expect(hasPrebufferedTrack('https://music.example.invalid/t3.flac')).toBe(false);
     expect(hasPrebufferedTrack('https://music.example.invalid/t4.flac')).toBe(false);
-    expect(onBuffered).toHaveBeenCalledTimes(2);
+    expect(onBuffered).toHaveBeenCalledTimes(1);
 
     const blobUrl = getPlayableSrc('https://music.example.invalid/t2.flac');
     expect(isPrebufferedBlobUrl(blobUrl)).toBe(true);
@@ -138,8 +144,8 @@ describe('Testing "trackPrebuffer" multi-track FLAC pre-buffer manager', () => {
     expect(getPrebufferEntry(blobUrl)?.bytes).toBe(2048);
   });
 
-  test('Always allows Track +1 even when larger than budget, but skips Track +2 when over budget', async () => {
-    configurePrebuffer({ maxUpcomingTracks: 2, budgetBytes: 1000 });
+  test('Always allows Track +1 even when larger than byte budget and never fetches Track +2', async () => {
+    configurePrebuffer({ maxUpcomingTracks: 3, budgetBytes: 1000 });
 
     fetchSpy.mockImplementation((url: string, init?: RequestInit) => {
       if (url.endsWith('/hi-res-1.flac')) {
@@ -165,41 +171,12 @@ describe('Testing "trackPrebuffer" multi-track FLAC pre-buffer manager', () => {
 
     // Track +1 exceeds 1000B budget on its own, yet is still buffered
     expect(hasPrebufferedTrack('https://music.example.invalid/hi-res-1.flac')).toBe(true);
-    // Track +2 is skipped because budget is already exceeded
+    // Track +2 is never fetched (fixed depth = 1)
     expect(hasPrebufferedTrack('https://music.example.invalid/next-2.flac')).toBe(false);
     expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 
-  test('Aborts streaming Track +2 mid-download when chunked response exceeds byte budget', async () => {
-    configurePrebuffer({ maxUpcomingTracks: 2, budgetBytes: 1000 });
-    let aborted2 = false;
-
-    fetchSpy.mockImplementation((url: string, init?: RequestInit) => {
-      if (url.endsWith('/t2.flac')) {
-        return Promise.resolve(makeStreamResponse([new Uint8Array(600)], { contentType: 'audio/flac' }));
-      }
-      init?.signal?.addEventListener('abort', () => {
-        aborted2 = true;
-      });
-      // No Content-Length header, streams two 300B chunks -> 600 + 600 = 1200 > 1000
-      return Promise.resolve(
-        makeStreamResponse([new Uint8Array(300), new Uint8Array(300)], { contentType: 'audio/flac' })
-      );
-    });
-
-    setQueueWindow({
-      currentSrc: 'https://music.example.invalid/t1.flac',
-      upcomingSrcs: ['https://music.example.invalid/t2.flac', 'https://music.example.invalid/t3.flac'],
-    });
-
-    await flushMicrotasks(25);
-
-    expect(hasPrebufferedTrack('https://music.example.invalid/t2.flac')).toBe(true);
-    expect(hasPrebufferedTrack('https://music.example.invalid/t3.flac')).toBe(false);
-    expect(aborted2).toBe(true);
-  });
-
-  test('Aborts in-flight fetch on queue change and revokes obsolete blob URLs immediately', async () => {
+  test('Aborts in-flight Track +1 fetch on queue change and revokes obsolete blob URLs immediately', async () => {
     const signals: AbortSignal[] = [];
 
     fetchSpy.mockImplementation((url: string, init?: RequestInit) => {
@@ -218,11 +195,19 @@ describe('Testing "trackPrebuffer" multi-track FLAC pre-buffer manager', () => {
 
     setQueueWindow({
       currentSrc: 'https://music.example.invalid/t1.flac',
-      upcomingSrcs: ['https://music.example.invalid/t2.flac', 'https://music.example.invalid/t3.flac'],
+      upcomingSrcs: ['https://music.example.invalid/t2.flac'],
     });
 
     await flushMicrotasks(15);
     expect(hasPrebufferedTrack('https://music.example.invalid/t2.flac')).toBe(true);
+
+    // Advance to t2 so t3 becomes in-flight Track +1 while t2 stays pinned
+    setQueueWindow({
+      currentSrc: 'https://music.example.invalid/t2.flac',
+      upcomingSrcs: ['https://music.example.invalid/t3.flac'],
+    });
+
+    await flushMicrotasks(10);
     expect(signals).toHaveLength(2);
     expect(signals[1].aborted).toBe(false);
 
@@ -250,9 +235,11 @@ describe('Testing "trackPrebuffer" multi-track FLAC pre-buffer manager', () => {
       upcomingSrcs: ['https://music.example.invalid/t2.flac', 'https://music.example.invalid/t3.flac'],
     });
     await flushMicrotasks(20);
-    expect(getPrebufferStats().cachedCount).toBe(2);
+    expect(getPrebufferStats().cachedCount).toBe(1);
+    expect(hasPrebufferedTrack('https://music.example.invalid/t2.flac')).toBe(true);
+    expect(hasPrebufferedTrack('https://music.example.invalid/t3.flac')).toBe(false);
 
-    // Advance to t2: t2 stays pinned, t3 remains +1, t4 becomes +2
+    // Advance to t2: t2 stays pinned, t3 becomes +1 (t4 ignored)
     pinCurrentTrack('https://music.example.invalid/t2.flac');
     setQueueWindow({
       currentSrc: 'https://music.example.invalid/t2.flac',
@@ -261,14 +248,17 @@ describe('Testing "trackPrebuffer" multi-track FLAC pre-buffer manager', () => {
     await flushMicrotasks(20);
     expect(hasPrebufferedTrack('https://music.example.invalid/t2.flac')).toBe(true);
     expect(hasPrebufferedTrack('https://music.example.invalid/t3.flac')).toBe(true);
-    expect(hasPrebufferedTrack('https://music.example.invalid/t4.flac')).toBe(true);
+    expect(hasPrebufferedTrack('https://music.example.invalid/t4.flac')).toBe(false);
 
     // Advance to t3: t2 is no longer pinned or upcoming -> revoked immediately!
     setQueueWindow({
       currentSrc: 'https://music.example.invalid/t3.flac',
       upcomingSrcs: ['https://music.example.invalid/t4.flac'],
     });
+    await flushMicrotasks(20);
     expect(hasPrebufferedTrack('https://music.example.invalid/t2.flac')).toBe(false);
+    expect(hasPrebufferedTrack('https://music.example.invalid/t3.flac')).toBe(true);
+    expect(hasPrebufferedTrack('https://music.example.invalid/t4.flac')).toBe(true);
     expect(revokeObjectURLSpy).toHaveBeenCalledTimes(1);
 
     // Clear (Stop / Logout) revokes all remaining blobs
@@ -278,12 +268,14 @@ describe('Testing "trackPrebuffer" multi-track FLAC pre-buffer manager', () => {
     expect(revokeObjectURLSpy).toHaveBeenCalledTimes(3);
   });
 
-  test('Supports switching setting between 1, 2 and 3 songs dynamically', async () => {
+  test('Ignores legacy maxUpcomingTracks > 1 and keeps pre-buffering strictly at 1 song', async () => {
     fetchSpy.mockImplementation(() =>
       Promise.resolve(makeStreamResponse([new Uint8Array(256)], { contentType: 'audio/flac' }))
     );
 
     configurePrebuffer({ maxUpcomingTracks: 3 });
+    expect(getPrebufferStats().maxUpcomingTracks).toBe(1);
+
     setQueueWindow({
       currentSrc: 'https://music.example.invalid/t1.flac',
       upcomingSrcs: [
@@ -293,15 +285,10 @@ describe('Testing "trackPrebuffer" multi-track FLAC pre-buffer manager', () => {
       ],
     });
     await flushMicrotasks(30);
-    expect(getPrebufferStats().cachedCount).toBe(3);
-
-    // Shrink setting to 1 song -> t3 and t4 evicted and revoked immediately
-    configurePrebuffer({ maxUpcomingTracks: 1 });
     expect(getPrebufferStats().cachedCount).toBe(1);
     expect(hasPrebufferedTrack('https://music.example.invalid/t2.flac')).toBe(true);
     expect(hasPrebufferedTrack('https://music.example.invalid/t3.flac')).toBe(false);
     expect(hasPrebufferedTrack('https://music.example.invalid/t4.flac')).toBe(false);
-    expect(revokeObjectURLSpy).toHaveBeenCalledTimes(2);
   });
 
   test('Yielding for active stream aborts in-flight fetch without backoff and resumes immediately on release', async () => {
@@ -342,17 +329,17 @@ describe('Testing "trackPrebuffer" multi-track FLAC pre-buffer manager', () => {
     setPrebufferYielded(false, 'playing', { now: baseNow + 500 });
     expect(isPrebufferYielded()).toBe(true);
 
-    // Once the minimum hold time has elapsed, yield turns off and buffers both upcoming tracks
+    // Once the minimum hold time has elapsed, yield turns off and buffers Track +1
     setPrebufferYielded(false, 'playing', { now: baseNow + PREBUFFER_YIELD_MIN_HOLD_MS + 100 });
     await flushMicrotasks(30);
     expect(isPrebufferYielded()).toBe(false);
     expect(hasPrebufferedTrack('https://music.example.invalid/t2.flac')).toBe(true);
-    expect(hasPrebufferedTrack('https://music.example.invalid/t3.flac')).toBe(true);
+    expect(hasPrebufferedTrack('https://music.example.invalid/t3.flac')).toBe(false);
   });
 
-  test('Keeps the default of 2 upcoming tracks', () => {
-    expect(DEFAULT_PREBUFFER_TRACKS).toBe(2);
-    expect(getPrebufferStats().maxUpcomingTracks).toBe(2);
+  test('Keeps the fixed depth of 1 upcoming track', () => {
+    expect(DEFAULT_PREBUFFER_TRACKS).toBe(1);
+    expect(getPrebufferStats().maxUpcomingTracks).toBe(1);
   });
 
   test('Fetches prebuffer tracks with low request priority so the active stream is preferred', async () => {

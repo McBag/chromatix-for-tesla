@@ -194,11 +194,17 @@ function with_state_lock($stateFile, $mutate, $callback) {
     $result = $callback($state);
 
     if ($mutate) {
-        $encoded = json_encode($state, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-        rewind($fp);
-        ftruncate($fp, 0);
-        fwrite($fp, $encoded);
-        fflush($fp);
+        $jsonFlags = JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE;
+        if (defined('JSON_INVALID_UTF8_SUBSTITUTE')) {
+            $jsonFlags |= JSON_INVALID_UTF8_SUBSTITUTE;
+        }
+        $encoded = json_encode($state, $jsonFlags);
+        if ($encoded !== false) {
+            rewind($fp);
+            ftruncate($fp, 0);
+            fwrite($fp, $encoded);
+            fflush($fp);
+        }
     }
 
     flock($fp, LOCK_UN);

@@ -38,9 +38,9 @@ This fork is maintained for the Tesla in-car browser (split pane, background tab
 
 Settings → Playback → **Gapless Playback & Pre-Buffering**:
 
-- **Pre-buffer upcoming tracks:** the next 1–3 queued tracks are downloaded one after another into local memory (Blobs), so playback continues through cellular dead zones and border roaming without network calls. Configurable as 1, 2 (default) or 3 songs, with a ~150 MB budget for 1–2 songs (~200 MB for 3). Track +1 is always buffered; played and stale tracks are released again.
+- **Pre-buffer 1 upcoming track:** once the currently playing track is fully buffered, the next queued track (Track +1) is downloaded into local memory (Blob, ~150 MB budget; Track +1 is always buffered) so playback transitions seamlessly and bridges brief cellular dead zones without network calls. Played and stale tracks are released again immediately.
 - **Current track first:** background pre-buffering waits until the currently playing stream is fully buffered (or, for long tracks, has a safe lead), fetches with low priority, and yields immediately whenever the active stream needs bandwidth, which avoids micro-stutters on mobile/car connections.
-- **Gapless playback** (on by default): pre-buffered tracks, especially FLAC, are played through the Web Audio API with sample-accurate scheduling, so consecutive tracks change without a gap (live and concept albums). Very long or large files (> 12 min or > 85 MB) and transcoded streams fall back automatically to standard audio playback.
+- **Gapless playback** (on by default): pre-buffered tracks, especially FLAC, are played through the Web Audio API with sample-accurate scheduling (`buffer.length / buffer.sampleRate`) and output-latency-compensated Track 1 → Track 2 handoff, so consecutive tracks change without a gap (live and concept albums). Very long or large files (> 12 min or > 85 MB) and transcoded streams fall back automatically to standard audio playback.
 
 ### Playback and Media Session
 

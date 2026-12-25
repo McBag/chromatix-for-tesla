@@ -58,7 +58,12 @@ const createKeepAliveWorker = (): Worker | null => {
       };
     `;
     const blob = new Blob([workerSource], { type: 'application/javascript' });
-    return new Worker(URL.createObjectURL(blob));
+    const blobUrl = URL.createObjectURL(blob);
+    try {
+      return new Worker(blobUrl);
+    } finally {
+      URL.revokeObjectURL(blobUrl);
+    }
   } catch {
     return null;
   }
@@ -120,7 +125,20 @@ const usePlaybackKeepAlive = (): null => {
     }
   }, [clearPendingRecoveryTimers, manualPause]);
 
-  useEffect(() => () => clearPendingRecoveryTimers(), [clearPendingRecoveryTimers]);
+  useEffect(
+    () => () => {
+      clearPendingRecoveryTimers();
+      if (workerRef.current) {
+        try {
+          workerRef.current.terminate();
+        } catch {
+          // ignore
+        }
+        workerRef.current = null;
+      }
+    },
+    [clearPendingRecoveryTimers]
+  );
 
   const wasPausedRef = useRef(true);
 
@@ -310,7 +328,10 @@ const usePlaybackKeepAlive = (): null => {
       // Advance only when we are actually near the end of the track.
       // Never fire in the first 2.5s after a swap (stale currentTime / duration
       // from the previous element used to skip song 4).
-      if (durationMs > 0 && sinceTrackChange >= 2500 && playedMs >= 2000) {
+      // When Web Audio gapless owns playback, NEVER fire a premature -100ms advance:
+      // doing so calls updateNextTrack(N+2) and cancels Track N+1 before the exact
+      // sample boundary! `runBackgroundPlaybackTick()` above already drives `tickGapless()`.
+      if (!playerX.isGaplessActive?.() && durationMs > 0 && sinceTrackChange >= 2500 && playedMs >= 2000) {
         const nearEndByProgress = playedMs >= durationMs - wallClockEndEpsilonMs;
         // Only use wall-clock as a last resort in the final 2s — a stall at 85%
         // is a network freeze, not the end of the song.
@@ -608,7 +629,12 @@ const usePlaybackKeepAlive = (): null => {
     const acquireWakeLock = async () => {
       try {
         if (cancelled || wakeLock || !navigator.wakeLock) return;
-        wakeLock = await navigator.wakeLock.request('screen');
+        const sentinel = await navigator.wakeLock.request('screen');
+        if (cancelled) {
+          void sentinel.release().catch(() => undefined);
+          return;
+        }
+        wakeLock = sentinel;
         wakeLock.addEventListener('release', () => {
           wakeLock = null;
         });
