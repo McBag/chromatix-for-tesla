@@ -139,9 +139,6 @@ export const init = (params: PlayerInitParams): void => {
     // Buffer must hold future data too AND currentTime must actually advance: a "playing"
     // element frozen on a dead connection can still report !paused and readyState >= 3.
     isAudible: () => {
-      if (activePlayer === 'native' && nativeX.isGaplessActive()) {
-        return isActivePlaybackAudible() && !isWatchdogProgressFrozen();
-      }
       const el = getCurrentPlayerElement();
       const isLocal = activePlayer === 'native' && nativeX.isActiveSourceLocal();
       return Boolean(
@@ -155,10 +152,6 @@ export const init = (params: PlayerInitParams): void => {
     },
     retry: (attempt) => {
       ensureAudioKeepAlive();
-      if (activePlayer === 'native' && nativeX.isGaplessActive()) {
-        nativeX.softRecoverFromStall();
-        return;
-      }
       const el = getCurrentPlayerElement();
       const broken =
         !el || Boolean(el.error) || el.ended || el.readyState < 1 || (activePlayer === 'native' && !el.src);
@@ -249,7 +242,10 @@ export const loadTrack = (
     // Native path: either codec is supported, or the src URL already embeds
     // server-side transcoding (e.g. Jellyfin universal endpoint).
     dashX.unload();
-    nativeX.loadTrack(track.src, progress, play, track.duration || 0, opts);
+    nativeX.loadTrack(track.src, progress, play, track.duration || 0, {
+      ...opts,
+      codec: track.codec ?? null,
+    });
     activePlayer = 'native';
   }
   return true;
@@ -273,7 +269,7 @@ export const setNextTrack = (track: PlayerTrack | string | null): void => {
     return;
   }
   if (track.src) {
-    nativeX.setNextTrack(track.src);
+    nativeX.setNextTrack(track.src, { codec: track.codec ?? null, durationMs: track.duration ?? 0 });
   } else {
     nativeX.setNextTrack(null);
   }
@@ -289,7 +285,11 @@ export const setUpcomingTracks = (currentTrack: PlayerTrack | null, upcomingTrac
   // Never let native gapless/standby jump over a DASH Track +1 to a native Track +2.
   const firstNativeNext = firstTrack && !isDashTrack(firstTrack) && firstTrack.src ? firstTrack.src : null;
   const upcomingNativeSrcs = firstNativeNext ? [firstNativeNext] : [];
-  nativeX.setUpcomingTracks(currentSrc, upcomingNativeSrcs, firstNativeNext);
+  nativeX.setUpcomingTracks(currentSrc, upcomingNativeSrcs, firstNativeNext, {
+    currentCodec: currentTrack?.codec ?? null,
+    nextCodec: firstTrack?.codec ?? null,
+    nextDurationMs: firstTrack?.duration ?? 0,
+  });
 };
 
 export const setGaplessEnabled = (enabled: boolean): void => {
@@ -706,10 +706,11 @@ export const handleBecameHidden = (): void => {
 
 // ======================================================================
 // NEXT-TRACK PRELOAD
-// Native A/B handoff: buffer the next src on a standby <audio> and start it
-// ~80ms (visible) / ~320ms (hidden) before the current track ends for gapless
-// playback. Hidden Tesla tabs get the slightly earlier start so play() wins
-// the JS-freeze-on-ended race without skipping the last seconds of a song.
+// Unified Dual-<audio> handoff: pre-buffer Track +1 into a local Blob once
+// the active track is buffered (after a 3s post-switch settle window), prime
+// standby <audio> near track end, and start standby using codec-aware lead
+// timing (65ms lossless / 116ms lossy visible; 120ms / 165ms hidden) while
+// letting the finishing track play all the way to its natural `ended` event.
 // ======================================================================
 
 // ======================================================================

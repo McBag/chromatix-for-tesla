@@ -43,38 +43,28 @@ import {
   resetWatchdog,
 } from './playbackWatchdog';
 import {
-  canUseGaplessForEntry,
-  GAPLESS_DECODE_LEAD_SEC,
-  getGaplessCurrentTimeSec,
-  getGaplessDurationSec,
-  getGaplessOutputLatencySec,
-  getGaplessRemainingSec,
-  getGaplessSnapshot,
-  hasDecodedNextFor,
-  hasGaplessTrackFor,
-  hasScheduledNextFor,
-  initGapless,
-  isGaplessActive,
-  isGaplessAlreadyPlayingSrc,
-  isGaplessAudible,
-  isGaplessDecodeInFlightFor,
+  armNearEndMonitor,
+  armPromotionFallback,
+  cancelGaplessHandoff,
+  completeGaplessTransition,
+  disarmNearEndMonitor,
+  GAPLESS_PROMOTION_FALLBACK_GRACE_MS,
+  getGaplessLeadSec,
+  getGaplessSnapshot as getGaplessControllerSnapshot,
+  getPrestartedInfo,
   isGaplessEnabled,
-  isGaplessEnded,
-  isGaplessPlaying,
-  loadGaplessEntry,
-  adoptScheduledGaplessNext,
-  pauseGapless,
-  prepareGaplessNextEntry,
-  resumeGapless,
-  resumeGaplessAudioContext,
-  seekGapless,
+  isGaplessPrestarted,
+  isGaplessPrestartedFor,
+  isNearEndMonitoring,
+  isPromotionFallbackDue,
+  isReadyToPrestart,
+  isShortTrackDuration,
+  markGaplessPrestarted,
+  PREBUFFER_POST_SWITCH_DELAY_MS,
   setGaplessEnabled as setGaplessEngineEnabled,
-  setGaplessNextRemoteSrc,
-  setGaplessVolume,
-  startDecodedNextHandoff,
-  stopGapless,
-  tickGapless,
-  warmUpGaplessContext,
+  shouldPrimeStandby,
+  shouldWatchNearEnd,
+  type GaplessStateSnapshot,
 } from './player.gapless';
 import {
   clearPrebuffer,
@@ -98,7 +88,7 @@ export {
 } from './mediaSessionPausePolicy';
 
 const trackEndPollMs = 250;
-const trackEndNearEndPollMs = 50;
+const trackEndNearEndPollMs = 100;
 const trackEndEpsilonMs = 80;
 const playRetryMs = 300;
 const hiddenPlayRetryMs = 200;
@@ -128,19 +118,12 @@ const progressStallMsHidden = 5000;
 const midTrackReloadGuardMs = 4000;
 // Keep-alive health: re-assert Web Audio + silent loop so Tesla cannot age them out.
 const keepAliveHealthMs = 2000;
-// Infrequent gain nudge (and skipped during active Web Audio music) so AudioParamTimeline stays bounded.
+// Infrequent gain nudge so AudioParamTimeline stays bounded across long drives.
 const keepAliveGainNudgeMs = 30000;
-// Skip clearTimeout/setTimeout churn when the gapless handoff timer target has not drifted meaningfully.
-const gaplessTimerRescheduleToleranceMs = 1000;
 // Pause re-assert burst when OS auto-pauses media on minimize.
 const pauseReassertDelaysMs = [0, 50, 120, 300, 700, 1500, 3000, 6000, 12000, 20000];
 // Extra re-play attempts after the page becomes hidden (Tesla often pauses later too).
 const becameHiddenBurstMs = [0, 50, 200, 500, 1000, 2000, 4000, 8000, 15000, 30000, 60000, 120000];
-// Gapless: start the preloaded next element just before the current one ends.
-// Visible tabs can be tight; hidden Tesla tabs may freeze JS on `ended`, so
-// start a few hundred ms earlier — never multiple seconds (that skipped songs).
-const gaplessLeadMsVisible = 80;
-const gaplessLeadMsHidden = 320;
 const hiddenLoopGuardRemainingMs = 4000;
 const nearEndPollRemainingMs = 5000;
 const minPlayedBeforeEndMs = 1500;
@@ -179,35 +162,49 @@ let keepAliveHealthId: number | null = null;
 let keepAliveStateHandler: (() => void) | null = null;
 let standbyElement: HTMLAudioElement | null = null;
 let nextTrackSrc: string | null = null;
+let nextTrackCodec: string | null = null;
+let nextTrackDurationSec = 0;
 let preloadedSrc: string | null = null;
-let warmStartActive = false;
+let standbyPrimedSrc: string | null = null;
 let lastKnownCurrentTime = 0;
 let lastGoodPositionSec = 0;
 let expectedDurationSec = 0;
 let pendingSeekSec: number | null = null;
 let lastAdvancedToSrc: string | null = null;
 let activeRemoteSrc: string | null = null;
+let activeTrackCodec: string | null = null;
 let standbyDeferredForSrc: string | null = null;
 let activeRemoteBuffering = false;
-let gaplessHandoffArmedSrc: string | null = null;
-let gaplessTimerId: number | null = null;
-let gaplessTimerTargetWallMs = 0;
-let handoffFadeTimerId: number | null = null;
+let lastActiveStallAt = 0;
+let justPromotedElement: HTMLAudioElement | null = null;
+let justPromotedSrc: string | null = null;
+let postSwitchSettleUntilMs = 0;
+let postSwitchSettleTimerId: number | null = null;
 let gaplessGeneration = 0;
-let gaplessLoadInFlightToken: number | null = null;
 let pendingPlayReadyToken: number | null = null;
 let pendingPlayReadyElement: HTMLAudioElement | null = null;
 let trackEndPollMsCurrent = trackEndPollMs;
 
-const clearHandoffFadeTimer = (): void => {
-  if (handoffFadeTimerId != null) {
-    window.clearTimeout(handoffFadeTimerId);
-    handoffFadeTimerId = null;
+const clearPostSwitchSettle = (): void => {
+  if (postSwitchSettleTimerId != null && typeof window !== 'undefined') {
+    window.clearTimeout(postSwitchSettleTimerId);
+    postSwitchSettleTimerId = null;
   }
+  postSwitchSettleUntilMs = 0;
 };
 
-const isGaplessLoadInFlight = (): boolean =>
-  gaplessLoadInFlightToken !== null && gaplessLoadInFlightToken === activePlayToken;
+const armPostSwitchSettle = (durationSec: number, play: boolean): void => {
+  clearPostSwitchSettle();
+  if (!play || pausedByUser || isShortTrackDuration(durationSec)) return;
+  postSwitchSettleUntilMs = Date.now() + PREBUFFER_POST_SWITCH_DELAY_MS;
+  if (typeof window !== 'undefined') {
+    postSwitchSettleTimerId = window.setTimeout(() => {
+      postSwitchSettleTimerId = null;
+      postSwitchSettleUntilMs = 0;
+      syncPrebufferPriority('post-switch-settle');
+    }, PREBUFFER_POST_SWITCH_DELAY_MS);
+  }
+};
 
 const clearPendingPlayReady = (): void => {
   pendingPlayReadyToken = null;
@@ -330,57 +327,6 @@ export const init = ({
     setupPlayerElement(playerElement, volumeLevel, volumeMuted);
     appendPlayerElement(playerElement);
   }
-  setGaplessVolume(volumeMuted ? 0 : volumeLevel / 100);
-  initGapless({
-    onTrackPromoted: (newRemoteSrc) => {
-      activeRemoteSrc = newRemoteSrc;
-      pinCurrentTrack(newRemoteSrc);
-      gaplessHandoffArmedSrc = null;
-      lastKnownCurrentTime = 0;
-      lastGoodPositionSec = 0;
-      pendingSeekSec = null;
-      expectedDurationSec = getGaplessDurationSec() || 0;
-      lastProgressSampleMs = 0;
-      lastProgressSampleTime = 0;
-      progressHasMoved = true;
-      clearWaitingWatchdog();
-      endNetworkStall('gapless-promote');
-      noteWatchdogPlaybackStart(0);
-      setMediaSessionPlaying();
-      syncHiddenMediaSession(0, expectedDurationSec > 0 ? expectedDurationSec : undefined, { force: true });
-      ensureAudioKeepAlive();
-      onCanPlayCb();
-      if (nextTrackSrc && sameSrc(nextTrackSrc, newRemoteSrc)) {
-        nextTrackSrc = null;
-      }
-      lastAdvancedToSrc = newRemoteSrc;
-      if (!advanceFired) {
-        requestTrackAdvance();
-      }
-      if (!trackEndPollId) {
-        startTrackEndPolling();
-      }
-      maybePrepareNextGapless();
-    },
-    onTrackEnded: () => {
-      if (pausedByUser) {
-        logSuppressedPhantomPlay('gapless-ended', `pos=${lastGoodPositionSec.toFixed(1)}s`);
-        return;
-      }
-      requestTrackAdvance();
-    },
-    onError: () => {
-      // Caller handles transparent fallback to HTMLAudioElement.
-    },
-    onInterrupted: (state) => {
-      if (pausedByUser || hardStopped || !mediaSessionPausePolicy.pauseLockEnabled) return;
-      pauseGapless();
-      triggerInterruptionPause(`gapless-audio-context-${state}`);
-    },
-    onResumed: () => {
-      notifyAudioContextRunning();
-    },
-  });
 };
 
 const pauseElementIntentionally = (element: HTMLAudioElement | null): void => {
@@ -529,6 +475,9 @@ const getBufferedAheadSec = (element: HTMLAudioElement): number | null => {
 const shouldYieldPrebufferForActiveStream = (): boolean => {
   if (hardStopped) return true;
   if (pausedByUser) return false;
+  if (postSwitchSettleUntilMs > 0 && Date.now() < postSwitchSettleUntilMs) {
+    return true;
+  }
   if (isActiveSourceLocal()) return false;
 
   const el = getCurrentPlayerElement();
@@ -581,8 +530,24 @@ const yieldPrebufferForFreshRemoteLoad = (reason: string): void => {
   setPrebufferYielded(true, reason, { immediate: true });
 };
 
+const isActiveTrackBufferedToEnd = (): boolean => {
+  const el = getCurrentPlayerElement();
+  if (!el?.src || el.readyState < HAVE_FUTURE_DATA) return false;
+  const bufferedAhead = getBufferedAheadSec(el);
+  if (bufferedAhead === null || bufferedAhead <= 0) return false;
+  const trusted = accurateDurationFor(el);
+  const ct = Number.isFinite(el.currentTime) ? el.currentTime : 0;
+  return trusted > 0 && ct + bufferedAhead >= trusted - PREBUFFER_FULL_BUFFER_END_TOLERANCE_SEC;
+};
+
 export const syncPrebufferPriority = (reason: string): void => {
-  setPrebufferYielded(shouldYieldPrebufferForActiveStream(), reason);
+  const yieldNow = shouldYieldPrebufferForActiveStream();
+  const recentStall = lastActiveStallAt > 0 && Date.now() - lastActiveStallAt < 4000;
+  const releaseImmediate =
+    !yieldNow &&
+    !recentStall &&
+    (reason === 'post-switch-settle' || isActiveSourceLocal() || isActiveTrackBufferedToEnd());
+  setPrebufferYielded(yieldNow, reason, releaseImmediate ? { immediate: true } : undefined);
 };
 
 export const resumePrebufferPumpIfStable = (reason: string = 'online'): void => {
@@ -649,7 +614,7 @@ const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volu
   element.preload = 'auto';
 
   element.addEventListener('loadstart', () => {
-    if (isActivePlayer(element) && !isGaplessActive()) {
+    if (isActivePlayer(element)) {
       onLoadStartCb();
       // A new remote source starts with an empty buffer: background pre-buffering must wait.
       yieldPrebufferForFreshRemoteLoad('loadstart');
@@ -657,27 +622,35 @@ const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volu
     }
   });
   element.addEventListener('canplay', () => {
-    if (!isActivePlayer(element) || isGaplessActive()) return;
+    if (!isActivePlayer(element)) return;
     applyPendingSeek(element);
     onCanPlayCb();
     syncPrebufferPriority('canplay');
   });
   element.addEventListener('canplaythrough', () => {
-    if (!isActivePlayer(element) || isGaplessActive()) return;
+    if (!isActivePlayer(element)) return;
     activeRemoteBuffering = false;
     syncPrebufferPriority('canplaythrough');
   });
   element.addEventListener('progress', () => {
-    if (!isActivePlayer(element) || isGaplessActive()) return;
+    if (!isActivePlayer(element) || isActiveSourceLocal()) return;
     syncPrebufferPriority('progress');
   });
   // A seek requested before metadata (resume mid-song after reload) lands as soon as it can.
   element.addEventListener('loadedmetadata', () => {
-    if (!isActivePlayer(element) || isGaplessActive()) return;
+    if (!isActivePlayer(element)) return;
     applyPendingSeek(element);
   });
+  element.addEventListener('durationchange', () => {
+    if (!isActivePlayer(element) || pausedByUser) return;
+    const dur = accurateDurationFor(element);
+    if (dur > 0) {
+      syncHiddenMediaSession(element.currentTime || 0, dur);
+      maybeWarmStartNext();
+    }
+  });
   element.addEventListener('seeked', () => {
-    if (!isActivePlayer(element) || isGaplessActive() || pendingSeekSec == null) return;
+    if (!isActivePlayer(element) || pendingSeekSec == null) return;
     // Seeks inside the buffer never fire canplay; clear the target here so a later
     // recovery cannot jump back to an old seek position.
     if (Math.abs((element.currentTime || 0) - pendingSeekSec) <= positionDriftSec) {
@@ -687,10 +660,6 @@ const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volu
   });
   element.addEventListener('ended', () => {
     if (!isActivePlayer(element)) return;
-    if (isGaplessActive()) {
-      pauseElementIntentionally(element);
-      return;
-    }
     if (pausedByUser) {
       logSuppressedPhantomPlay('audio-ended', `pos=${lastGoodPositionSec.toFixed(1)}s`);
       return;
@@ -698,7 +667,14 @@ const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volu
     // Real EOF, including when tags are a few seconds longer than the file.
     // A collapsed buffer still looks "ended" at a short duration — that one recovers.
     if (elementReachedDecodedEnd(element)) {
-      if (tryStartDecodedNextFromAudio(0)) return;
+      if (isGaplessPrestartedFor(nextTrackSrc) && promotePrestartedStandby('ended')) return;
+      if (
+        nextTrackSrc &&
+        isStandbyReadyFor(nextTrackSrc, { allowCurrentData: true }) &&
+        promotePrestartedStandby('ended')
+      ) {
+        return;
+      }
       requestTrackAdvance();
       return;
     }
@@ -706,21 +682,22 @@ const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volu
     // already have a mid-track position that is not near the trusted duration
     // (buffer death / dropped connection). Immediate ended at 0 still advances.
     if (lastGoodPositionSec >= 1.5) {
-      const trusted = trustedDurationFor(element);
+      const trusted = accurateDurationFor(element);
       const pos = Number.isFinite(element.currentTime) ? element.currentTime : lastGoodPositionSec;
       if (trusted <= 0 || pos < trusted - 1.5) {
+        cancelActivePrestart('mid-track-ended-recover');
         recoverToSavedPosition(!pausedByUser);
         return;
       }
     }
-    if (tryStartDecodedNextFromAudio(0)) return;
+    if (isGaplessPrestartedFor(nextTrackSrc) && promotePrestartedStandby('ended')) return;
     requestTrackAdvance();
   });
   element.addEventListener('error', (event: Event) => {
-    if (!isActivePlayer(element) || isGaplessActive()) return;
+    if (!isActivePlayer(element)) return;
     onErrorCb({ event, playerElement: element });
   });
-  // Core pause-lock guard: if the browser / OS / vehicle resumes the <audio> element directly
+  // Core pause-lock guard: if the browser / OS / vehicle resumes an <audio> element directly
   // (e.g. audio focus returning after Grok or a door/BT event) while paused, immediately re-pause
   // and restore the saved position so playback cannot advance silently or lose position.
   const suppressDirectAudioPlay = (source: 'audio-play' | 'audio-playing'): void => {
@@ -731,13 +708,23 @@ const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volu
     setMediaSessionPlaybackState('paused');
   };
   element.addEventListener('play', () => {
-    if (!isActivePlayer(element) || isGaplessActive()) return;
+    if (!isActivePlayer(element)) {
+      if (pausedByUser && mediaSessionPausePolicy.pauseLockEnabled) {
+        pauseElementIntentionally(element);
+      }
+      return;
+    }
     if (pausedByUser && mediaSessionPausePolicy.pauseLockEnabled) {
       suppressDirectAudioPlay('audio-play');
     }
   });
   element.addEventListener('playing', () => {
-    if (!isActivePlayer(element) || isGaplessActive()) return;
+    if (!isActivePlayer(element)) {
+      if (pausedByUser && mediaSessionPausePolicy.pauseLockEnabled) {
+        pauseElementIntentionally(element);
+      }
+      return;
+    }
     if (pausedByUser) {
       if (mediaSessionPausePolicy.pauseLockEnabled) {
         suppressDirectAudioPlay('audio-playing');
@@ -754,10 +741,10 @@ const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volu
     if (!trackEndPollId) {
       startTrackEndPolling();
     }
-    scheduleGaplessTimer();
+    maybeWarmStartNext();
   });
   element.addEventListener('timeupdate', () => {
-    if (!isActivePlayer(element) || isGaplessActive()) return;
+    if (!isActivePlayer(element)) return;
     snapshotElementPosition(element);
     if (!element.seeking) retireStalePendingSeek(element.currentTime || 0);
     if (pausedByUser) return;
@@ -769,9 +756,11 @@ const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volu
     maybeWarmStartNext();
   });
   element.addEventListener('stalled', () => {
-    lastWaitingAt.set(element, Date.now());
-    if (isActivePlayer(element) && !isGaplessActive() && !pausedByUser) {
+    const now = Date.now();
+    lastWaitingAt.set(element, now);
+    if (isActivePlayer(element) && !pausedByUser) {
       activeRemoteBuffering = true;
+      lastActiveStallAt = now;
       syncPrebufferPriority('stalled');
       noteWatchdogBufferingEvent('stalled', lastGoodPositionSec);
       armWaitingWatchdog(element);
@@ -779,9 +768,11 @@ const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volu
     }
   });
   element.addEventListener('waiting', () => {
-    lastWaitingAt.set(element, Date.now());
-    if (isActivePlayer(element) && !isGaplessActive() && !pausedByUser) {
+    const now = Date.now();
+    lastWaitingAt.set(element, now);
+    if (isActivePlayer(element) && !pausedByUser) {
       activeRemoteBuffering = true;
+      lastActiveStallAt = now;
       syncPrebufferPriority('waiting');
       noteWatchdogBufferingEvent('waiting', lastGoodPositionSec);
       armWaitingWatchdog(element);
@@ -789,20 +780,20 @@ const setupPlayerElement = (element: HTMLAudioElement, volumeLevel: number, volu
     }
   });
   element.addEventListener('suspend', () => {
-    if (isActivePlayer(element) && !isGaplessActive() && !pausedByUser) {
+    if (isActivePlayer(element) && !pausedByUser) {
       ensureHiddenLoadRecovery();
       // The browser finished or paused its download (fully buffered or capped): re-check priority.
       syncPrebufferPriority('suspend');
     }
   });
   element.addEventListener('emptied', () => {
-    if (isActivePlayer(element) && !isGaplessActive() && !pausedByUser) {
+    if (isActivePlayer(element) && !pausedByUser) {
       // After src swap or internal reset, re-arm recovery in background
       ensureHiddenLoadRecovery();
     }
   });
   element.addEventListener('pause', () => {
-    if (!isActivePlayer(element) || isGaplessActive() || !element.src || shouldTreatAsTrackEnd(element)) return;
+    if (!isActivePlayer(element) || !element.src || shouldTreatAsTrackEnd(element)) return;
 
     const markedAt = intentionalPausePending.get(element);
     if (markedAt != null) {
@@ -896,29 +887,31 @@ const ensureStandbyElement = (): HTMLAudioElement | null => {
   return standbyElement;
 };
 
-const swapToStandby = (): boolean => {
+const swapToStandby = (opts?: { pausePrev?: boolean }): boolean => {
   if (!standbyElement) return false;
   const prev = playerElement;
   playerElement = standbyElement;
   standbyElement = prev;
-  warmStartActive = false;
   preloadedSrc = null;
+  standbyPrimedSrc = null;
   activeRemoteBuffering = false;
   activeRemoteSrc = getCanonicalSrc(playerElement?.src);
   pinCurrentTrack(activeRemoteSrc);
-  syncPrebufferPriority('standby-swap');
-  lastKnownCurrentTime = 0;
-  lastGoodPositionSec = 0;
+  const livePos = playerElement && Number.isFinite(playerElement.currentTime) ? playerElement.currentTime : 0;
+  lastKnownCurrentTime = livePos;
+  lastGoodPositionSec = livePos;
   pendingSeekSec = null;
-  lastProgressSampleMs = 0;
-  lastProgressSampleTime = 0;
-  progressHasMoved = false;
+  lastProgressSampleMs = livePos * 1000;
+  lastProgressSampleTime = livePos > 0 ? Date.now() : 0;
+  progressHasMoved = livePos > 0;
   clearWaitingWatchdog();
-  noteWatchdogPlaybackStart(0);
+  noteWatchdogPlaybackStart(livePos);
   if (prev) {
     try {
       prev.loop = false;
-      pauseElementIntentionally(prev);
+      if (opts?.pausePrev !== false && !prev.paused) {
+        pauseElementIntentionally(prev);
+      }
     } catch {
       // ignore
     }
@@ -929,31 +922,39 @@ const swapToStandby = (): boolean => {
   return true;
 };
 
-const gaplessLeadMs = (): number => {
-  const isHidden = typeof document !== 'undefined' && document.hidden;
-  return isHidden ? gaplessLeadMsHidden : gaplessLeadMsVisible;
-};
-
 const standbyReadyThreshold = (): number => {
   const isHidden = typeof document !== 'undefined' && document.hidden;
   return isHidden ? HAVE_CURRENT_DATA : HAVE_FUTURE_DATA;
 };
 
-const isStandbyReadyFor = (trackSrc: string, opts?: { allowCurrentData?: boolean }): boolean => {
-  if (!standbyElement || !sameSrc(standbyElement.src, trackSrc)) return false;
-  if (standbyElement.error) return false;
+const isStandbyReadyFor = (
+  trackSrc: string | null | undefined,
+  opts?: { allowCurrentData?: boolean; allowDeferred?: boolean }
+): boolean => {
+  if (!trackSrc || !standbyElement || !sameSrc(standbyElement.src, trackSrc)) return false;
+  if (standbyElement.error || standbyElement.ended) return false;
+  if (standbyElement.preload === 'none' && !opts?.allowDeferred) return false;
   const threshold = opts?.allowCurrentData ? HAVE_CURRENT_DATA : standbyReadyThreshold();
   return standbyElement.readyState >= threshold;
 };
 
 const tryAdoptStandby = (trackSrc: string, progress: number, play: boolean, playToken: number): boolean => {
-  // At a hard track change, adopt even with only HAVE_CURRENT_DATA — better than
-  // throwing away the preload and cold-loading the same src.
-  if (!isStandbyReadyFor(trackSrc, { allowCurrentData: true }) || !standbyElement) return false;
+  // At a hard track change, adopt standby even if it was deferred (preload="none") or only has
+  // HAVE_CURRENT_DATA — avoids discarding an already-assigned local blob or preload.
+  if (!isStandbyReadyFor(trackSrc, { allowCurrentData: true, allowDeferred: true }) || !standbyElement) return false;
 
   const alreadyPlaying = !standbyElement.paused && !standbyElement.ended;
+  const wasDeferred = standbyElement.preload === 'none' || standbyElement.readyState < HAVE_CURRENT_DATA;
 
   if (!swapToStandby() || !playerElement) return false;
+
+  if (wasDeferred) {
+    playerElement.preload = 'auto';
+    if (playerElement.readyState < HAVE_CURRENT_DATA) {
+      playerElement.load();
+    }
+  }
+  syncPrebufferPriority('standby-swap');
 
   lastAdvancedToSrc = trackSrc;
 
@@ -964,7 +965,7 @@ const tryAdoptStandby = (trackSrc: string, progress: number, play: boolean, play
   if (play) {
     if (alreadyPlaying && !playerElement.paused) {
       startTrackEndPolling();
-      scheduleGaplessTimer();
+      maybeWarmStartNext();
     } else {
       playWhenReady(playerElement, playToken);
       startHiddenLoadRecovery(playToken);
@@ -981,293 +982,304 @@ const tryAdoptStandby = (trackSrc: string, progress: number, play: boolean, play
   return true;
 };
 
+const accurateDurationFor = (element: HTMLAudioElement): number => {
+  if (isPrebufferedBlobUrl(element.src) && Number.isFinite(element.duration) && element.duration > 1) {
+    return element.duration;
+  }
+  return trustedDurationFor(element);
+};
+
 const remainingMsOf = (element: HTMLAudioElement | null): number => {
   if (!element) return Number.POSITIVE_INFINITY;
-  const durationSec = trustedDurationFor(element);
+  const durationSec = accurateDurationFor(element);
   if (!durationSec || durationSec <= 0 || Number.isNaN(durationSec)) return Number.POSITIVE_INFINITY;
   return (durationSec - element.currentTime) * 1000;
 };
 
-const clearGaplessTimer = (): void => {
-  if (gaplessTimerId != null) {
-    window.clearTimeout(gaplessTimerId);
-    gaplessTimerId = null;
+const cancelActivePrestart = (reason: string): void => {
+  cancelGaplessHandoff(reason);
+  if (standbyElement && !standbyElement.paused) {
+    pauseElementIntentionally(standbyElement);
+    try {
+      standbyElement.currentTime = 0;
+    } catch {
+      standbyPrimedSrc = null;
+    }
   }
-  gaplessTimerTargetWallMs = 0;
 };
 
-const getDecodedHandoffWindowMs = (isHidden: boolean): number => {
-  const latencyMs = Math.ceil(getGaplessOutputLatencySec() * 1000);
-  // Wake early enough so (remaining - outputLatency) stays safely > 100ms in the future
-  // on the Web Audio render clock, even with latencyHint: 'playback' (50-100ms).
-  return Math.min(500, Math.max(isHidden ? 320 : 180, latencyMs + 120));
+const computeCurrentGaplessLeadSec = (hidden: boolean): number => {
+  const refSrc = activeRemoteSrc ?? playerElement?.src ?? null;
+  const entry = getPrebufferEntry(refSrc);
+  return getGaplessLeadSec({
+    codec: activeTrackCodec,
+    contentType: entry?.contentType ?? null,
+    src: refSrc,
+    hidden,
+  });
 };
 
-const scheduleGaplessTimer = (): void => {
-  if (pausedByUser || isGaplessActive() || !playerElement || !nextTrackSrc) {
-    clearGaplessTimer();
-    return;
-  }
-  if (sameSrc(playerElement.src, nextTrackSrc) && !playerElement.ended) {
-    clearGaplessTimer();
-    return;
-  }
+const maybePrimeStandbyElement = (opts?: { force?: boolean }): boolean => {
+  if (!nextTrackSrc || isGaplessPrestarted()) return false;
 
-  const remaining = remainingMsOf(playerElement);
-  const isHidden = typeof document !== 'undefined' && document.hidden;
-  const hasDecodedNext = isGaplessEnabled() && hasDecodedNextFor(nextTrackSrc);
-  const lead = hasDecodedNext ? Math.max(40, getDecodedHandoffWindowMs(isHidden) - 15) : gaplessLeadMs();
-  if (!Number.isFinite(remaining) || remaining <= 0 || remaining <= lead) {
-    clearGaplessTimer();
-    return;
-  }
-  const delayMs = remaining - lead;
-  if (delayMs > 180000) {
-    clearGaplessTimer();
-    return;
-  }
+  const standbyDeferred = Boolean(
+    standbyDeferredForSrc && sameSrc(standbyDeferredForSrc, nextTrackSrc) && !hasPrebufferedTrack(nextTrackSrc)
+  );
+  if (standbyDeferred) return false;
 
-  const nextTargetWallMs = Date.now() + delayMs;
-  // Tight tolerance near track end so Track 1 -> Track 2 handoff hits the exact window,
-  // while keeping wide 1000ms tolerance mid-song to avoid timer churn.
-  const toleranceMs = remaining <= 2000 ? 25 : remaining <= 15000 ? 150 : gaplessTimerRescheduleToleranceMs;
-  if (
-    gaplessTimerId != null &&
-    gaplessTimerTargetWallMs > 0 &&
-    Math.abs(nextTargetWallMs - gaplessTimerTargetWallMs) <= toleranceMs
-  ) {
-    return;
+  const playableNextSrc = getPlayableSrc(nextTrackSrc);
+  const isLocalBlob = isPrebufferedBlobUrl(playableNextSrc);
+  const remainingSec = playerElement ? remainingMsOf(playerElement) / 1000 : Number.POSITIVE_INFINITY;
+  const durationSec = playerElement ? accurateDurationFor(playerElement) : expectedDurationSec;
+  const primeNow = Boolean(opts?.force) || shouldPrimeStandby(remainingSec, durationSec, { isLocalBlob });
+
+  const standby = ensureStandbyElement();
+  if (!standby) return false;
+
+  if (standby.src !== playableNextSrc) {
+    preloadedSrc = playableNextSrc;
+    standbyPrimedSrc = null;
+    standby.loop = false;
+    standby.volume = playerElement?.volume ?? standby.volume;
+    standby.preload = primeNow ? 'auto' : 'none';
+    standby.src = playableNextSrc;
+    if (primeNow) {
+      standby.load();
+      standbyPrimedSrc = playableNextSrc;
+      dlog(
+        `GAPLESS standby-primed local=${isLocalBlob ? 1 : 0} rem=${Number.isFinite(remainingSec) ? remainingSec.toFixed(1) : '?'}s`
+      );
+    }
+    return primeNow;
   }
 
-  clearGaplessTimer();
-  gaplessTimerTargetWallMs = nextTargetWallMs;
-  gaplessTimerId = window.setTimeout(() => {
-    gaplessTimerId = null;
-    gaplessTimerTargetWallMs = 0;
-    maybeWarmStartNext();
-  }, delayMs);
-};
+  if (!primeNow) return false;
 
-const alreadyOnSrc = (trackSrc: string | null): boolean => {
-  if (!trackSrc) return false;
-  if (isGaplessAlreadyPlayingSrc(trackSrc)) return true;
-  if (!playerElement) return false;
-  return sameSrc(playerElement.src, trackSrc) && !playerElement.ended;
-};
+  const needsPrime =
+    standbyPrimedSrc !== playableNextSrc ||
+    standby.preload === 'none' ||
+    standby.ended ||
+    (standby.paused && standby.currentTime > 0.25);
 
-const tryStartDecodedNextFromAudio = (delaySec: number): boolean => {
-  if (pausedByUser || !isGaplessEnabled() || !nextTrackSrc) return false;
-  if (!hasDecodedNextFor(nextTrackSrc)) return false;
-  if (gaplessHandoffArmedSrc && sameSrc(gaplessHandoffArmedSrc, nextTrackSrc)) return true;
-  if (!startDecodedNextHandoff(nextTrackSrc, delaySec)) return false;
-
-  const targetSrc = nextTrackSrc;
-  gaplessHandoffArmedSrc = targetSrc;
-  activeRemoteSrc = getCanonicalSrc(targetSrc);
-  pinCurrentTrack(targetSrc);
-  lastKnownCurrentTime = 0;
-  lastGoodPositionSec = 0;
-  pendingSeekSec = null;
-  expectedDurationSec = getGaplessDurationSec() || 0;
-  progressHasMoved = true;
-  clearWaitingWatchdog();
-  stopHiddenLoadRecovery();
-  endNetworkStall('gapless-handoff');
-  noteWatchdogPlaybackStart(0);
-  setMediaSessionPlaying();
-  syncHiddenMediaSession(0, expectedDurationSec > 0 ? expectedDurationSec : undefined, { force: true });
-  ensureAudioKeepAlive();
-  onCanPlayCb();
-
-  const fadingElement = playerElement;
-  if (fadingElement) {
-    fadingElement.loop = false;
-  }
-  clearHandoffFadeTimer();
-  if (delaySec <= 0) {
-    pauseElementIntentionally(fadingElement);
-  } else if (typeof window !== 'undefined' && fadingElement) {
-    handoffFadeTimerId = window.setTimeout(
-      () => {
-        handoffFadeTimerId = null;
-        if (isGaplessActive() && fadingElement === playerElement) {
-          pauseElementIntentionally(fadingElement);
-        }
-      },
-      Math.ceil(delaySec * 1000) + 60
+  if (needsPrime) {
+    standby.loop = false;
+    standby.volume = playerElement?.volume ?? standby.volume;
+    standby.preload = 'auto';
+    if (standby.ended || standby.readyState < HAVE_FUTURE_DATA || standbyPrimedSrc !== playableNextSrc) {
+      standby.load();
+    } else if (standby.paused && standby.currentTime > 0.25) {
+      try {
+        standby.currentTime = 0;
+      } catch {
+        standby.load();
+      }
+    }
+    standbyPrimedSrc = playableNextSrc;
+    dlog(
+      `GAPLESS standby-primed local=${isLocalBlob ? 1 : 0} rem=${Number.isFinite(remainingSec) ? remainingSec.toFixed(1) : '?'}s`
     );
   }
+  return true;
+};
 
+const promotePrestartedStandby = (
+  trigger: 'ended' | 'eof-fallback' | 'direct-adopt',
+  opts?: { suppressAdvance?: boolean }
+): boolean => {
+  if (pausedByUser || !standbyElement) return false;
+
+  const prestartedInfo = getPrestartedInfo();
+  const targetSrc = prestartedInfo?.remoteSrc ?? nextTrackSrc;
+  if (!targetSrc || !sameSrc(standbyElement.src, targetSrc)) return false;
+
+  const deltaMs = completeGaplessTransition();
+  const promotedCodec = nextTrackCodec;
+  const promotedDurationSec = nextTrackDurationSec;
+
+  // On natural `ended`, `prev` is already stopped — never call pause()/load() at the seam.
+  if (!swapToStandby({ pausePrev: trigger !== 'ended' }) || !playerElement) return false;
+
+  activeRemoteSrc = getCanonicalSrc(targetSrc);
+  activeTrackCodec = promotedCodec;
+  expectedDurationSec = resolveTrustedDurationSec(playerElement.duration || 0, promotedDurationSec);
   if (nextTrackSrc && sameSrc(nextTrackSrc, targetSrc)) {
     nextTrackSrc = null;
   }
+  nextTrackCodec = null;
+  nextTrackDurationSec = 0;
+  justPromotedElement = playerElement;
+  justPromotedSrc = targetSrc;
+  progressHasMoved = true;
+
+  armPostSwitchSettle(expectedDurationSec, true);
+  syncPrebufferPriority('gapless-promote');
+  stopHiddenLoadRecovery();
+  endNetworkStall('gapless-promote');
+
+  if (playerElement.paused && !pausedByUser) {
+    clearIntentionalPauseMark(playerElement);
+    void Promise.resolve(playerElement.play()).catch(() => null);
+  }
+
+  const livePos = Number.isFinite(playerElement.currentTime) ? playerElement.currentTime : 0;
+  setMediaSessionPlaying();
+  syncHiddenMediaSession(livePos, expectedDurationSec > 0 ? expectedDurationSec : undefined, { force: true });
+  ensureAudioKeepAlive();
+  onCanPlayCb();
+
+  dlog(`GAPLESS promoted trigger=${trigger} delta=${deltaMs ?? 0}ms dur=${expectedDurationSec.toFixed(2)}s`);
+
   lastAdvancedToSrc = targetSrc;
-  if (!advanceFired) {
+  if (!opts?.suppressAdvance && !advanceFired) {
     requestTrackAdvance();
   }
   if (!trackEndPollId) {
     startTrackEndPolling();
   }
-  maybePrepareNextGapless();
   return true;
 };
 
-const ensureStandbyLoadedForFallback = (playableSrc: string): void => {
-  if (!standbyElement || !standbyElement.paused) return;
-  if (standbyElement.src === playableSrc && standbyElement.preload === 'none') {
-    standbyElement.preload = 'auto';
-    standbyElement.load();
-    scheduleGaplessTimer();
-  }
-};
-
-const maybePrepareNextGapless = (): void => {
-  if (pausedByUser || !isGaplessEnabled() || !nextTrackSrc) return;
-  const targetNextSrc = nextTrackSrc;
-  setGaplessNextRemoteSrc(targetNextSrc);
-
-  // Repeat-1 on Web Audio reuses active.buffer immediately with zero extra RAM.
-  if (isGaplessActive() && hasGaplessTrackFor(targetNextSrc)) {
-    return;
-  }
-
-  // Already scheduled (Web Audio), already decoded (<audio> handoff), or decode in flight:
-  // short-circuit synchronously to avoid async Promise churn on every poll/timeupdate tick.
-  if (isGaplessActive()) {
-    if (hasScheduledNextFor(targetNextSrc)) return;
-  } else if (hasDecodedNextFor(targetNextSrc)) {
-    return;
-  }
-  if (isGaplessDecodeInFlightFor(targetNextSrc)) {
-    return;
-  }
-
-  const remainingSec = isGaplessActive()
-    ? getGaplessRemainingSec()
-    : playerElement
-      ? remainingMsOf(playerElement) / 1000
-      : Number.POSITIVE_INFINITY;
-  const totalSec = isGaplessActive() ? getGaplessDurationSec() : playerElement ? trustedDurationFor(playerElement) : 0;
-
-  // Just-in-time decode: decode Track +1 inside the last 25s (or immediately for short tracks <= 30s)
-  // so at most two uncompressed PCM buffers overlap briefly in Tesla RAM.
-  const withinLead =
-    (Number.isFinite(remainingSec) && remainingSec <= GAPLESS_DECODE_LEAD_SEC) ||
-    (totalSec > 0 && totalSec <= GAPLESS_DECODE_LEAD_SEC + 5);
-  if (!withinLead) return;
-
-  const entry = getPrebufferEntry(targetNextSrc);
-  if (entry && canUseGaplessForEntry(entry)) {
-    void prepareGaplessNextEntry(entry, undefined, { warmContext: !pausedByUser }).then((ready) => {
-      // If Web Audio decoding failed or the decoded track exceeded MAX_GAPLESS_DURATION_SEC,
-      // upgrade the deferred standby blob so <audio> A/B fallback is ready in time.
-      if (!ready && nextTrackSrc && sameSrc(nextTrackSrc, targetNextSrc)) {
-        ensureStandbyLoadedForFallback(entry.blobUrl);
-      }
-    });
-  }
-};
-
-const commitGaplessHandoff = (): boolean => {
-  if (pausedByUser || !nextTrackSrc) return false;
-
-  const targetSrc = nextTrackSrc;
-
-  if (!alreadyOnSrc(targetSrc)) {
-    if (!standbyElement || !sameSrc(standbyElement.src, targetSrc)) return false;
-    if (!swapToStandby()) return false;
-  }
-
-  warmStartActive = false;
-  setMediaSessionPlaying();
-  ensureAudioKeepAlive();
-  if (!trackEndPollId) startTrackEndPolling();
-
-  // Redux may already have advanced via `ended` → loadTrack(adopt). A second
-  // auto-next here skips a song (the "track 4 started too early" bug).
-  const alreadyNotified = advanceFired || sameSrc(lastAdvancedToSrc, targetSrc);
-  lastAdvancedToSrc = targetSrc;
-
-  if (!alreadyNotified) {
-    requestTrackAdvance();
-  }
-
-  scheduleGaplessTimer();
-  return true;
-};
-
-const startGaplessHandoff = (): boolean => {
-  if (pausedByUser || !nextTrackSrc || !isStandbyReadyFor(nextTrackSrc)) return false;
-  if (alreadyOnSrc(nextTrackSrc)) return false;
-  if (warmStartActive) return false;
-
-  const next = standbyElement;
-  if (!next) return false;
+const triggerGaplessPrestart = (remainingSec: number, leadSec: number, isHidden: boolean): boolean => {
+  if (pausedByUser || !standbyElement || !nextTrackSrc || isGaplessPrestarted()) return false;
 
   const generation = gaplessGeneration;
-  const expectedSrc = nextTrackSrc;
-  warmStartActive = true;
+  const targetSrc = nextTrackSrc;
+  const next = standbyElement;
+
+  next.loop = false;
+  next.volume = playerElement?.volume ?? next.volume;
+  clearIntentionalPauseMark(next);
+  if (next.currentTime > 0.05) {
+    try {
+      next.currentTime = 0;
+    } catch {
+      // ignore
+    }
+  }
+
+  markGaplessPrestarted({
+    remoteSrc: targetSrc,
+    remainingSec,
+    leadSec,
+    codec: activeTrackCodec,
+  });
   setMediaSessionPlaying();
   ensureAudioKeepAlive();
 
-  const stillCurrent = (): boolean =>
-    generation === gaplessGeneration && sameSrc(nextTrackSrc, expectedSrc) && sameSrc(next.src, expectedSrc);
+  dlog(
+    `GAPLESS prestart lead=${Math.round(leadSec * 1000)}ms rem=${Math.round(Math.max(0, remainingSec) * 1000)}ms codec=${activeTrackCodec ?? 'auto'} hidden=${isHidden ? 1 : 0}`
+  );
+
+  const onPlayResolved = () => {
+    if (pausedByUser) {
+      cancelActivePrestart('paused-during-prestart');
+      return;
+    }
+    if (generation !== gaplessGeneration || !isGaplessPrestartedFor(targetSrc)) {
+      if (next !== playerElement) pauseElementIntentionally(next);
+      return;
+    }
+    if (playerElement && (playerElement.ended || isPromotionFallbackDue())) {
+      promotePrestartedStandby(playerElement.ended ? 'ended' : 'eof-fallback');
+    }
+  };
 
   if (!next.paused && !next.ended) {
-    if (!stillCurrent()) {
-      warmStartActive = false;
-      return false;
-    }
-    return commitGaplessHandoff();
+    onPlayResolved();
+  } else {
+    Promise.resolve(next.play())
+      .then(onPlayResolved)
+      .catch(() => {
+        if (generation === gaplessGeneration && isGaplessPrestartedFor(targetSrc)) {
+          cancelActivePrestart('prestart-play-rejected');
+        }
+      });
   }
 
-  Promise.resolve(next.play())
-    .then(() => {
-      if (!stillCurrent()) {
-        warmStartActive = false;
-        return;
-      }
-      if (pausedByUser) {
-        warmStartActive = false;
-        pauseElementIntentionally(next);
-        return;
-      }
-      commitGaplessHandoff();
-    })
-    .catch(() => {
-      if (generation === gaplessGeneration) warmStartActive = false;
-    });
+  // Safety fallback in case a heavily throttled hidden Tesla tab delays/drops `ended`.
+  armPromotionFallback(Math.max(0, remainingSec * 1000) + GAPLESS_PROMOTION_FALLBACK_GRACE_MS, () => {
+    if (pausedByUser || generation !== gaplessGeneration || !isGaplessPrestartedFor(targetSrc)) return;
+    promotePrestartedStandby('eof-fallback');
+  });
+
   return true;
 };
 
-const assignStandbySrc = (playableNextSrc: string): void => {
-  const standby = ensureStandbyElement();
-  if (!standby) return;
-  preloadedSrc = playableNextSrc;
-  // When Web Audio gapless is enabled and will handle this pre-buffered blob directly,
-  // avoid spawning a redundant FFmpeg FLAC decoder on standby <audio> during active playback.
-  const prebufEntry = isPrebufferedBlobUrl(playableNextSrc) ? getPrebufferEntry(playableNextSrc) : null;
-  const deferStandbyDecode = Boolean(prebufEntry && isGaplessEnabled() && canUseGaplessForEntry(prebufEntry));
-  standby.preload = deferStandbyDecode ? 'none' : 'auto';
-  standby.src = playableNextSrc;
-  if (!deferStandbyDecode) {
-    standby.load();
+const checkNearEndAndPrestart = (): void => {
+  if (pausedByUser || !isGaplessEnabled() || !playerElement || !nextTrackSrc) {
+    disarmNearEndMonitor();
+    return;
   }
-  scheduleGaplessTimer();
+
+  if (isGaplessPrestarted()) {
+    if (playerElement.ended || isPromotionFallbackDue()) {
+      promotePrestartedStandby(playerElement.ended ? 'ended' : 'eof-fallback');
+    }
+    return;
+  }
+
+  const durationSec = accurateDurationFor(playerElement);
+  if (!durationSec || durationSec <= 0) {
+    disarmNearEndMonitor();
+    return;
+  }
+
+  const currentSec = Number.isFinite(playerElement.currentTime) ? playerElement.currentTime : 0;
+  const remainingSec = durationSec - currentSec;
+
+  if (!shouldWatchNearEnd(remainingSec, durationSec)) {
+    disarmNearEndMonitor();
+    return;
+  }
+
+  maybePrimeStandbyElement();
+
+  if (!isStandbyReadyFor(nextTrackSrc)) {
+    return;
+  }
+
+  const isHidden = typeof document !== 'undefined' && document.hidden;
+  const leadSec = computeCurrentGaplessLeadSec(isHidden);
+
+  if (isReadyToPrestart(remainingSec, leadSec)) {
+    const hasPlayed = currentSec > 0.2 || playerElement.ended;
+    if (hasPlayed && (!playerElement.paused || remainingSec <= 0 || playerElement.ended)) {
+      triggerGaplessPrestart(remainingSec, leadSec, isHidden);
+    }
+    return;
+  }
+
+  armNearEndMonitor({
+    remainingSec,
+    leadSec,
+    hidden: isHidden,
+    onCheck: checkNearEndAndPrestart,
+  });
 };
 
-export const setNextTrack = (trackSrc: string | null, opts?: { deferStandbyUntilPrebuffered?: boolean }): void => {
+export const setNextTrack = (
+  trackSrc: string | null,
+  opts?: { deferStandbyUntilPrebuffered?: boolean; codec?: string | null; durationMs?: number }
+): void => {
   if (!sameSrc(nextTrackSrc, trackSrc)) {
     gaplessGeneration += 1;
-    gaplessHandoffArmedSrc = null;
+    cancelActivePrestart('next-changed');
   }
   nextTrackSrc = trackSrc;
-  setGaplessNextRemoteSrc(trackSrc);
+  if (opts?.codec !== undefined) {
+    nextTrackCodec = opts.codec;
+  }
+  if (opts?.durationMs !== undefined) {
+    nextTrackDurationSec = opts.durationMs > 0 ? opts.durationMs / 1000 : 0;
+  }
   if (!trackSrc) {
     preloadedSrc = null;
+    standbyPrimedSrc = null;
     standbyDeferredForSrc = null;
-    clearGaplessTimer();
-    if (standbyElement && standbyElement.paused) {
+    nextTrackCodec = null;
+    nextTrackDurationSec = 0;
+    cancelActivePrestart('next-cleared');
+    if (standbyElement && standbyElement.paused && standbyElement.src) {
       try {
         standbyElement.removeAttribute('src');
         standbyElement.load();
@@ -1278,28 +1290,16 @@ export const setNextTrack = (trackSrc: string | null, opts?: { deferStandbyUntil
     return;
   }
 
-  const playableNextSrc = getPlayableSrc(trackSrc);
-  maybePrepareNextGapless();
-
   // When trackPrebuffer is actively fetching this exact URL into a local Blob,
   // avoid double-downloading the full FLAC concurrently on standby <audio>.
   if (opts?.deferStandbyUntilPrebuffered && !hasPrebufferedTrack(trackSrc)) {
     standbyDeferredForSrc = getCanonicalSrc(trackSrc);
-    scheduleGaplessTimer();
     return;
   }
 
   standbyDeferredForSrc = null;
-
-  if (
-    (sameSrc(preloadedSrc, trackSrc) && preloadedSrc === playableNextSrc) ||
-    (standbyElement?.src && sameSrc(standbyElement.src, trackSrc) && standbyElement.src === playableNextSrc)
-  ) {
-    scheduleGaplessTimer();
-    return;
-  }
-
-  assignStandbySrc(playableNextSrc);
+  maybePrimeStandbyElement();
+  checkNearEndAndPrestart();
 };
 
 /**
@@ -1308,33 +1308,40 @@ export const setNextTrack = (trackSrc: string | null, opts?: { deferStandbyUntil
 export const setUpcomingTracks = (
   currentSrc: string | null,
   upcomingSrcs: string[],
-  nextSrcOverride?: string | null
+  nextSrcOverride?: string | null,
+  meta?: { currentCodec?: string | null; nextCodec?: string | null; nextDurationMs?: number }
 ): void => {
+  if (meta?.currentCodec !== undefined) {
+    activeTrackCodec = meta.currentCodec;
+  }
   const firstNext = nextSrcOverride !== undefined ? nextSrcOverride : (upcomingSrcs[0] ?? null);
   const firstWillPrebuffer = Boolean(
     firstNext && typeof fetch === 'function' && upcomingSrcs.some((src) => sameSrc(src, firstNext))
   );
-  setNextTrack(firstNext, { deferStandbyUntilPrebuffered: firstWillPrebuffer });
+  setNextTrack(firstNext, {
+    deferStandbyUntilPrebuffered: firstWillPrebuffer,
+    codec: meta?.nextCodec ?? null,
+    durationMs: meta?.nextDurationMs ?? 0,
+  });
   syncPrebufferPriority('queue-window');
   setQueueWindow({
     currentSrc: currentSrc ?? activeRemoteSrc,
     upcomingSrcs,
-    onTrackBuffered: (remoteSrc, entry) => {
-      // Once Track +1 finishes downloading, point standby <audio> at the local blob URL
-      // and prepare Web Audio decoding if within the decode lead window.
+    onTrackBuffered: (remoteSrc, _entry) => {
+      // Once Track +1 finishes downloading, attach its local Blob to standby (deferred mid-song,
+      // primed automatically inside the final 10s or immediately for short tracks <= 15s).
       if (nextTrackSrc && sameSrc(remoteSrc, nextTrackSrc)) {
         standbyDeferredForSrc = null;
-        if (!standbyElement || (standbyElement.paused && standbyElement.src !== entry.blobUrl)) {
-          assignStandbySrc(entry.blobUrl);
-        }
-        maybePrepareNextGapless();
+        maybePrimeStandbyElement();
+        checkNearEndAndPrestart();
       }
     },
     onTrackFailed: (remoteSrc) => {
       // If fetch() failed (e.g. CORS on a remote server), fall back to direct <audio> standby preload.
       if (nextTrackSrc && sameSrc(remoteSrc, nextTrackSrc)) {
         standbyDeferredForSrc = null;
-        assignStandbySrc(nextTrackSrc);
+        maybePrimeStandbyElement();
+        checkNearEndAndPrestart();
       }
     },
   });
@@ -1342,29 +1349,33 @@ export const setUpcomingTracks = (
 
 export const setGaplessEnabled = (value: boolean): void => {
   setGaplessEngineEnabled(value);
-  if (!value && nextTrackSrc) {
-    const playable = getPlayableSrc(nextTrackSrc);
-    ensureStandbyLoadedForFallback(playable);
+  if (!value) {
+    cancelActivePrestart('disabled');
+  } else {
+    maybeWarmStartNext();
   }
 };
 
-export {
-  clearPrebuffer,
-  getGaplessSnapshot,
-  getPrebufferStats,
-  isGaplessActive,
-  isGaplessEnabled,
-  resumePrebufferPump,
+export const isGaplessActive = (): boolean =>
+  Boolean(isGaplessEnabled() && (isGaplessPrestarted() || isNearEndMonitoring()));
+
+export const getGaplessSnapshot = (): GaplessStateSnapshot => {
+  const isHidden = typeof document !== 'undefined' && document.hidden;
+  return getGaplessControllerSnapshot({
+    activeSrc: activeRemoteSrc,
+    standbyReadySrc:
+      nextTrackSrc && isStandbyReadyFor(nextTrackSrc, { allowCurrentData: true })
+        ? getCanonicalSrc(nextTrackSrc)
+        : null,
+    leadMs: playerElement?.src ? Math.round(computeCurrentGaplessLeadSec(isHidden) * 1000 * 10) / 10 : null,
+  });
 };
 
-export const isGaplessScheduled = (): boolean => Boolean(isGaplessActive() && getGaplessSnapshot().scheduledNextSrc);
+export { clearPrebuffer, getPrebufferStats, isGaplessEnabled, resumePrebufferPump };
 
-export const hasActiveSource = (): boolean =>
-  isGaplessActive() || isGaplessLoadInFlight() || Boolean(playerElement?.src && !playerElement.error);
+export const hasActiveSource = (): boolean => Boolean(playerElement?.src && !playerElement.error);
 
 export const isActiveSourceLocal = (): boolean =>
-  isGaplessActive() ||
-  isGaplessLoadInFlight() ||
   Boolean(playerElement?.src && isPrebufferedBlobUrl(playerElement.src));
 
 export const getWatchdogAudioState = (): {
@@ -1376,28 +1387,6 @@ export const getWatchdogAudioState = (): {
   readyState: number;
   currentTimeSec: number;
 } => {
-  if (isGaplessActive()) {
-    return {
-      hasSource: true,
-      isLocal: true,
-      paused: !isGaplessPlaying(),
-      ended: isGaplessEnded(),
-      seeking: false,
-      readyState: 4,
-      currentTimeSec: getGaplessCurrentTimeSec(),
-    };
-  }
-  if (isGaplessLoadInFlight()) {
-    return {
-      hasSource: true,
-      isLocal: true,
-      paused: false,
-      ended: false,
-      seeking: false,
-      readyState: 4,
-      currentTimeSec: lastGoodPositionSec,
-    };
-  }
   const el = getCurrentPlayerElement();
   return {
     hasSource: Boolean(el?.src),
@@ -1411,41 +1400,20 @@ export const getWatchdogAudioState = (): {
 };
 
 export const maybeWarmStartNext = (): void => {
-  if (pausedByUser || !nextTrackSrc) return;
+  if (pausedByUser || !nextTrackSrc || !playerElement) return;
 
-  if (isGaplessActive()) {
-    maybePrepareNextGapless();
-    tickGapless();
+  // If standby already pre-started, wait for natural `ended` (or EOF fallback deadline).
+  if (isGaplessPrestarted()) {
+    if (playerElement.ended || isPromotionFallbackDue()) {
+      promotePrestartedStandby(playerElement.ended ? 'ended' : 'eof-fallback');
+    }
     return;
   }
 
-  if (!playerElement) return;
-  if (alreadyOnSrc(nextTrackSrc)) return;
-
-  maybePrepareNextGapless();
+  maybePrimeStandbyElement();
 
   const remaining = remainingMsOf(playerElement);
   const isHidden = typeof document !== 'undefined' && document.hidden;
-
-  // Cold <audio> Track 1 -> pre-decoded Web Audio Track 2: schedule right at exact speaker EOF
-  // (compensating for Web Audio's outputLatency / baseLatency) without pausing Track 1 early.
-  if (isGaplessEnabled() && hasDecodedNextFor(nextTrackSrc)) {
-    const handoffWindowMs = getDecodedHandoffWindowMs(isHidden);
-    const hasPlayed = (playerElement.currentTime || 0) > 0.2 || playerElement.ended;
-    if (
-      hasPlayed &&
-      Number.isFinite(remaining) &&
-      remaining <= handoffWindowMs &&
-      remaining >= 0 &&
-      (!playerElement.paused || remaining <= 0 || playerElement.ended)
-    ) {
-      tryStartDecodedNextFromAudio(remaining / 1000);
-      return;
-    }
-    scheduleGaplessTimer();
-    return;
-  }
-
   const standbyReady = isStandbyReadyFor(nextTrackSrc);
 
   if (isHidden && remaining <= hiddenLoopGuardRemainingMs && remaining > 0 && !standbyReady) {
@@ -1461,33 +1429,16 @@ export const maybeWarmStartNext = (): void => {
 
   if (wrapped) {
     playerElement.loop = false;
-    if (standbyReady) {
-      startGaplessHandoff();
-    } else {
-      requestTrackAdvance();
+    if (standbyReady && promotePrestartedStandby('eof-fallback')) {
+      return;
     }
+    requestTrackAdvance();
     return;
   }
 
-  if (!standbyReady) {
-    const standbyDeferred = Boolean(
-      standbyDeferredForSrc &&
-      nextTrackSrc &&
-      sameSrc(standbyDeferredForSrc, nextTrackSrc) &&
-      !hasPrebufferedTrack(nextTrackSrc)
-    );
-    if (!standbyDeferred && nextTrackSrc && !sameSrc(standbyElement?.src, nextTrackSrc)) {
-      setNextTrack(nextTrackSrc);
-    }
-    return;
-  }
+  if (!isGaplessEnabled()) return;
 
-  if (remaining <= gaplessLeadMs()) {
-    startGaplessHandoff();
-    return;
-  }
-
-  scheduleGaplessTimer();
+  checkNearEndAndPrestart();
 };
 
 // ======================================================================
@@ -1591,18 +1542,11 @@ const bindAudioContextStateHandler = (ctx: AudioContext): void => {
       (nextState === 'suspended' && prevState === 'running' && !isInMinimizePauseGrace());
 
     if (isOsInterrupt) {
-      if (
-        !pausedByUser &&
-        !hardStopped &&
-        mediaSessionPausePolicy.pauseLockEnabled &&
-        (Boolean(playerElement?.src) || isGaplessActive())
-      ) {
+      if (!pausedByUser && !hardStopped && mediaSessionPausePolicy.pauseLockEnabled && Boolean(playerElement?.src)) {
+        cancelActivePrestart(`audio-context-${nextState}`);
         if (playerElement) {
           snapshotElementPosition(playerElement);
           pauseElementIntentionally(playerElement);
-        }
-        if (isGaplessActive()) {
-          pauseGapless();
         }
         triggerInterruptionPause(`audio-context-${nextState}`);
         return;
@@ -1658,12 +1602,7 @@ const ensureWebAudioKeepAlive = (): void => {
       audioKeepAliveOsc.connect(audioKeepAliveGain);
       audioKeepAliveGain.connect(audioKeepAliveCtx.destination);
       audioKeepAliveOsc.start();
-    } else if (
-      audioKeepAliveGain &&
-      audioKeepAliveCtx &&
-      audioKeepAliveCtx.state === 'running' &&
-      !isGaplessPlaying()
-    ) {
+    } else if (audioKeepAliveGain && audioKeepAliveCtx && audioKeepAliveCtx.state === 'running') {
       // Micro-nudge gain infrequently (30s) and clear past timeline events so Chromium's
       // AudioParamTimeline does not grow unboundedly across long drives.
       const wallNow = Date.now();
@@ -1791,7 +1730,6 @@ export const resumeAudioContexts = async (): Promise<void> => {
       // ignore — may require focus/gesture
     }
   }
-  await resumeGaplessAudioContext();
 };
 
 export const stopAudioKeepAlive = (): void => {
@@ -1956,7 +1894,7 @@ const shouldTreatAsTrackEnd = (element: HTMLAudioElement): boolean => {
 };
 
 const isElementAtTrackEnd = (element: HTMLAudioElement): boolean => {
-  const trusted = trustedDurationFor(element);
+  const trusted = accurateDurationFor(element);
   const progressMs = (Number.isFinite(element.currentTime) ? element.currentTime : 0) * 1000;
   const durationMs = trusted * 1000;
 
@@ -1969,6 +1907,14 @@ const isElementAtTrackEnd = (element: HTMLAudioElement): boolean => {
   // Never treat the first 1.5s as "ended" unless the element itself did.
   if (progressMs < minPlayedBeforeEndMs) return false;
 
+  // Never cut off an actively playing element 80ms early: let the native `ended`
+  // event fire so the finishing track plays 100% of its samples. Only treat
+  // `duration - 80ms` as stuck track-end when Tesla paused the element at EOF
+  // without emitting `ended`, or after a pre-started handoff passed its deadline.
+  if (!element.paused) {
+    return isGaplessPrestarted() && isPromotionFallbackDue();
+  }
+
   return progressMs >= durationMs - trackEndEpsilonMs;
 };
 
@@ -1976,13 +1922,6 @@ export const recoverToSavedPosition = (
   play: boolean = true,
   opts?: { force?: boolean; minSeekDriftSec?: number }
 ): void => {
-  // Never wake the legacy <audio> element (still holding Track 1's src) while Web Audio owns playback.
-  if (isGaplessActive()) {
-    if (play && !pausedByUser) {
-      void resumeGapless();
-    }
-    return;
-  }
   const element = getCurrentPlayerElement();
   if (!element?.src) return;
   if (pausedByUser && !play) return;
@@ -2084,12 +2023,12 @@ const stopHiddenLoadRecovery = (): void => {
 
 const startHiddenLoadRecovery = (playToken: number): void => {
   stopHiddenLoadRecovery();
-  if (typeof document === 'undefined' || !document.hidden || pausedByUser || isGaplessActive()) return;
+  if (typeof document === 'undefined' || !document.hidden || pausedByUser) return;
 
   hiddenLoadRecoveryToken = playToken;
 
   const tick = () => {
-    if (pausedByUser || isGaplessActive() || playToken !== activePlayToken || playToken !== hiddenLoadRecoveryToken) {
+    if (pausedByUser || playToken !== activePlayToken || playToken !== hiddenLoadRecoveryToken) {
       stopHiddenLoadRecovery();
       return;
     }
@@ -2134,7 +2073,7 @@ const startHiddenLoadRecovery = (playToken: number): void => {
 export const isHiddenLoadRecoveryActive = (): boolean => hiddenLoadRecoveryId !== null;
 
 export const ensureHiddenLoadRecovery = (): void => {
-  if (typeof document === 'undefined' || !document.hidden || pausedByUser || isGaplessActive()) return;
+  if (typeof document === 'undefined' || !document.hidden || pausedByUser) return;
 
   const element = getCurrentPlayerElement();
   if (!element?.src || isElementAudible(element)) return;
@@ -2148,15 +2087,14 @@ export const unload = (opts?: { preserveKeepAlive?: boolean; keepMediaSessionPau
   console.log('%c--- player - unload ---', 'color:#a18507');
   clearPendingPlaybackRecoveryTimers();
   clearPendingPlayReady();
-  clearHandoffFadeTimer();
-  gaplessLoadInFlightToken = null;
+  clearPostSwitchSettle();
+  cancelActivePrestart('unload');
   stopHiddenLoadRecovery();
   clearWaitingWatchdog();
   resetMediaSessionPositionState();
   if (!opts?.preserveKeepAlive) {
     resetWatchdog('unload');
   }
-  stopGapless({ closeContext: !opts?.preserveKeepAlive });
   if (!opts?.preserveKeepAlive) {
     clearPrebuffer('unload');
     stopAudioKeepAlive();
@@ -2174,18 +2112,22 @@ export const unload = (opts?: { preserveKeepAlive?: boolean; keepMediaSessionPau
     standbyElement.load();
   }
   activeRemoteSrc = null;
+  activeTrackCodec = null;
   standbyDeferredForSrc = null;
   activeRemoteBuffering = false;
-  gaplessHandoffArmedSrc = null;
+  lastActiveStallAt = 0;
+  justPromotedElement = null;
+  justPromotedSrc = null;
   nextTrackSrc = null;
+  nextTrackCodec = null;
+  nextTrackDurationSec = 0;
   preloadedSrc = null;
-  warmStartActive = false;
+  standbyPrimedSrc = null;
   lastKnownCurrentTime = 0;
   lastGoodPositionSec = 0;
   expectedDurationSec = 0;
   pendingSeekSec = null;
   lastAdvancedToSrc = null;
-  clearGaplessTimer();
   advanceFired = false;
   hiddenPlayFailCount = 0;
   stopTrackEndPolling();
@@ -2211,8 +2153,8 @@ const applyMediaSessionPosition = (
   const stateChanged = setMediaSessionPlaybackState(playbackState);
 
   const element = getCurrentPlayerElement();
-  const position = positionSec ?? (isGaplessActive() ? getGaplessCurrentTimeSec() : (element?.currentTime ?? 0));
-  const duration = durationSec ?? (isGaplessActive() ? getGaplessDurationSec() : (element?.duration ?? 0));
+  const position = positionSec ?? element?.currentTime ?? 0;
+  const duration = durationSec ?? (element ? accurateDurationFor(element) : 0);
 
   setMediaSessionPositionState(playbackState, position, duration, {
     force: Boolean(opts?.force) || stateChanged,
@@ -2466,9 +2408,9 @@ export const setManualPause = (paused: boolean, source: PauseSource = 'user'): v
 
   pausedByUser = true;
   engagePauseLock(source);
-  warmStartActive = false;
   gaplessGeneration += 1;
-  clearGaplessTimer();
+  clearPostSwitchSettle();
+  cancelActivePrestart(`pause-${source}`);
   stopHiddenLoadRecovery();
   stopTrackEndPolling();
   if (playerElement) playerElement.loop = false;
@@ -2512,18 +2454,92 @@ export const loadTrack = (
   progress: number = 0,
   play: boolean = true,
   durationMs: number = 0,
-  opts?: { forceReload?: boolean }
+  opts?: { forceReload?: boolean; codec?: string | null }
 ): void => {
   console.log('%c--- player - loadTrack ---', 'color:#a18507');
   const forceReload = Boolean(opts?.forceReload);
+  const incomingCodec = opts?.codec ?? null;
   gaplessGeneration += 1;
-  gaplessLoadInFlightToken = null;
   clearPendingPlayReady();
-  clearHandoffFadeTimer();
   stopHiddenLoadRecovery();
   clearWaitingWatchdog();
   resetTrackAdvanceLatch();
   hiddenPlayFailCount = 0;
+  const wasJustPromoted =
+    !forceReload &&
+    justPromotedElement !== null &&
+    justPromotedElement === playerElement &&
+    sameSrc(justPromotedSrc, trackSrc) &&
+    Boolean(playerElement && !playerElement.error);
+  justPromotedElement = null;
+  justPromotedSrc = null;
+
+  const playToken = ++activePlayToken;
+
+  if (play) {
+    hardStopped = false;
+    lastTrackStartAt = Date.now();
+    clearIntentionalPauseMark(playerElement);
+    setMediaSessionPlaying();
+    ensureAudioKeepAlive();
+  } else {
+    resetWatchdog('load-paused');
+  }
+
+  // Fast-path 1: Dual-<audio> gapless ALREADY promoted this exact track on `ended`!
+  // Zero src swap, zero load(), zero pause/seek — keep audio streaming completely undisturbed.
+  if (wasJustPromoted && playerElement) {
+    if (incomingCodec) activeTrackCodec = incomingCodec;
+    if (durationMs > 0 && expectedDurationSec <= 0) {
+      expectedDurationSec = durationMs / 1000;
+    }
+    activeRemoteSrc = getCanonicalSrc(trackSrc);
+    pinCurrentTrack(trackSrc);
+    lastAdvancedToSrc = trackSrc;
+    if (progress > 0) {
+      playerElement.currentTime = progress / 1000;
+      lastGoodPositionSec = progress / 1000;
+      pendingSeekSec = null;
+    }
+    if (play) {
+      endNetworkStall('gapless-promoted-load');
+      onCanPlayCb();
+      if (playerElement.paused) {
+        playWhenReady(playerElement, playToken);
+        startHiddenLoadRecovery(playToken);
+      } else if (!trackEndPollId) {
+        startTrackEndPolling();
+      }
+      maybeWarmStartNext();
+    } else {
+      clearPostSwitchSettle();
+      pauseElementIntentionally(playerElement);
+      stopTrackEndPolling();
+    }
+    return;
+  }
+
+  // Fast-path 2: Track +1 was ALREADY pre-started on standby <audio> during the final lead window
+  // (e.g. manual skip or race right before `ended`) -> promote immediately without double-start!
+  if (
+    !forceReload &&
+    play &&
+    progress === 0 &&
+    isGaplessPrestartedFor(trackSrc) &&
+    standbyElement &&
+    sameSrc(standbyElement.src, trackSrc) &&
+    !standbyElement.error
+  ) {
+    if (incomingCodec) nextTrackCodec = incomingCodec;
+    if (durationMs > 0) nextTrackDurationSec = durationMs / 1000;
+    if (promotePrestartedStandby('direct-adopt', { suppressAdvance: true })) {
+      justPromotedElement = null;
+      justPromotedSrc = null;
+      return;
+    }
+  }
+
+  cancelActivePrestart('load-track');
   lastProgressSampleMs = 0;
   lastProgressSampleTime = 0;
   progressHasMoved = false;
@@ -2533,21 +2549,13 @@ export const loadTrack = (
   pendingSeekSec = progress > 0 ? progress / 1000 : null;
   lastAdvancedToSrc = trackSrc;
   activeRemoteSrc = getCanonicalSrc(trackSrc);
+  activeTrackCodec = incomingCodec;
   activeRemoteBuffering = false;
-  gaplessHandoffArmedSrc = null;
   pinCurrentTrack(trackSrc);
-  const playToken = ++activePlayToken;
+  armPostSwitchSettle(expectedDurationSec, play);
 
   if (play) {
-    hardStopped = false;
-    lastTrackStartAt = Date.now();
-    clearIntentionalPauseMark(playerElement);
     noteWatchdogPlaybackStart(lastGoodPositionSec, { isRecoveryReload: forceReload });
-    setMediaSessionPlaying();
-    ensureAudioKeepAlive();
-    warmUpGaplessContext();
-  } else {
-    resetWatchdog('load-paused');
   }
 
   if (playerElement) {
@@ -2559,6 +2567,7 @@ export const loadTrack = (
     // NOTE: intentionally no explicit pause() before src swap on auto-next.
     // Assigning src aborts current playback; explicit pause() + load() can
     // extend the silent gap and make Tesla drop Bluetooth audio focus.
+    playerElement.preload = 'auto';
     playerElement.src = srcToPlay;
     playerElement.load();
     yieldPrebufferForFreshRemoteLoad('load-track');
@@ -2581,107 +2590,14 @@ export const loadTrack = (
     }
   };
 
-  // Fast-path 1: Web Audio gapless engine ALREADY promoted and is seamlessly playing this track!
-  if (!forceReload && isGaplessAlreadyPlayingSrc(trackSrc)) {
-    if (progress > 0) {
-      seekGapless(progress / 1000);
-      lastGoodPositionSec = progress / 1000;
-      pendingSeekSec = null;
-    }
-    expectedDurationSec = getGaplessDurationSec() || expectedDurationSec;
-    if (play) {
-      endNetworkStall('gapless-promoted-load');
-      syncHiddenMediaSession(getGaplessCurrentTimeSec(), expectedDurationSec > 0 ? expectedDurationSec : undefined, {
-        force: true,
-      });
-      onCanPlayCb();
-      if (!trackEndPollId) {
-        startTrackEndPolling();
-      }
-      maybePrepareNextGapless();
-    } else {
-      pauseGapless();
-      stopTrackEndPolling();
-    }
-    return;
-  }
-
-  // Fast-path 1b: Track +1 is already scheduled gapless on the Web Audio clock
-  // (auto-advance arrived before the boundary / before promotion) -> keep it, do not restart.
-  if (!forceReload && play && adoptScheduledGaplessNext(trackSrc, progress > 0 ? progress / 1000 : 0)) {
-    expectedDurationSec = getGaplessDurationSec() || expectedDurationSec;
-    pendingSeekSec = null;
-    endNetworkStall('gapless-scheduled-load');
-    onCanPlayCb();
-    if (!trackEndPollId) {
-      startTrackEndPolling();
-    }
-    maybePrepareNextGapless();
-    return;
-  }
-
-  // Fast-path 2: Track is already pre-buffered in memory -> play via Web Audio gapless engine
-  // (falls back transparently to HTMLAudioElement with the local blob URL if oversized or decode fails).
   const prebuffered = !forceReload ? getPrebufferEntry(trackSrc) : null;
-  if (prebuffered && canUseGaplessForEntry(prebuffered, durationMs)) {
-    warmStartActive = false;
-    clearGaplessTimer();
-    pauseElementIntentionally(playerElement);
-    pauseElementIntentionally(standbyElement);
-    gaplessLoadInFlightToken = playToken;
-    dlog(`PREBUF hit slot=current size=${(prebuffered.bytes / (1024 * 1024)).toFixed(1)}MB mode=webaudio`);
-    void loadGaplessEntry(prebuffered, {
-      offsetSec: progress > 0 ? progress / 1000 : 0,
-      play,
-      durationMs,
-      shouldPlay: () => !pausedByUser,
-    })
-      .then((started) => {
-        if (gaplessLoadInFlightToken === playToken) {
-          gaplessLoadInFlightToken = null;
-        }
-        if (playToken !== activePlayToken) return;
-        if (started) {
-          pauseElementIntentionally(playerElement);
-          pauseElementIntentionally(standbyElement);
-          expectedDurationSec = getGaplessDurationSec() || expectedDurationSec;
-          pendingSeekSec = null;
-          endNetworkStall('gapless-load');
-          syncPrebufferPriority('gapless-load');
-          onCanPlayCb();
-          if (play && !pausedByUser) {
-            ensureAudioKeepAlive();
-            setMediaSessionPlaying();
-            startTrackEndPolling();
-            maybePrepareNextGapless();
-          } else {
-            stopTrackEndPolling();
-          }
-          return;
-        }
-        // Fallback to local blob URL on HTMLAudioElement (still 100% offline-safe).
-        dlog(`PREBUF hit slot=current size=${(prebuffered.bytes / (1024 * 1024)).toFixed(1)}MB mode=blob-fallback`);
-        startHtmlAudioLoad(prebuffered.blobUrl, play && !pausedByUser);
-      })
-      .catch(() => {
-        if (gaplessLoadInFlightToken === playToken) {
-          gaplessLoadInFlightToken = null;
-        }
-      });
-    return;
-  }
-
-  stopGapless();
   const brokenBlob = Boolean(forceReload && playerElement?.error && isPrebufferedBlobUrl(playerElement.src));
   const playableSrc = brokenBlob ? trackSrc : prebuffered ? prebuffered.blobUrl : getPlayableSrc(trackSrc);
   if (prebuffered) {
-    dlog(`PREBUF hit slot=current size=${(prebuffered.bytes / (1024 * 1024)).toFixed(1)}MB mode=blob`);
+    dlog(`PREBUF hit slot=current size=${(prebuffered.bytes / (1024 * 1024)).toFixed(1)}MB mode=dual-audio`);
   }
 
-  // Warm / gapless handoff already swapped to this src — do not reload or we
-  // create a gap and stutter at the start of the next song.
-  // A network/decode error leaves src in place. Reloading is the retry; play() on
-  // the broken element fails and the queue then skips the song.
+  // Same src already active & healthy — avoid reloading unless explicitly forced.
   if (
     !forceReload &&
     playerElement &&
@@ -2700,15 +2616,12 @@ export const loadTrack = (
       } else if (!trackEndPollId) {
         startTrackEndPolling();
       }
-      scheduleGaplessTimer();
+      maybeWarmStartNext();
     } else {
       stopTrackEndPolling();
     }
     return;
   }
-
-  warmStartActive = false;
-  clearGaplessTimer();
 
   if (!forceReload && tryAdoptStandby(trackSrc, progress, play, playToken)) {
     // The adopted standby element may still be a remote stream that is not buffered far ahead.
@@ -2721,14 +2634,10 @@ export const loadTrack = (
 };
 
 export const pause = (source: PauseSource = 'user'): void => {
-  gaplessLoadInFlightToken = null;
   clearPendingPlayReady();
-  clearHandoffFadeTimer();
-  if (isGaplessActive()) {
-    lastGoodPositionSec = pauseGapless();
-  } else {
-    snapshotElementPosition(playerElement);
-  }
+  clearPostSwitchSettle();
+  cancelActivePrestart(`pause-${source}`);
+  snapshotElementPosition(playerElement);
   activeRemoteBuffering = false;
   setManualPause(true, source);
   pauseElementIntentionally(playerElement);
@@ -2744,11 +2653,7 @@ export const pause = (source: PauseSource = 'user'): void => {
  * can resume once the exit lock expires; position and queue are preserved.
  */
 export const hardStop = (): void => {
-  if (isGaplessActive()) {
-    lastGoodPositionSec = getGaplessCurrentTimeSec();
-  } else {
-    snapshotElementPosition(playerElement);
-  }
+  snapshotElementPosition(playerElement);
   const savedPositionSec = lastGoodPositionSec;
   const savedExpectedDurationSec = expectedDurationSec;
 
@@ -2791,25 +2696,18 @@ export const resume = (reason: string = 'user-play'): void => {
   noteWatchdogPlaybackStart(getPlaybackProgressMs() / 1000);
   syncPrebufferPriority('resume');
   dlog(
-    `MS/player resume reason=${reason} ${describeMediaSessionPausePolicy()} ${keepAliveDebugState()} active=${isGaplessActive() ? (isGaplessPlaying() ? 'gapless-playing' : 'gapless-paused') : playerElement?.paused ? 'paused' : 'playing'}`
+    `MS/player resume reason=${reason} ${describeMediaSessionPausePolicy()} ${keepAliveDebugState()} active=${playerElement?.paused ? 'paused' : 'playing'}`
   );
   setMediaSessionPlaybackState('playing');
   ensureAudioKeepAlive();
-  warmUpGaplessContext();
-  if (isGaplessActive()) {
-    void resumeGapless().then((ok) => {
-      if (ok && !pausedByUser) {
-        startTrackEndPolling();
-        maybePrepareNextGapless();
-      }
-    });
-    return;
-  }
   if (playerElement) {
     recoverToSavedPosition(true);
     if (playerElement.paused) {
       Promise.resolve(playerElement.play())
-        .then(() => startTrackEndPolling())
+        .then(() => {
+          startTrackEndPolling();
+          maybeWarmStartNext();
+        })
         .catch((_error: any) => {
           // Resume can be rejected when the element is not ready yet (common
           // after a long Tesla background freeze). Re-arm hidden load recovery so
@@ -2834,8 +2732,7 @@ export const isManualPause = (): boolean => pausedByUser;
 
 export const isPlaybackExpected = (): boolean => !pausedByUser;
 
-export const isAtTrackEnd = (): boolean =>
-  isGaplessActive() ? isGaplessEnded() : Boolean(playerElement && shouldTreatAsTrackEnd(playerElement));
+export const isAtTrackEnd = (): boolean => Boolean(playerElement && shouldTreatAsTrackEnd(playerElement));
 
 /**
  * Single conservative soft recovery for a hung native stream: pause()+play() at the saved
@@ -2843,12 +2740,6 @@ export const isAtTrackEnd = (): boolean =>
  */
 export const softRecoverFromStall = (): void => {
   if (pausedByUser || hardStopped) return;
-  if (isGaplessActive()) {
-    setMediaSessionPlaying();
-    ensureAudioKeepAlive();
-    void resumeGapless();
-    return;
-  }
   const element = getCurrentPlayerElement();
   if (!element?.src || shouldTreatAsTrackEnd(element)) return;
 
@@ -2865,20 +2756,7 @@ export const softRecoverFromStall = (): void => {
 };
 
 export const ensureActivePlayback = (): void => {
-  if (pausedByUser || isGaplessLoadInFlight()) return;
-
-  if (isGaplessActive()) {
-    setMediaSessionPlaying();
-    ensureAudioKeepAlive();
-    tickGapless();
-    if (!isGaplessPlaying() && !isGaplessEnded()) {
-      void resumeGapless();
-    }
-    if (!trackEndPollId) {
-      startTrackEndPolling();
-    }
-    return;
-  }
+  if (pausedByUser) return;
 
   const element = getCurrentPlayerElement();
   if (!element?.src) return;
@@ -2887,6 +2765,7 @@ export const ensureActivePlayback = (): void => {
   ensureAudioKeepAlive();
 
   if (shouldTreatAsTrackEnd(element)) {
+    if (isGaplessPrestartedFor(nextTrackSrc) && promotePrestartedStandby('eof-fallback')) return;
     requestTrackAdvance();
     return;
   }
@@ -2921,20 +2800,10 @@ export const restart = (): void => {
   clearMediaSessionPauseOrigin();
   clearPauseLock('user-restart');
   clearIntentionalPauseMark(playerElement);
+  cancelActivePrestart('restart');
   lastGoodPositionSec = 0;
   pendingSeekSec = null;
   noteWatchdogPlaybackStart(0);
-  if (isGaplessActive()) {
-    ensureAudioKeepAlive();
-    setMediaSessionPlaying();
-    seekGapless(0);
-    if (!isGaplessPlaying()) {
-      void resumeGapless();
-    }
-    startTrackEndPolling();
-    maybePrepareNextGapless();
-    return;
-  }
   if (playerElement) {
     try {
       playerElement.currentTime = 0;
@@ -2947,7 +2816,6 @@ export const restart = (): void => {
 
 export const setVolume = (volumeLevel: number): void => {
   const volume = volumeLevel / 100;
-  setGaplessVolume(volume);
   if (playerElement) {
     playerElement.volume = volume;
   }
@@ -2958,17 +2826,7 @@ export const setVolume = (volumeLevel: number): void => {
 
 export const setProgress = (progress: number): void => {
   const target = Math.max(0, progress / 1000);
-  clearHandoffFadeTimer();
-  if (isGaplessActive()) {
-    pauseElementIntentionally(playerElement);
-    lastGoodPositionSec = target;
-    pendingSeekSec = null;
-    noteWatchdogSeek(target);
-    seekGapless(target);
-    maybePrepareNextGapless();
-    dlog(`SEEK gapless target=${target.toFixed(1)}s playing=${isGaplessPlaying() ? 1 : 0}`);
-    return;
-  }
+  cancelActivePrestart('seek');
   if (!playerElement) return;
   lastGoodPositionSec = target;
   pendingSeekSec = target;
@@ -2988,6 +2846,7 @@ export const setProgress = (progress: number): void => {
     pendingSeekSec = null;
   }
   syncPrebufferPriority('seek');
+  maybeWarmStartNext();
   dlog(
     `SEEK native target=${target.toFixed(1)}s paused=${playerElement.paused ? 1 : 0} readyState=${readyState}${pendingSeekSec != null ? ' pending' : ''}`
   );
@@ -2997,15 +2856,13 @@ export const setProgress = (progress: number): void => {
 export const getPendingSeekSec = (): number | null => pendingSeekSec;
 
 export const getCurrentProgress = (): number => {
-  if (isGaplessActive()) return getGaplessCurrentTimeSec();
   if (!playerElement) return 0;
   return getPlaybackProgressMs() / 1000;
 };
 
 export const getCurrentDuration = (): number => {
-  if (isGaplessActive()) return getGaplessDurationSec() || expectedDurationSec || 0;
   if (!playerElement) return expectedDurationSec || 0;
-  return trustedDurationFor(playerElement);
+  return accurateDurationFor(playerElement);
 };
 
 const startTrackEndPolling = (): void => {
@@ -3015,26 +2872,6 @@ const startTrackEndPolling = (): void => {
   const tick = () => {
     if (pausedByUser) {
       stopTrackEndPolling();
-      return;
-    }
-
-    if (isGaplessLoadInFlight()) {
-      if (typeof window === 'undefined') return;
-      trackEndPollId = window.setTimeout(tick, trackEndPollMsCurrent);
-      return;
-    }
-
-    if (isGaplessActive()) {
-      tickGapless();
-      maybePrepareNextGapless();
-      const ct = getGaplessCurrentTimeSec();
-      lastGoodPositionSec = ct;
-      noteWatchdogProgressSample(ct, 'native');
-      const remMs = getGaplessRemainingSec() * 1000;
-      trackEndPollMsCurrent =
-        Number.isFinite(remMs) && remMs <= nearEndPollRemainingMs ? trackEndNearEndPollMs : trackEndPollMs;
-      if (typeof window === 'undefined') return;
-      trackEndPollId = window.setTimeout(tick, trackEndPollMsCurrent);
       return;
     }
 
@@ -3053,9 +2890,10 @@ const startTrackEndPolling = (): void => {
 
     // Also check when paused: Tesla may leave the element paused at track end.
     if (isElementAtTrackEnd(element)) {
-      if (!tryStartDecodedNextFromAudio(0)) {
-        requestTrackAdvance();
+      if (isGaplessPrestartedFor(nextTrackSrc) && promotePrestartedStandby(element.ended ? 'ended' : 'eof-fallback')) {
+        return;
       }
+      requestTrackAdvance();
       return;
     }
 
@@ -3079,21 +2917,7 @@ const stopTrackEndPolling = (): void => {
 };
 
 export const runBackgroundPlaybackTick = (): void => {
-  if (pausedByUser || isGaplessLoadInFlight()) return;
-
-  if (isGaplessActive()) {
-    ensureAudioKeepAlive();
-    tickGapless();
-    maybePrepareNextGapless();
-    const ct = getGaplessCurrentTimeSec();
-    const dur = getGaplessDurationSec();
-    lastGoodPositionSec = ct;
-    noteWatchdogProgressSample(ct, 'native');
-    if (typeof document !== 'undefined' && document.hidden) {
-      syncHiddenMediaSession(ct, dur > 0 ? dur : undefined);
-    }
-    return;
-  }
+  if (pausedByUser) return;
 
   const element = getCurrentPlayerElement();
   if (!element || advanceFired || !element.src) return;
@@ -3102,9 +2926,10 @@ export const runBackgroundPlaybackTick = (): void => {
   maybeWarmStartNext();
 
   if (shouldTreatAsTrackEnd(element)) {
-    if (!tryStartDecodedNextFromAudio(0)) {
-      requestTrackAdvance();
+    if (isGaplessPrestartedFor(nextTrackSrc) && promotePrestartedStandby(element.ended ? 'ended' : 'eof-fallback')) {
+      return;
     }
+    requestTrackAdvance();
     return;
   }
 
@@ -3123,18 +2948,13 @@ export const runBackgroundPlaybackTick = (): void => {
   }
 
   if (typeof document !== 'undefined' && document.hidden) {
-    const durationSec = element.duration || 0;
+    const durationSec = accurateDurationFor(element);
     syncHiddenMediaSession(element.currentTime || 0, durationSec > 0 ? durationSec : undefined);
   }
 };
 
 export const nudgeActivePlayback = (): void => {
-  if (pausedByUser || isGaplessLoadInFlight()) return;
-  if (isGaplessActive()) {
-    if (isGaplessAudible()) return;
-    ensureActivePlayback();
-    return;
-  }
+  if (pausedByUser) return;
   const element = getCurrentPlayerElement();
   if (element && !element.paused && !element.ended && !element.error && isElementAudible(element)) {
     return;
@@ -3143,18 +2963,12 @@ export const nudgeActivePlayback = (): void => {
 };
 
 export const isActivePlaybackAudible = (): boolean => {
-  if (isGaplessActive()) {
-    return isGaplessAudible();
-  }
   const element = getCurrentPlayerElement();
   return Boolean(element && isElementAudible(element));
 };
 
 export const wasPlaybackRecentlyActive = (windowMs: number = 1500): boolean => {
   if (isActivePlaybackAudible()) return true;
-  if (isGaplessActive()) {
-    return isGaplessPlaying() && getGaplessCurrentTimeSec() > 0;
-  }
   const element = getCurrentPlayerElement();
   if (!element || element.paused || element.ended || element.error) return false;
   samplePlaybackProgress(element);
@@ -3162,17 +2976,12 @@ export const wasPlaybackRecentlyActive = (windowMs: number = 1500): boolean => {
 };
 
 export const getPlaybackProgressMs = (): number => {
-  if (isGaplessActive()) {
-    const ct = getGaplessCurrentTimeSec();
-    lastGoodPositionSec = ct;
-    return ct * 1000;
-  }
   const element = getCurrentPlayerElement();
   if (!element) return 0;
   const live = Number.isFinite(element.currentTime) ? element.currentTime * 1000 : 0;
   const saved = lastGoodPositionSec * 1000;
   if (live < 500 && saved > 1500) return saved;
-  const trustedMs = element ? trustedDurationFor(element) * 1000 : expectedDurationSec * 1000;
+  const trustedMs = element ? accurateDurationFor(element) * 1000 : expectedDurationSec * 1000;
   if (trustedMs > 0 && saved + 2000 < trustedMs && live >= trustedMs - 150) return saved;
   if (live > 0) {
     lastGoodPositionSec = live / 1000;
@@ -3198,31 +3007,13 @@ export const handleBecameHidden = (): void => {
   setMediaSessionPlaying();
   maybeWarmStartNext();
 
-  if (isGaplessActive()) {
-    if (!isGaplessAudible() && !isGaplessEnded()) {
-      ensureActivePlayback();
-    }
-    syncHiddenMediaSession();
-    becameHiddenBurstMs.forEach((delayMs) => {
-      const id = window.setTimeout(() => {
-        hiddenBurstTimerIds = hiddenBurstTimerIds.filter((t) => t !== id);
-        if (pausedByUser || !isGaplessActive()) return;
-        tickGapless();
-        if (!isGaplessAudible() && !isGaplessEnded()) {
-          ensureActivePlayback();
-        }
-        syncHiddenMediaSession();
-        ensureAudioKeepAlive();
-      }, delayMs);
-      hiddenBurstTimerIds.push(id);
-    });
-    return;
-  }
-
   const element = getCurrentPlayerElement();
   if (!element?.src) return;
 
   if (shouldTreatAsTrackEnd(element)) {
+    if (isGaplessPrestartedFor(nextTrackSrc) && promotePrestartedStandby(element.ended ? 'ended' : 'eof-fallback')) {
+      return;
+    }
     requestTrackAdvance();
     return;
   }
@@ -3243,18 +3034,12 @@ export const handleBecameHidden = (): void => {
     const id = window.setTimeout(() => {
       hiddenBurstTimerIds = hiddenBurstTimerIds.filter((t) => t !== id);
       if (pausedByUser) return;
-      if (isGaplessActive()) {
-        tickGapless();
-        if (!isGaplessAudible() && !isGaplessEnded()) {
-          ensureActivePlayback();
-        }
-        syncHiddenMediaSession();
-        ensureAudioKeepAlive();
-        return;
-      }
       const el = getCurrentPlayerElement();
       if (!el?.src) return;
       if (shouldTreatAsTrackEnd(el)) {
+        if (isGaplessPrestartedFor(nextTrackSrc) && promotePrestartedStandby(el.ended ? 'ended' : 'eof-fallback')) {
+          return;
+        }
         requestTrackAdvance();
         return;
       }

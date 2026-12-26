@@ -419,17 +419,31 @@ describe('Player Service', () => {
       expect(mockCallbacks.onEnded).not.toHaveBeenCalled();
     });
 
-    test('maybeWarmStartNext gapless-hands off in the last 300ms while hidden', async () => {
+    test('maybeWarmStartNext pre-starts standby in the hidden lead window and promotes on natural ended without cutting Track 1', async () => {
       player.setTrackEndedCallback(mockCallbacks.onEnded);
       player.loadTrack('http://example.com/track1.mp3');
       player.setNextTrack('http://example.com/track2.mp3');
 
       Object.defineProperty(document, 'hidden', { configurable: true, value: true });
-      const current = player.getCurrentPlayerElement();
-      if (current) current.currentTime = 99.75;
+      const current = player.getCurrentPlayerElement() as unknown as MockHTMLAudioElement;
+      const standby = createdElements.find((el) => el !== current && el.src === 'http://example.com/track2.mp3')!;
+      current.currentTime = 99.86; // 140ms remaining <= 165ms hidden MP3 lead
 
       player.maybeWarmStartNext();
       await Promise.resolve();
+      await Promise.resolve();
+
+      // Standby is already pre-started, while Track 1 keeps playing naturally to `ended`
+      expect(standby.paused).toBe(false);
+      expect(current.paused).toBe(false);
+      expect(player.getCurrentPlayerElement()?.src).toBe('http://example.com/track1.mp3');
+      expect(mockCallbacks.onEnded).not.toHaveBeenCalled();
+
+      // Track 1 finishes naturally -> promotes standby seamlessly
+      current.currentTime = 100;
+      current.ended = true;
+      current.paused = true;
+      current.mockTriggerEvent('ended');
       await Promise.resolve();
 
       expect(player.getCurrentPlayerElement()?.src).toBe('http://example.com/track2.mp3');
@@ -437,16 +451,27 @@ describe('Player Service', () => {
       Object.defineProperty(document, 'hidden', { configurable: true, value: false });
     });
 
-    test('maybeWarmStartNext gapless-hands off in the last 80ms while visible', async () => {
+    test('maybeWarmStartNext pre-starts standby in the visible codec lead window (116ms MP3) and promotes on ended', async () => {
       player.setTrackEndedCallback(mockCallbacks.onEnded);
       player.loadTrack('http://example.com/track1.mp3');
       player.setNextTrack('http://example.com/track2.mp3');
 
-      const current = player.getCurrentPlayerElement();
-      if (current) current.currentTime = 99.95;
+      const current = player.getCurrentPlayerElement() as unknown as MockHTMLAudioElement;
+      const standby = createdElements.find((el) => el !== current && el.src === 'http://example.com/track2.mp3')!;
+      current.currentTime = 99.92; // 80ms remaining <= 116ms visible MP3 lead
 
       player.maybeWarmStartNext();
       await Promise.resolve();
+      await Promise.resolve();
+
+      expect(standby.paused).toBe(false);
+      expect(current.paused).toBe(false);
+      expect(mockCallbacks.onEnded).not.toHaveBeenCalled();
+
+      current.currentTime = 100;
+      current.ended = true;
+      current.paused = true;
+      current.mockTriggerEvent('ended');
       await Promise.resolve();
 
       expect(player.getCurrentPlayerElement()?.src).toBe('http://example.com/track2.mp3');
@@ -458,11 +483,17 @@ describe('Player Service', () => {
       player.loadTrack('http://example.com/track1.mp3');
       player.setNextTrack('http://example.com/track2.mp3');
 
-      const current = player.getCurrentPlayerElement();
-      if (current) current.currentTime = 99.95;
+      const current = player.getCurrentPlayerElement() as unknown as MockHTMLAudioElement;
+      current.currentTime = 99.95;
 
       player.maybeWarmStartNext();
       await Promise.resolve();
+      await Promise.resolve();
+
+      current.currentTime = 100;
+      current.ended = true;
+      current.paused = true;
+      current.mockTriggerEvent('ended');
       await Promise.resolve();
 
       expect(mockCallbacks.onEnded).toHaveBeenCalledTimes(1);
@@ -480,11 +511,18 @@ describe('Player Service', () => {
       player.loadTrack(srcs[0]);
       for (let i = 0; i < 3; i++) {
         player.setNextTrack(srcs[i + 1]);
-        const current = player.getCurrentPlayerElement();
-        if (current) current.currentTime = 99.95;
+        const current = player.getCurrentPlayerElement() as unknown as MockHTMLAudioElement;
+        current.currentTime = 99.95;
         player.maybeWarmStartNext();
         await Promise.resolve();
         await Promise.resolve();
+
+        current.currentTime = 100;
+        current.ended = true;
+        current.paused = true;
+        current.mockTriggerEvent('ended');
+        await Promise.resolve();
+
         expect(player.getCurrentPlayerElement()?.src).toBe(srcs[i + 1]);
         player.loadTrack(srcs[i + 1]);
       }

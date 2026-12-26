@@ -13,7 +13,7 @@ This document describes all Tesla customizations applied on top of stock Chromat
 
 A reader-facing overview of how this fork differs from upstream is in the [README](README.md).
 
-Later additions (December 2026) are summarised in the README: startup fast-boot and SWR caching, boot recovery and auto-reconnect, single-track pre-buffering (1 upcoming track) and Web Audio gapless playback, Media Session / pause-lock hardening, and the optional remote control with 6-digit pairing. When re-applying, keep the new files listed in the checklist below.
+Later additions (December 2026) are summarised in the README: startup fast-boot and SWR caching, boot recovery and auto-reconnect, single-track pre-buffering (1 upcoming track) and unified dual-`<audio>` gapless playback, Media Session / pause-lock hardening, and the optional remote control with 6-digit pairing. When re-applying, keep the new files listed in the checklist below.
 
 **Explicitly not applied (and reverted if tried):**
 
@@ -408,7 +408,7 @@ On merge conflicts in `bridge.js`: **take upstream**, keep Tesla player/store co
 | `lib/build-win.mjs`                                                    | Windows Vite build                                        |
 | `lib/finalize-cra-layout.mjs`                                          | CRA deploy layout for Tesla static hosting                |
 | `src/js/services/trackPrebuffer.ts`                                    | Pre-buffer (fixed to 1 upcoming track, ~150 MB budget)    |
-| `src/js/services/player.gapless.ts`                                    | Web Audio sample-accurate gapless playback                |
+| `src/js/services/player.gapless.ts`                                    | Dual-`<audio>` gapless timing & handoff controller        |
 | `src/js/services/remoteControl.ts`, `src/js/hooks/useRemoteControl.ts` | Opt-in remote control client + polling hook               |
 | `server/chromatix-remote.php`                                          | Opt-in token-protected remote control endpoint (template) |
 

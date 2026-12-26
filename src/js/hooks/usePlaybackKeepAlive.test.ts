@@ -411,18 +411,34 @@ describe('Testing "usePlaybackKeepAlive" background keep-alive and interruption 
     expect(attempts).toBe(1);
   });
 
-  test('does not fire premature near-end requestTrackAdvance while Web Audio gapless owns playback', () => {
-    playerXMock.isGaplessActive.mockReturnValue(true);
-    fakePlayer.progressMs = 179_950; // 50ms before 180s track end (inside wallClockEndEpsilonMs)
+  test('does not fire premature near-end requestTrackAdvance while gapless is active or <audio> is still playing naturally', () => {
+    // 1) Active playing <audio> 50ms before EOF -> must NOT cut off the final 50ms
+    playerXMock.isGaplessActive.mockReturnValue(false);
+    fakeAudio.paused = false;
+    fakePlayer.progressMs = 179_950;
 
     act(() => {
-      // Advance past the 2.5s post-track-change guard
       vi.advanceTimersByTime(3500);
     });
 
     expect(playerXMock.runBackgroundPlaybackTick).toHaveBeenCalled();
     expect(playerXMock.requestTrackAdvance).not.toHaveBeenCalled();
+
+    // 2) Active gapless handoff also suppresses premature advance
+    playerXMock.isGaplessActive.mockReturnValue(true);
+    fakeAudio.paused = true;
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(playerXMock.requestTrackAdvance).not.toHaveBeenCalled();
+
+    // 3) Paused/stuck <audio> at EOF when gapless is NOT active DOES trigger advance safety net
     playerXMock.isGaplessActive.mockReturnValue(false);
+    fakeAudio.paused = true;
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(playerXMock.requestTrackAdvance).toHaveBeenCalled();
   });
 
   test('releases wake lock sentinel immediately if unmount happens while wakeLock.request is pending', async () => {

@@ -1,26 +1,16 @@
 // Tests generated using AI
 
 /**
- * End-to-end integration tests for Web Audio gapless playback, multi-track
- * pre-buffering, offline border-roaming continuity, pause-lock safety, and
- * stall watchdog interaction across `player.ts`, `player.native.ts`,
+ * End-to-end integration tests for the unified Dual-<audio> gapless playback
+ * architecture, fixed 1-track pre-buffering, 3s post-switch quiet settle window,
+ * offline border-roaming continuity, Repeat-1 gapless looping, pause-lock safety,
+ * and stall watchdog interaction across `player.ts`, `player.native.ts`,
  * `player.gapless.ts`, and `trackPrebuffer.ts`.
  */
 
 import { MockHTMLAudioElement } from '../../../__mocks__/HTMLAudioElement';
 
-interface FakeSource {
-  buffer: AudioBuffer | null;
-  onended: (() => void) | null;
-  startedAt: number | null;
-  startedOffset: number | null;
-  stopped: boolean;
-  disconnected: boolean;
-  connect: ReturnType<typeof vi.fn>;
-  disconnect: ReturnType<typeof vi.fn>;
-  start: ReturnType<typeof vi.fn>;
-  stop: ReturnType<typeof vi.fn>;
-}
+type RemoteEl = MockHTMLAudioElement & { buffered?: TimeRanges; networkState: number };
 
 let createdElements: MockHTMLAudioElement[] = [];
 const originalCreateElement = document.createElement.bind(document);
@@ -28,6 +18,8 @@ const originalCreateElement = document.createElement.bind(document);
 global.document.createElement = (tagName: string) => {
   if (tagName.toLowerCase() === 'audio') {
     const el = new MockHTMLAudioElement();
+    (el as any).canPlayType = (mime: string) =>
+      mime.includes('flac') || mime.includes('mpeg') || mime.includes('mp4') || mime.includes('ogg') ? 'probably' : '';
     createdElements.push(el);
     return el as any;
   }
@@ -40,11 +32,16 @@ const flushMicrotasks = async (rounds = 20) => {
   }
 };
 
-const makeAudioResponse = (durationSec: number, byteSize = 4096): Response => {
+const makeTimeRanges = (ranges: Array<[number, number]>): TimeRanges => ({
+  length: ranges.length,
+  start: (i: number) => ranges[i][0],
+  end: (i: number) => ranges[i][1],
+});
+
+const makeAudioResponse = (byteSize = 4096, contentType = 'audio/flac'): Response => {
   const buf = new ArrayBuffer(Math.max(16, byteSize));
-  new DataView(buf).setFloat32(0, durationSec, true);
   let sent = false;
-  const headers = new Headers({ 'content-type': 'audio/flac', 'content-length': String(buf.byteLength) });
+  const headers = new Headers({ 'content-type': contentType, 'content-length': String(buf.byteLength) });
   return {
     ok: true,
     status: 200,
@@ -77,34 +74,22 @@ const loadModules = async () => {
 
 type Mods = Awaited<ReturnType<typeof loadModules>>;
 
-describe('Gapless + Multi-Track Prebuffer integration through player.ts', () => {
+describe('Unified Dual-<audio> Gapless + 1-Track Prebuffer integration through player.ts', () => {
   let m: Mods;
-  let fakeCtxTime = 10;
-  let fakeCtxState: AudioContextState = 'running';
-  let fakeBaseLatency = 0;
-  let fakeOutputLatency = 0;
-  let createdSources: FakeSource[] = [];
   let blobSeq = 0;
   let revokeSpy: ReturnType<typeof vi.fn>;
   let fetchSpy: ReturnType<typeof vi.fn>;
-  let decodeShouldFail = false;
+  let decodeAudioDataSpy: ReturnType<typeof vi.fn<(...args: unknown[]) => unknown>>;
+  let audioContextCount = 0;
   let onNetworkRetry: ReturnType<typeof vi.fn<(positionMs?: number) => void>>;
 
   class FakeAudioContext {
-    get currentTime() {
-      return fakeCtxTime;
-    }
-    get state() {
-      return fakeCtxState;
-    }
-    get baseLatency() {
-      return fakeBaseLatency;
-    }
-    get outputLatency() {
-      return fakeOutputLatency;
-    }
-    getOutputTimestamp = vi.fn(() => ({ contextTime: 0, performanceTime: 0 }));
+    state: AudioContextState = 'running';
+    currentTime = 10;
     destination = {};
+    constructor() {
+      audioContextCount += 1;
+    }
     createOscillator = vi.fn(() => ({
       frequency: { value: 0 },
       type: 'sine',
@@ -113,58 +98,22 @@ describe('Gapless + Multi-Track Prebuffer integration through player.ts', () => 
       stop: vi.fn(),
       disconnect: vi.fn(),
     }));
-    createGain = vi.fn(() => {
-      const node = {
-        gain: {
-          value: 1,
-          setValueAtTime: vi.fn((v: number) => {
-            node.gain.value = v;
-          }),
-          linearRampToValueAtTime: vi.fn(),
-        },
-        connect: vi.fn(),
-        disconnect: vi.fn(),
-      };
-      return node;
-    });
-    createBufferSource = vi.fn(() => {
-      const src: FakeSource = {
-        buffer: null,
-        onended: null,
-        startedAt: null,
-        startedOffset: null,
-        stopped: false,
-        disconnected: false,
-        connect: vi.fn(),
-        disconnect: vi.fn(() => {
-          src.disconnected = true;
-        }),
-        start: vi.fn((when = 0, offset = 0) => {
-          src.startedAt = when;
-          src.startedOffset = offset;
-        }),
-        stop: vi.fn(() => {
-          src.stopped = true;
-        }),
-      };
-      createdSources.push(src);
-      return src;
-    });
-    decodeAudioData = vi.fn(async (buf: ArrayBuffer) => {
-      if (decodeShouldFail) throw new Error('decode failed');
-      const dur = new DataView(buf).getFloat32(0, true) || 4;
-      return {
-        duration: dur,
-        length: Math.round(dur * 44100),
-        sampleRate: 44100,
-        numberOfChannels: 2,
-      } as AudioBuffer;
-    });
+    createGain = vi.fn(() => ({
+      gain: {
+        value: 1,
+        cancelScheduledValues: vi.fn(),
+        setValueAtTime: vi.fn(),
+        linearRampToValueAtTime: vi.fn(),
+      },
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+    }));
+    decodeAudioData = (...args: unknown[]) => decodeAudioDataSpy(...args);
     resume = vi.fn(async () => {
-      fakeCtxState = 'running';
+      this.state = 'running';
     });
     close = vi.fn(async () => {
-      fakeCtxState = 'closed';
+      this.state = 'closed';
     });
     addEventListener = vi.fn();
     removeEventListener = vi.fn();
@@ -172,28 +121,20 @@ describe('Gapless + Multi-Track Prebuffer integration through player.ts', () => 
 
   beforeEach(async () => {
     vi.useFakeTimers();
-    vi.setSystemTime(new Date('2026-12-18T12:00:00Z'));
+    vi.setSystemTime(new Date('2026-12-26T12:00:00Z'));
     vi.clearAllMocks();
     vi.resetModules();
     localStorage.removeItem('chromatix_pause_lock_v1');
 
-    fakeCtxTime = 10;
-    fakeCtxState = 'running';
-    fakeBaseLatency = 0;
-    fakeOutputLatency = 0;
     createdElements = [];
-    createdSources = [];
     blobSeq = 0;
-    decodeShouldFail = false;
+    audioContextCount = 0;
+    decodeAudioDataSpy = vi.fn();
 
     const createObjectURLSpy = vi.fn(() => `blob:http://localhost/prebuf-${++blobSeq}`);
     revokeSpy = vi.fn();
     vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: createObjectURLSpy, revokeObjectURL: revokeSpy }));
-    fetchSpy = vi.fn(async (url: string) => {
-      if (url.includes('t2.flac')) return makeAudioResponse(4.0, 4096);
-      if (url.includes('t3.flac')) return makeAudioResponse(5.0, 4096);
-      return makeAudioResponse(3.0, 4096);
-    });
+    fetchSpy = vi.fn(async () => makeAudioResponse(4096, 'audio/flac'));
     vi.stubGlobal('fetch', fetchSpy);
     vi.stubGlobal('AudioContext', FakeAudioContext);
     Object.defineProperty(navigator, 'onLine', { configurable: true, value: true });
@@ -219,16 +160,21 @@ describe('Gapless + Multi-Track Prebuffer integration through player.ts', () => 
     vi.useRealTimers();
     vi.unstubAllGlobals();
     Object.defineProperty(navigator, 'onLine', { configurable: true, value: true });
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false });
   });
 
-  test('Track 1 (<audio>) -> Track 2 (Web Audio) -> Track 3 (Web Audio 0.000ms) plays offline without double-advance', async () => {
-    const t1 = { src: 'https://music.example.invalid/t1.flac', duration: 3000 };
-    const t2 = { src: 'https://music.example.invalid/t2.flac', duration: 4000 };
-    const t3 = { src: 'https://music.example.invalid/t3.flac', duration: 5000 };
-    const queue = [t1, t2, t3];
+  const findStandbyFor = (playableSrc: string, activeEl: HTMLAudioElement | null): MockHTMLAudioElement | undefined =>
+    createdElements.find((el) => el !== (activeEl as unknown) && !el.loop && el.src === playableSrc);
+
+  test('Unified 4-track FLAC album chain: zero decodeAudioData, single AudioContext, non-clipping pre-start + natural EOF promotion, offline continuity', async () => {
+    const t1 = { src: 'https://music.example.invalid/album-t1.flac', codec: 'flac', duration: 3000 };
+    const t2 = { src: 'https://music.example.invalid/album-t2.flac', codec: 'flac', duration: 4000 };
+    const t3 = { src: 'https://music.example.invalid/album-t3.flac', codec: 'flac', duration: 5000 };
+    const t4 = { src: 'https://music.example.invalid/album-t4.flac', codec: 'flac', duration: 6000 };
+    const queue = [t1, t2, t3, t4];
+
     let currentIndex = 0;
     const advances: number[] = [];
-
     m.player.setTrackEndedCallback(() => {
       currentIndex += 1;
       advances.push(currentIndex);
@@ -239,146 +185,347 @@ describe('Gapless + Multi-Track Prebuffer integration through player.ts', () => 
       }
     });
 
-    // Start Track 1 (cold <audio>) and prebuffer ONLY Track +1 (Track 2)
+    // Track 1 plays on Element A; once buffered, ONLY Track +1 (t2) pre-buffers into a local Blob
     m.player.loadTrack(t1, 0, true);
-    const audioEl = m.player.getCurrentPlayerElement() as unknown as MockHTMLAudioElement;
-    audioEl.duration = 3.0;
-    audioEl.paused = false;
-    // Track 1 is fully buffered -> background pre-buffering of Track 2 may run
-    (audioEl as unknown as { buffered: TimeRanges }).buffered = makeTimeRanges([[0, 3]]);
-    audioEl.readyState = 4;
+    const el1 = m.player.getCurrentPlayerElement() as unknown as RemoteEl;
+    el1.duration = 3.0;
+    el1.paused = false;
+    el1.readyState = 4;
+    el1.buffered = makeTimeRanges([[0, 3]]);
+
     const nowSpyFull = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
-    m.player.setUpcomingTracks(t1, [t2, t3]);
+    m.player.setUpcomingTracks(t1, [t2, t3, t4]);
     nowSpyFull.mockRestore();
     await flushMicrotasks(30);
 
+    // Fixed 1-track prebuffer: ONLY Track 2 fetched
     expect(m.prebuffer.hasPrebufferedTrack(t2.src)).toBe(true);
     expect(m.prebuffer.hasPrebufferedTrack(t3.src)).toBe(false);
-    // Track 1 is short (3s <= 30s), so Track 2 is decoded right away
-    expect(m.gapless.hasDecodedNextFor(t2.src)).toBe(true);
+    expect(m.prebuffer.hasPrebufferedTrack(t4.src)).toBe(false);
 
-    // Track 1 approaches EOF (50ms remaining) -> cold <audio> hands off to Web Audio Track 2
-    audioEl.currentTime = 2.95;
+    // Track 1 is short (3s <= 15s), so standby B is primed immediately with t2's local Blob
+    const t2Blob = m.prebuffer.getPlayableSrc(t2.src);
+    expect(t2Blob.startsWith('blob:')).toBe(true);
+    const el2 = findStandbyFor(t2Blob, m.player.getCurrentPlayerElement());
+    expect(el2).toBeDefined();
+    expect(el2!.preload).toBe('auto');
+    expect(el2!.paused).toBe(true);
+    // Simulate browser resolving Track 2's decoded duration when standby loads
+    el2!.duration = 4.0;
+
+    // At 100ms before FLAC EOF (> 65ms FLAC lead): precision monitor armed, Track 2 NOT pre-started yet
+    el1.currentTime = 2.9;
     m.player.maybeWarmStartNext();
+    expect(m.gapless.isNearEndMonitoring()).toBe(true);
+    expect(m.gapless.isGaplessPrestarted()).toBe(false);
+    expect(el2!.paused).toBe(true);
+
+    // At 60ms before FLAC EOF (<= 65ms FLAC lead): Track 2 pre-starts, Track 1 is NOT cut off or paused!
+    el1.currentTime = 2.94;
+    m.player.maybeWarmStartNext();
+    await flushMicrotasks(10);
+
+    expect(m.gapless.isGaplessPrestartedFor(t2.src)).toBe(true);
+    expect(el2!.paused).toBe(false);
+    // Track 1 STILL playing all the way to natural `ended` — 0 samples chopped!
+    expect(el1.paused).toBe(false);
+    expect(m.player.getCurrentPlayerElement()).toBe(el1 as unknown as HTMLAudioElement);
+    expect(advances).toEqual([]);
+
+    // 60ms later Track 1 finishes naturally and emits `ended` -> promotes already-playing el2 seamlessly!
+    const el1LoadSpy = vi.spyOn(el1, 'load');
+    const el2LoadSpy = vi.spyOn(el2!, 'load');
+    el1.currentTime = 3.0;
+    el1.ended = true;
+    el1.paused = true;
+    el1.mockTriggerEvent('ended');
     await flushMicrotasks(30);
 
     expect(advances).toEqual([1]);
-    expect(m.player.isGaplessActive()).toBe(true);
+    expect(m.player.getCurrentPlayerElement()).toBe(el2 as unknown as HTMLAudioElement);
     expect(m.player.isActiveSourceLocal()).toBe(true);
-    expect(m.gapless.getGaplessSnapshot().activeSrc).toBe(t2.src);
+    expect(el2!.paused).toBe(false);
+    // Newly promoted Track 2 was NEVER reloaded!
+    expect(el2LoadSpy).not.toHaveBeenCalled();
+    // Finished Track 1 was NOT loaded during the seam (only later once t3 buffered & primed for short Track 2)
+    expect(el1LoadSpy.mock.calls.length).toBeLessThanOrEqual(1);
 
-    // Track 1's <audio> fires 'ended' 50ms later -> MUST NOT double-advance to Track 3!
-    audioEl.ended = true;
-    audioEl.mockTriggerEvent('ended');
-    expect(advances).toEqual([1]);
-    expect(m.gapless.getGaplessSnapshot().activeSrc).toBe(t2.src);
-
-    // Track 3 pre-buffered immediately after Track 2 became active, decoded, and scheduled at exact Track 2 endCtxTime (0.000ms gap)
+    // Track 3 pre-buffered immediately (short 4s Track 2), primed on standby el1
+    el2!.duration = 4.0;
+    el2!.readyState = 4;
     expect(m.prebuffer.hasPrebufferedTrack(t3.src)).toBe(true);
-    expect(m.gapless.getGaplessSnapshot().scheduledNextSrc).toBe(t3.src);
-    expect(createdSources).toHaveLength(2);
-    const t2Start = createdSources[0].startedAt!;
-    expect(createdSources[1].startedAt).toBeCloseTo(t2Start + 4.0, 5);
+    expect(m.prebuffer.hasPrebufferedTrack(t4.src)).toBe(false);
+    const t3Blob = m.prebuffer.getPlayableSrc(t3.src);
+    expect(el1.src).toBe(t3Blob);
+    el1.ended = false;
+    el1.readyState = 4;
 
-    // Cut network completely (border roaming / dead zone)!
+    // Cut network completely (border roaming / cellular dead zone)!
     Object.defineProperty(navigator, 'onLine', { configurable: true, value: false });
     window.dispatchEvent(new Event('offline'));
     expect(m.stall.isNetworkStallActive()).toBe(false);
 
-    // Watchdog ticks while Web Audio plays Track 2 offline -> must NOT stall or reload
-    fakeCtxTime = t2Start + 1.5;
+    // Watchdog ticks while local Blob plays Track 2 offline -> never stalls or reloads
+    el2!.currentTime = 1.5;
     vi.advanceTimersByTime(1500);
     m.player.runBackgroundPlaybackTick();
-    fakeCtxTime = t2Start + 3.0;
+    el2!.currentTime = 3.0;
     vi.advanceTimersByTime(1500);
     m.player.runBackgroundPlaybackTick();
     expect(m.player.isStallRecoveryActive()).toBe(false);
     expect(onNetworkRetry).not.toHaveBeenCalled();
 
-    // Track 2 ends -> hardware-clock promotion to Track 3 with 0.000ms gap and ZERO fetches!
-    const fetchCountBeforeOfflineAdvance = fetchSpy.mock.calls.length;
-    fakeCtxTime = t2Start + 4.0;
-    createdSources[0].onended?.();
+    // Track 2 -> Track 3 offline gapless transition with ZERO fetches!
+    const fetchesBeforeOffline = fetchSpy.mock.calls.length;
+    el2!.currentTime = 3.94;
+    m.player.maybeWarmStartNext();
     await flushMicrotasks(10);
+    expect(el1.paused).toBe(false);
+    expect(el2!.paused).toBe(false);
+
+    el2!.currentTime = 4.0;
+    el2!.ended = true;
+    el2!.paused = true;
+    el2!.mockTriggerEvent('ended');
+    await flushMicrotasks(20);
 
     expect(advances).toEqual([1, 2]);
-    expect(m.gapless.getGaplessSnapshot().activeSrc).toBe(t3.src);
-    expect(m.gapless.getGaplessSnapshot().lastTransitionGapMs).toBe(0);
-    expect(fetchSpy.mock.calls.length).toBe(fetchCountBeforeOfflineAdvance);
+    expect(m.player.getCurrentPlayerElement()).toBe(el1 as unknown as HTMLAudioElement);
+    expect(m.player.isActiveSourceLocal()).toBe(true);
+    expect(fetchSpy.mock.calls.length).toBe(fetchesBeforeOffline);
+
+    // Architectural guarantees: ZERO decodeAudioData() calls and at most ONE AudioContext (keep-alive)!
+    expect(decodeAudioDataSpy).not.toHaveBeenCalled();
+    expect(audioContextCount).toBeLessThanOrEqual(1);
+    expect(m.player.getGaplessSnapshot().mode).toBe('dual-audio');
+    expect(m.player.getGaplessSnapshot().transitionsCount).toBe(2);
   });
 
-  test('Manual pause during Web Audio gapless disarms watchdog and hardStop revokes all prebuffer blobs', async () => {
-    const t1 = { src: 'https://music.example.invalid/t1.flac', duration: 3000 };
-    const t2 = { src: 'https://music.example.invalid/t2.flac', duration: 4000 };
-    const t3 = { src: 'https://music.example.invalid/t3.flac', duration: 5000 };
+  test('3-second post-switch quiet settle window delays background prebuffer on normal tracks without delaying short tracks or pause', async () => {
+    const t1 = { src: 'https://music.example.invalid/long1.flac', codec: 'flac', duration: 240_000 };
+    const t2 = { src: 'https://music.example.invalid/long2.flac', codec: 'flac', duration: 240_000 };
+    const t3 = { src: 'https://music.example.invalid/long3.flac', codec: 'flac', duration: 240_000 };
 
-    // Prebuffer t2 (fixed 1 upcoming track), then jump straight into prebuffered t2 (Fast-path 2: Web Audio)
+    // Prebuffer t2 while paused (0ms settle delay when paused!)
+    m.player.loadTrack(t1, 0, false);
     m.player.setUpcomingTracks(t1, [t2, t3]);
-    await flushMicrotasks(30);
-    expect(m.prebuffer.getPrebufferStats().cachedCount).toBe(1);
+    await flushMicrotasks(25);
     expect(m.prebuffer.hasPrebufferedTrack(t2.src)).toBe(true);
-    expect(m.prebuffer.hasPrebufferedTrack(t3.src)).toBe(false);
 
+    // Start playing local pre-buffered t2 (240s > 15s) -> 3s quiet settle window holds back t3 fetch!
+    fetchSpy.mockClear();
     m.player.loadTrack(t2, 0, true);
     m.player.setUpcomingTracks(t2, [t3]);
+    await flushMicrotasks(20);
+
+    expect(m.player.isActiveSourceLocal()).toBe(true);
+    expect(m.prebuffer.isPrebufferYielded()).toBe(true);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // At 2.5s (< 3.0s settle): STILL quiet!
+    vi.advanceTimersByTime(2500);
+    await flushMicrotasks(10);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // At 3.0s settle expiry: background prebuffer calmly starts fetching t3
+    vi.advanceTimersByTime(600);
     await flushMicrotasks(30);
-    expect(m.player.isGaplessActive()).toBe(true);
-    expect(m.player.hasActiveSource()).toBe(true);
+    expect(m.prebuffer.isPrebufferYielded()).toBe(false);
     expect(m.prebuffer.hasPrebufferedTrack(t3.src)).toBe(true);
 
-    // Advance 1.5s past lookahead, then pause manually
-    fakeCtxTime = createdSources[0].startedAt! + 1.5;
-    m.player.pause('user');
-    expect(m.player.isManualPause()).toBe(true);
-    expect(m.gapless.isGaplessPlaying()).toBe(false);
-    expect(m.player.getPlaybackProgressMs()).toBeCloseTo(1500, -1);
+    // Mid-song (remaining = 237s > 10s): standby holds t3's local Blob with preload='none' (no wasted decoder!)
+    const t3Blob = m.prebuffer.getPlayableSrc(t3.src);
+    const activeEl = m.player.getCurrentPlayerElement() as unknown as RemoteEl;
+    activeEl.duration = 240;
+    const standby = findStandbyFor(t3Blob, m.player.getCurrentPlayerElement());
+    expect(standby).toBeDefined();
+    expect(standby!.preload).toBe('none');
 
-    // Watchdog never interferes during manual pause
-    vi.advanceTimersByTime(30_000);
-    m.player.runBackgroundPlaybackTick();
-    expect(m.player.isStallRecoveryActive()).toBe(false);
-    expect(m.gapless.isGaplessPlaying()).toBe(false);
-
-    // Resume continues cleanly from 1.5s AND immediately reschedules Track 3 at offset 0
-    m.player.resume('user-play');
-    await flushMicrotasks(10);
-    expect(m.gapless.isGaplessPlaying()).toBe(true);
-    expect(createdSources.at(-2)?.startedOffset).toBeCloseTo(1.5, 2);
-    expect(createdSources.at(-1)?.startedOffset).toBe(0);
-
-    // Hard stop revokes every blob URL, stops Web Audio, and keeps saved position
-    fakeCtxTime = createdSources.at(-2)!.startedAt! + 1.0;
-    m.player.hardStop();
-    expect(m.player.isGaplessActive()).toBe(false);
-    expect(m.prebuffer.getPrebufferStats().cachedCount).toBe(0);
-    expect(m.prebuffer.getPrebufferStats().totalBytes).toBe(0);
-    expect(revokeSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
-    expect(m.player.getPlaybackProgressMs()).toBeCloseTo(2500, -1);
+    // Inside final 10s (remaining = 9s <= 10s): standby primes automatically (`preload='auto'` + `load()`)!
+    const standbyLoadSpy = vi.spyOn(standby!, 'load');
+    activeEl.currentTime = 231;
+    m.player.maybeWarmStartNext();
+    expect(standby!.preload).toBe('auto');
+    expect(standbyLoadSpy).toHaveBeenCalledTimes(1);
   });
 
-  test('Transparently falls back to local blob URL on <audio> when decodeAudioData fails or gapless is disabled', async () => {
-    const t1 = { src: 'https://music.example.invalid/t1.flac', duration: 3000 };
-    const t2 = { src: 'https://music.example.invalid/t2.flac', duration: 4000 };
+  test('Codec-aware lead timing distinguishes FLAC (65ms) from MP3 (116ms) even on extensionless URLs', async () => {
+    const flacTrack = { src: 'https://music.example.invalid/library/parts/100/file', codec: 'flac', duration: 10_000 };
+    const mp3Track = { src: 'https://music.example.invalid/library/parts/101/file', codec: 'mp3', duration: 10_000 };
+    const nextTrack = { src: 'https://music.example.invalid/library/parts/102/file', codec: 'flac', duration: 10_000 };
 
+    // FLAC: at 90ms remaining -> NOT pre-started (lead = 65ms)
+    m.player.loadTrack(flacTrack, 0, true);
+    const elA = m.player.getCurrentPlayerElement() as unknown as RemoteEl;
+    elA.duration = 10;
+    elA.paused = false;
+    elA.readyState = 4;
+    elA.buffered = makeTimeRanges([[0, 10]]);
+    m.player.setUpcomingTracks(flacTrack, [nextTrack]);
+    await flushMicrotasks(25);
+
+    elA.currentTime = 9.91; // 90ms left
+    m.player.maybeWarmStartNext();
+    expect(m.gapless.isGaplessPrestarted()).toBe(false);
+
+    elA.currentTime = 9.94; // 60ms left <= 65ms
+    m.player.maybeWarmStartNext();
+    expect(m.gapless.isGaplessPrestartedFor(nextTrack.src)).toBe(true);
+    expect(m.gapless.getPrestartedInfo()?.leadMs).toBe(65);
+
+    // MP3: at 90ms remaining -> ALREADY pre-started (lead = 116ms)
+    m.player.loadTrack(mp3Track, 0, true);
+    const elCur = m.player.getCurrentPlayerElement() as unknown as RemoteEl;
+    elCur.duration = 10;
+    elCur.paused = false;
+    elCur.readyState = 4;
+    elCur.buffered = makeTimeRanges([[0, 10]]);
+    m.player.setUpcomingTracks(mp3Track, [nextTrack]);
+    await flushMicrotasks(25);
+
+    elCur.currentTime = 9.91; // 90ms left <= 116ms
+    m.player.maybeWarmStartNext();
+    expect(m.gapless.isGaplessPrestartedFor(nextTrack.src)).toBe(true);
+    expect(m.gapless.getPrestartedInfo()?.leadMs).toBe(116);
+  });
+
+  test('Pause or seek during the pre-start overlap window cleanly cancels and rewinds standby without audio leak', async () => {
+    const t1 = { src: 'https://music.example.invalid/s1.flac', codec: 'flac', duration: 10_000 };
+    const t2 = { src: 'https://music.example.invalid/s2.flac', codec: 'flac', duration: 10_000 };
+
+    m.player.loadTrack(t1, 0, true);
+    const el1 = m.player.getCurrentPlayerElement() as unknown as RemoteEl;
+    el1.duration = 10;
+    el1.paused = false;
+    el1.readyState = 4;
+    el1.buffered = makeTimeRanges([[0, 10]]);
     m.player.setUpcomingTracks(t1, [t2]);
     await flushMicrotasks(25);
-    const localBlobUrl = m.prebuffer.getPlayableSrc(t2.src);
-    expect(localBlobUrl.startsWith('blob:')).toBe(true);
 
-    // Simulate decodeAudioData failure -> falls back to <audio> with local blob URL
-    decodeShouldFail = true;
-    m.player.loadTrack(t2, 0, true);
-    await flushMicrotasks(25);
+    const t2Blob = m.prebuffer.getPlayableSrc(t2.src);
+    const standby = findStandbyFor(t2Blob, m.player.getCurrentPlayerElement())!;
 
-    expect(m.player.isGaplessActive()).toBe(false);
-    expect(m.player.getCurrentPlayerElement()?.src).toBe(localBlobUrl);
-    expect(m.player.isActiveSourceLocal()).toBe(true);
+    // Trigger pre-start at 50ms before EOF
+    el1.currentTime = 9.95;
+    m.player.maybeWarmStartNext();
+    await flushMicrotasks(5);
+    expect(m.gapless.isGaplessPrestartedFor(t2.src)).toBe(true);
+    expect(standby.paused).toBe(false);
+
+    // User seeks backward to 4.0s -> standby pauses & rewinds to 0, prestart cancelled
+    standby.currentTime = 0.03;
+    m.player.setProgress(4000);
+    expect(m.gapless.isGaplessPrestarted()).toBe(false);
+    expect(standby.paused).toBe(true);
+    expect(standby.currentTime).toBe(0);
+
+    // Advance naturally toward EOF, re-enter pre-start window, then user hits Pause -> BOTH elements pause, watchdog disarmed
+    el1.currentTime = 9.0;
+    el1.mockTriggerEvent('timeupdate');
+    el1.currentTime = 9.95;
+    m.player.maybeWarmStartNext();
+    await flushMicrotasks(5);
+    expect(m.gapless.isGaplessPrestartedFor(t2.src)).toBe(true);
+    expect(standby.paused).toBe(false);
+
+    m.player.pause('user');
+    expect(m.player.isManualPause()).toBe(true);
+    expect(m.gapless.isGaplessPrestarted()).toBe(false);
+    expect(el1.paused).toBe(true);
+    expect(standby.paused).toBe(true);
+    expect(standby.currentTime).toBe(0);
+
+    // HardStop revokes every prebuffer blob URL and keeps saved position
+    m.player.hardStop();
+    expect(m.prebuffer.getPrebufferStats().cachedCount).toBe(0);
+    expect(revokeSpy.mock.calls.length).toBeGreaterThanOrEqual(1);
+    expect(m.player.getPlaybackProgressMs()).toBeCloseTo(9950, -1);
   });
 
-  const makeTimeRanges = (ranges: Array<[number, number]>): TimeRanges => ({
-    length: ranges.length,
-    start: (i: number) => ranges[i][0],
-    end: (i: number) => ranges[i][1],
+  test('Repeat-1 loops the same track gaplessly across dual <audio> elements', async () => {
+    const t1 = { src: 'https://music.example.invalid/loop.flac', codec: 'flac', duration: 8_000 };
+    const advances: number[] = [];
+
+    m.player.setTrackEndedCallback(() => {
+      advances.push(advances.length + 1);
+      m.player.setAdvanceLatchKey(`repeat:${advances.length}`);
+      m.player.loadTrack(t1, 0, true);
+      m.player.setUpcomingTracks(t1, [t1]);
+    });
+
+    m.player.loadTrack(t1, 0, true);
+    const elA = m.player.getCurrentPlayerElement() as unknown as RemoteEl;
+    elA.duration = 8;
+    elA.paused = false;
+    elA.readyState = 4;
+    elA.buffered = makeTimeRanges([[0, 8]]);
+    m.player.setUpcomingTracks(t1, [t1]);
+    await flushMicrotasks(25);
+
+    const t1Blob = m.prebuffer.getPlayableSrc(t1.src);
+    const elB = findStandbyFor(t1Blob, m.player.getCurrentPlayerElement())!;
+    expect(elB).toBeDefined();
+    expect(elB.preload).toBe('auto');
+
+    // Pre-start elB at 50ms before EOF while elA finishes naturally
+    elA.currentTime = 7.95;
+    m.player.maybeWarmStartNext();
+    await flushMicrotasks(10);
+    expect(m.gapless.isGaplessPrestartedFor(t1.src)).toBe(true);
+    expect(elB.paused).toBe(false);
+
+    // elA finishes -> promotes elB seamlessly without restarting elB
+    const elBLoadSpy = vi.spyOn(elB, 'load');
+    elA.currentTime = 8.0;
+    elA.ended = true;
+    elA.paused = true;
+    elA.mockTriggerEvent('ended');
+    await flushMicrotasks(20);
+
+    expect(advances).toEqual([1]);
+    expect(m.player.getCurrentPlayerElement()).toBe(elB as unknown as HTMLAudioElement);
+    expect(elB.paused).toBe(false);
+    expect(elBLoadSpy).not.toHaveBeenCalled();
+  });
+
+  test('Hidden Tesla EOF fallback promotes pre-started standby if `ended` is dropped, and disabling gapless suppresses pre-start', async () => {
+    const t1 = { src: 'https://music.example.invalid/h1.flac', codec: 'flac', duration: 6_000 };
+    const t2 = { src: 'https://music.example.invalid/h2.flac', codec: 'flac', duration: 6_000 };
+    const advances: number[] = [];
+
+    m.player.setTrackEndedCallback(() => {
+      advances.push(advances.length + 1);
+    });
+
+    // When gapless is disabled, standby pre-buffers & primes, but never pre-starts early
+    m.player.setGaplessEnabled(false);
+    m.player.loadTrack(t1, 0, true);
+    const el1 = m.player.getCurrentPlayerElement() as unknown as RemoteEl;
+    el1.duration = 6;
+    el1.paused = false;
+    el1.readyState = 4;
+    el1.buffered = makeTimeRanges([[0, 6]]);
+    m.player.setUpcomingTracks(t1, [t2]);
+    await flushMicrotasks(25);
+
+    el1.currentTime = 5.95;
+    m.player.maybeWarmStartNext();
+    expect(m.gapless.isGaplessPrestarted()).toBe(false);
+
+    // Re-enable gapless in hidden tab -> pre-starts within 120ms hidden FLAC lead
+    m.player.setGaplessEnabled(true);
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    el1.currentTime = 5.9; // 100ms remaining <= 120ms hidden FLAC lead
+    m.player.maybeWarmStartNext();
+    await flushMicrotasks(10);
+    expect(m.gapless.isGaplessPrestartedFor(t2.src)).toBe(true);
+    expect(advances).toEqual([]);
+
+    // Simulate hidden Chromium dropping `ended` -> EOF fallback promotes cleanly after grace period
+    vi.advanceTimersByTime(100 + m.gapless.GAPLESS_PROMOTION_FALLBACK_GRACE_MS + 20);
+    expect(advances).toEqual([1]);
+    expect(m.gapless.isGaplessPrestarted()).toBe(false);
+    expect(m.player.isActiveSourceLocal()).toBe(true);
   });
 
   test('Active remote stream has bandwidth priority: no standby double-download and prebuffer waits for buffer lead', async () => {
@@ -447,15 +594,15 @@ describe('Gapless + Multi-Track Prebuffer integration through player.ts', () => 
           init?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
         });
       }
-      return Promise.resolve(makeAudioResponse(180));
+      return Promise.resolve(makeAudioResponse(4096));
     });
 
     m.player.loadTrack(t1, 0, true);
-    const audioEl = m.player.getCurrentPlayerElement() as unknown as MockHTMLAudioElement & { buffered?: TimeRanges };
+    const audioEl = m.player.getCurrentPlayerElement() as unknown as RemoteEl;
     audioEl.duration = 180;
     audioEl.currentTime = 5;
     audioEl.readyState = 4;
-    audioEl.buffered = makeTimeRanges([[0, 180]]); // fully buffered -> prebuffer may run
+    audioEl.buffered = makeTimeRanges([[0, 180]]);
     audioEl.paused = false;
 
     const nowSpyFull = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
@@ -473,13 +620,12 @@ describe('Gapless + Multi-Track Prebuffer integration through player.ts', () => 
 
     expect(m.prebuffer.isPrebufferYielded()).toBe(true);
     expect(signals[0]?.aborted).toBe(true);
-    // Standby must NOT fall back to remote t2.src on yield abort
     expect(createdElements.some((el) => el !== audioEl && el.src === t2.src)).toBe(false);
 
     // Active stream recovers and holds stable past min hold window -> prebuffer resumes without 15s failure backoff
     const nowSpy2 = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
     audioEl.readyState = 4;
-    audioEl.buffered = makeTimeRanges([[0, 180]]); // fully buffered again
+    audioEl.buffered = makeTimeRanges([[0, 180]]);
     audioEl.mockTriggerEvent('playing');
     nowSpy2.mockRestore();
     await flushMicrotasks(30);
@@ -495,7 +641,7 @@ describe('Gapless + Multi-Track Prebuffer integration through player.ts', () => 
     const t3 = { src: 'https://music.example.invalid/t3.flac', duration: 180_000 };
 
     m.player.loadTrack(t1, 0, true);
-    const audioEl = m.player.getCurrentPlayerElement() as unknown as MockHTMLAudioElement & { buffered?: TimeRanges };
+    const audioEl = m.player.getCurrentPlayerElement() as unknown as RemoteEl;
     audioEl.duration = 180;
     audioEl.currentTime = 0;
     audioEl.readyState = 1;
@@ -505,7 +651,6 @@ describe('Gapless + Multi-Track Prebuffer integration through player.ts', () => 
     m.player.setUpcomingTracks(t1, [t2, t3]);
     await flushMicrotasks(15);
 
-    // While actively playing with 0s buffered, prebuffer yields to Track 1
     expect(m.prebuffer.isPrebufferYielded()).toBe(true);
     expect(fetchSpy).not.toHaveBeenCalled();
 
@@ -519,8 +664,6 @@ describe('Gapless + Multi-Track Prebuffer integration through player.ts', () => 
     expect(m.prebuffer.getPrebufferStats().cachedCount).toBe(1);
   });
 
-  type RemoteEl = MockHTMLAudioElement & { buffered?: TimeRanges; networkState: number };
-
   test('Initial load race: prebuffer stays yielded right after load() while the remote element is still at readyState 0', async () => {
     const t1 = { src: 'https://music.example.invalid/t1.flac', duration: 180_000 };
     const t2 = { src: 'https://music.example.invalid/t2.flac', duration: 180_000 };
@@ -531,7 +674,6 @@ describe('Gapless + Multi-Track Prebuffer integration through player.ts', () => 
     audioEl.currentTime = 0;
     audioEl.readyState = 0;
     audioEl.networkState = 2;
-    // Stale buffered range from a previous source must not release pre-buffering
     audioEl.buffered = makeTimeRanges([[0, 180]]);
 
     m.player.setUpcomingTracks(t1, [t2]);
@@ -556,7 +698,7 @@ describe('Gapless + Multi-Track Prebuffer integration through player.ts', () => 
     audioEl.readyState = 4;
     audioEl.paused = false;
     audioEl.networkState = 2; // NETWORK_LOADING
-    audioEl.buffered = makeTimeRanges([[0, 200]]); // 190s ahead, but still loading and not at end
+    audioEl.buffered = makeTimeRanges([[0, 200]]);
 
     m.player.setUpcomingTracks(t1, [t2]);
     await flushMicrotasks(20);
@@ -579,293 +721,47 @@ describe('Gapless + Multi-Track Prebuffer integration through player.ts', () => 
     await flushMicrotasks(30);
     expect(m.prebuffer.isPrebufferYielded()).toBe(false);
     expect(m.prebuffer.hasPrebufferedTrack(t2.src)).toBe(true);
-  });
 
-  test('Long-track fallback: running prebuffer pauses again when the browser resumes loading', async () => {
-    const t1 = { src: 'https://music.example.invalid/t1.flac', duration: 3_600_000 };
-    const t2 = { src: 'https://music.example.invalid/t2.flac', duration: 180_000 };
-    const t3 = { src: 'https://music.example.invalid/t3.flac', duration: 180_000 };
-
-    const signals: AbortSignal[] = [];
-    fetchSpy.mockImplementation((_url: string, init?: RequestInit) => {
-      if (init?.signal) signals.push(init.signal);
-      return new Promise<Response>(() => undefined);
-    });
-
-    m.player.loadTrack(t1, 0, true);
-    const audioEl = m.player.getCurrentPlayerElement() as unknown as RemoteEl;
-    audioEl.duration = 3600;
-    audioEl.currentTime = 10;
-    audioEl.readyState = 4;
-    audioEl.paused = false;
-    audioEl.networkState = 1; // NETWORK_IDLE
-    audioEl.buffered = makeTimeRanges([[0, 100]]);
-
-    const nowSpyFull = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
-    m.player.setUpcomingTracks(t1, [t2, t3]);
-    nowSpyFull.mockRestore();
-    await flushMicrotasks(10);
-    expect(m.prebuffer.isPrebufferYielded()).toBe(false);
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
-
-    // Still idle, 40s ahead (>= 30s low-water) -> keeps running
-    audioEl.buffered = makeTimeRanges([[0, 50]]);
-    audioEl.mockTriggerEvent('progress');
-    expect(m.prebuffer.isPrebufferYielded()).toBe(false);
-
-    // Browser starts loading again -> prebuffer pauses and aborts the in-flight fetch
-    audioEl.networkState = 2;
-    audioEl.mockTriggerEvent('progress');
-    await flushMicrotasks(10);
-    expect(m.prebuffer.isPrebufferYielded()).toBe(true);
-    expect(signals[0]?.aborted).toBe(true);
-  });
-
-  test('Long-track fallback: running prebuffer pauses when the forward buffer drops below 30s', async () => {
-    const t1 = { src: 'https://music.example.invalid/t1.flac', duration: 3_600_000 };
-    const t2 = { src: 'https://music.example.invalid/t2.flac', duration: 180_000 };
-
-    m.player.loadTrack(t1, 0, true);
-    const audioEl = m.player.getCurrentPlayerElement() as unknown as RemoteEl;
-    audioEl.duration = 3600;
-    audioEl.currentTime = 10;
-    audioEl.readyState = 4;
-    audioEl.paused = false;
-    audioEl.networkState = 1;
-    audioEl.buffered = makeTimeRanges([[0, 100]]);
-
-    const nowSpyFull = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
-    m.player.setUpcomingTracks(t1, [t2]);
-    nowSpyFull.mockRestore();
-    await flushMicrotasks(30);
-    expect(m.prebuffer.isPrebufferYielded()).toBe(false);
-
-    audioEl.currentTime = 75; // 25s ahead
+    // Dropping below 30s forward buffer yields again
+    audioEl.currentTime = 50; // 25s ahead
     audioEl.mockTriggerEvent('progress');
     expect(m.prebuffer.isPrebufferYielded()).toBe(true);
   });
 
-  test('Prebuffered track switch never resumes the previous <audio> element while Web Audio decode is in flight', async () => {
-    const t1 = { src: 'https://music.example.invalid/t1.flac', duration: 180_000 };
-    const t2 = { src: 'https://music.example.invalid/t2.flac', duration: 180_000 };
+  test('CORS / fetch failure falls back cleanly to direct remote standby <audio> gapless priming near track end', async () => {
+    fetchSpy.mockRejectedValue(new TypeError('CORS blocked'));
 
-    // Prebuffer t2 while paused, then play t1 on <audio>
-    m.player.setUpcomingTracks(t1, [t2]);
-    await flushMicrotasks(25);
-    expect(m.prebuffer.hasPrebufferedTrack(t2.src)).toBe(true);
+    const t1 = { src: 'https://music.example.invalid/cors1.flac', codec: 'flac', duration: 180_000 };
+    const t2 = { src: 'https://music.example.invalid/cors2.flac', codec: 'flac', duration: 180_000 };
 
     m.player.loadTrack(t1, 0, true);
-    const audioEl = m.player.getCurrentPlayerElement() as unknown as MockHTMLAudioElement;
-    audioEl.readyState = 4;
-    audioEl.paused = false;
-
-    // Make decodeAudioData stay pending while we simulate nudgeActivePlayback + ticks
-    let resolveDecode!: (buf: AudioBuffer) => void;
-    const origDecode = FakeAudioContext.prototype;
-    expect(origDecode).toBeDefined();
-    vi.stubGlobal(
-      'AudioContext',
-      class SlowDecodeAudioContext extends FakeAudioContext {
-        override decodeAudioData = vi.fn(
-          () =>
-            new Promise<AudioBuffer>((resolve) => {
-              resolveDecode = resolve;
-            })
-        );
-      }
-    );
-
-    const playSpy = vi.spyOn(audioEl, 'play');
-    playSpy.mockClear();
-
-    // User switches to prebuffered t2 -> enters Fast-path 2 async Web Audio decode
-    m.player.loadTrack(t2, 0, true);
-    expect(audioEl.paused).toBe(true);
-
-    // Immediate nudgeActivePlayback (as models.player.js does) + background ticks MUST NOT play old t1!
-    m.player.nudgeActivePlayback();
-    m.player.ensureActivePlayback();
-    m.player.runBackgroundPlaybackTick();
-    expect(playSpy).not.toHaveBeenCalled();
-    expect(audioEl.paused).toBe(true);
-    expect(m.player.hasActiveSource()).toBe(true);
-    expect(m.player.isActiveSourceLocal()).toBe(true);
-
-    // Let blob.arrayBuffer() hand off into pending decodeAudioData, then tick again while still decoding
-    await flushMicrotasks(15);
-    m.player.nudgeActivePlayback();
-    m.player.runBackgroundPlaybackTick();
-    expect(playSpy).not.toHaveBeenCalled();
-    expect(typeof resolveDecode).toBe('function');
-
-    // Finish decoding -> Web Audio takes over cleanly while <audio> stays paused
-    resolveDecode({
-      duration: 180,
-      length: 180 * 44100,
-      sampleRate: 44100,
-      numberOfChannels: 2,
-    } as AudioBuffer);
-    await flushMicrotasks(20);
-
-    expect(m.player.isGaplessActive()).toBe(true);
-    expect(audioEl.paused).toBe(true);
-    expect(playSpy).not.toHaveBeenCalled();
-  });
-
-  test('Defers standby <audio> FLAC decode when Web Audio gapless is enabled and upgrades standby on fallback', async () => {
-    const t1 = { src: 'https://music.example.invalid/t1.flac', duration: 180_000 };
-    const t2 = { src: 'https://music.example.invalid/t2.flac', duration: 180_000 };
-
-    m.player.loadTrack(t1, 0, true);
-    const audioEl = m.player.getCurrentPlayerElement() as unknown as RemoteEl;
-    audioEl.duration = 180;
-    audioEl.currentTime = 10;
-    audioEl.readyState = 4;
-    audioEl.paused = false;
-    audioEl.buffered = makeTimeRanges([[0, 180]]);
+    const el1 = m.player.getCurrentPlayerElement() as unknown as RemoteEl;
+    el1.duration = 180;
+    el1.currentTime = 10;
+    el1.readyState = 4;
+    el1.paused = false;
+    el1.buffered = makeTimeRanges([[0, 180]]);
 
     const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
     m.player.setUpcomingTracks(t1, [t2]);
     nowSpy.mockRestore();
     await flushMicrotasks(25);
 
-    const t2BlobUrl = m.prebuffer.getPlayableSrc(t2.src);
-    const standby = createdElements.find((el) => el !== audioEl && el.src === t2BlobUrl);
+    // Prebuffer failed -> standby receives remote URL deferred (`preload='none'`) while mid-song
+    const standby = findStandbyFor(t2.src, m.player.getCurrentPlayerElement());
     expect(standby).toBeDefined();
-    // Deferred so Chromium does not spin up a redundant FFmpeg FLAC decoder mid-song
     expect(standby!.preload).toBe('none');
 
-    // If Web Audio decode fails near end, standby upgrades immediately to preload="auto" for <audio> fallback
-    decodeShouldFail = true;
-    const loadSpy = vi.spyOn(standby!, 'load');
-    audioEl.currentTime = 165; // within 25s decode lead
+    // Inside last 15s (remote prime threshold): standby primes automatically (`preload='auto'`)
+    el1.currentTime = 166;
     m.player.maybeWarmStartNext();
-    await flushMicrotasks(20);
-
     expect(standby!.preload).toBe('auto');
-    expect(loadSpy).toHaveBeenCalledTimes(1);
-  });
 
-  test('recoverToSavedPosition while Web Audio gapless is active never restarts legacy <audio> Track 1', async () => {
-    const t1 = { src: 'https://music.example.invalid/t1.flac', duration: 3000 };
-    const t2 = { src: 'https://music.example.invalid/t2.flac', duration: 4000 };
-
-    m.player.loadTrack(t1, 0, true);
-    const audioEl = m.player.getCurrentPlayerElement() as unknown as RemoteEl;
-    audioEl.duration = 3.0;
-    audioEl.paused = false;
-    audioEl.readyState = 4;
-    audioEl.buffered = makeTimeRanges([[0, 3]]);
-
-    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
-    m.player.setUpcomingTracks(t1, [t2]);
-    nowSpy.mockRestore();
-    await flushMicrotasks(25);
-
-    // Hand off Track 1 (<audio>) -> Track 2 (Web Audio)
-    audioEl.currentTime = 2.9;
+    // Inside last 65ms: pre-starts cleanly!
+    el1.currentTime = 179.95;
     m.player.maybeWarmStartNext();
-    await flushMicrotasks(20);
-    expect(m.player.isGaplessActive()).toBe(true);
-
-    // Pause <audio> once fade timer finishes
-    vi.advanceTimersByTime(300);
-    expect(audioEl.paused).toBe(true);
-
-    const playSpy = vi.spyOn(audioEl, 'play');
-    playSpy.mockClear();
-
-    // Calling recoverToSavedPosition (e.g. on 'online' event) MUST NOT wake old Track 1 on <audio>
-    m.player.recoverToSavedPosition();
     await flushMicrotasks(10);
-    expect(playSpy).not.toHaveBeenCalled();
-    expect(audioEl.paused).toBe(true);
-    expect(m.player.isGaplessActive()).toBe(true);
-  });
-
-  test('Seamless 4-track FLAC album chain: 80ms latency-compensated Track 1->2, 0.000ms Track 2->3->4, 1-track prebuffer, and cancel-on-seek', async () => {
-    fakeBaseLatency = 0.02;
-    fakeOutputLatency = 0.06; // 80ms combined output latency (typical latencyHint: 'playback')
-
-    const t1 = { src: 'https://music.example.invalid/album-t1.flac', duration: 3000 };
-    const t2 = { src: 'https://music.example.invalid/album-t2.flac', duration: 4000 };
-    const t3 = { src: 'https://music.example.invalid/album-t3.flac', duration: 5000 };
-    const t4 = { src: 'https://music.example.invalid/album-t4.flac', duration: 6000 };
-    const queue = [t1, t2, t3, t4];
-
-    fetchSpy.mockImplementation(async (url: string) => {
-      if (url.includes('album-t2.flac')) return makeAudioResponse(4.0, 4096);
-      if (url.includes('album-t3.flac')) return makeAudioResponse(5.0, 4096);
-      if (url.includes('album-t4.flac')) return makeAudioResponse(6.0, 4096);
-      return makeAudioResponse(3.0, 4096);
-    });
-
-    let currentIndex = 0;
-    const advances: number[] = [];
-    m.player.setTrackEndedCallback(() => {
-      currentIndex += 1;
-      advances.push(currentIndex);
-      if (currentIndex < queue.length) {
-        m.player.setAdvanceLatchKey(`${currentIndex}:${currentIndex}`);
-        m.player.loadTrack(queue[currentIndex], 0, true);
-        m.player.setUpcomingTracks(queue[currentIndex], queue.slice(currentIndex + 1));
-      }
-    });
-
-    // Track 1 plays via <audio>; only 1 upcoming track (t2) is pre-buffered
-    m.player.loadTrack(t1, 0, true);
-    const audioEl = m.player.getCurrentPlayerElement() as unknown as RemoteEl;
-    audioEl.duration = 3.0;
-    audioEl.paused = false;
-    audioEl.readyState = 4;
-    audioEl.buffered = makeTimeRanges([[0, 3]]);
-
-    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
-    m.player.setUpcomingTracks(t1, [t2, t3, t4]);
-    nowSpy.mockRestore();
-    await flushMicrotasks(30);
-
-    expect(m.prebuffer.hasPrebufferedTrack(t2.src)).toBe(true);
-    expect(m.prebuffer.hasPrebufferedTrack(t3.src)).toBe(false);
-    expect(m.prebuffer.hasPrebufferedTrack(t4.src)).toBe(false);
-    expect(m.gapless.hasDecodedNextFor(t2.src)).toBe(true);
-
-    // Track 1 reaches 180ms before EOF (within dynamic handoff window = max(180, 80 + 120) = 200ms)
-    // Output latency (80ms) is subtracted: Track 2 starts at ctx(10.0) + (0.180 - 0.080) = 10.100s
-    fakeCtxTime = 10.0;
-    audioEl.currentTime = 2.82;
-    m.player.maybeWarmStartNext();
-    await flushMicrotasks(30);
-
-    expect(advances).toEqual([1]);
-    expect(m.player.isGaplessActive()).toBe(true);
-    const srcT2 = createdSources[0];
-    expect(srcT2.startedAt).toBeCloseTo(10.1, 6);
-
-    // Now Track 3 (and ONLY Track 3, not Track 4) is pre-buffered & pre-scheduled on the exact sample boundary
-    expect(m.prebuffer.hasPrebufferedTrack(t3.src)).toBe(true);
-    expect(m.prebuffer.hasPrebufferedTrack(t4.src)).toBe(false);
-    expect(m.gapless.hasScheduledNextFor(t3.src)).toBe(true);
-    const srcT3 = createdSources[1];
-    const t2ExactDur = (4 * 44100) / 44100;
-    expect(srcT3.startedAt).toBeCloseTo(10.1 + t2ExactDur, 6);
-
-    // Advance past Track 2 -> Track 3 boundary -> hardware transition, UI promotes to Track 3, Track 4 schedules
-    fakeCtxTime = 10.1 + t2ExactDur + 0.01;
-    srcT2.onended?.();
-    await flushMicrotasks(30);
-
-    expect(advances).toEqual([1, 2]);
-    expect(m.gapless.getGaplessSnapshot().activeSrc).toBe(t3.src);
-    expect(m.prebuffer.hasPrebufferedTrack(t4.src)).toBe(true);
-    expect(m.gapless.hasScheduledNextFor(t4.src)).toBe(true);
-    const srcT4 = createdSources[2];
-    const t3ExactDur = (5 * 44100) / 44100;
-    expect(srcT4.startedAt).toBeCloseTo(10.1 + t2ExactDur + t3ExactDur, 6);
-
-    // Seeking inside Track 3 MUST immediately cancel pre-scheduled Track 4 and reschedule at the new boundary
-    m.player.setProgress(1500); // 1.5s into Track 3
-    expect(srcT4.stopped).toBe(true);
-    expect(srcT4.disconnected).toBe(true);
+    expect(m.gapless.isGaplessPrestartedFor(t2.src)).toBe(true);
+    expect(standby!.paused).toBe(false);
   });
 });

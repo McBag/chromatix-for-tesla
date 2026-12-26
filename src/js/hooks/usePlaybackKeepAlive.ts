@@ -6,7 +6,7 @@ import { mediaSessionPausePolicy } from 'js/services/mediaSessionPausePolicy';
 import * as playerX from 'js/services/player';
 import { resolveTrustedDurationMs } from 'js/utils/trustedDuration';
 
-const hiddenPollMs = 100;
+const hiddenPollMs = 250;
 const visiblePollMs = 500;
 // Main-thread fallback while hidden — Tesla throttles intervals hard; keep a slow pulse.
 const hiddenMainFallbackMs = 500;
@@ -33,24 +33,31 @@ const createKeepAliveWorker = (): Worker | null => {
     const workerSource = `
       var intervalId = null;
       var timeoutId = null;
-      var tickMs = 100;
+      var tickMs = 250;
+      var lastPostedAt = 0;
       function clearAll() {
         if (intervalId !== null) { clearInterval(intervalId); intervalId = null; }
         if (timeoutId !== null) { clearTimeout(timeoutId); timeoutId = null; }
       }
-      function chainTick() {
+      function postTick() {
+        lastPostedAt = Date.now();
         self.postMessage({ type: 'tick' });
+      }
+      function chainTick() {
+        // Backup chain only posts when setInterval missed a beat (avoids 2x Worker IPC spam
+        // while still surviving WebViews that suspend setInterval).
+        if (Date.now() - lastPostedAt >= tickMs * 1.5) {
+          postTick();
+        }
         timeoutId = setTimeout(chainTick, tickMs);
       }
       self.onmessage = function (event) {
         var data = event.data || {};
         if (data.type === 'start') {
           clearAll();
-          tickMs = typeof data.ms === 'number' ? data.ms : 100;
-          intervalId = setInterval(function () {
-            self.postMessage({ type: 'tick' });
-          }, tickMs);
-          // Parallel timeout chain — survives some WebView interval freezes.
+          tickMs = typeof data.ms === 'number' ? data.ms : 250;
+          lastPostedAt = Date.now();
+          intervalId = setInterval(postTick, tickMs);
           timeoutId = setTimeout(chainTick, tickMs);
         } else if (data.type === 'stop') {
           clearAll();
@@ -328,18 +335,20 @@ const usePlaybackKeepAlive = (): null => {
       // Advance only when we are actually near the end of the track.
       // Never fire in the first 2.5s after a swap (stale currentTime / duration
       // from the previous element used to skip song 4).
-      // When Web Audio gapless owns playback, NEVER fire a premature -100ms advance:
-      // doing so calls updateNextTrack(N+2) and cancels Track N+1 before the exact
-      // sample boundary! `runBackgroundPlaybackTick()` above already drives `tickGapless()`.
+      // Never fire a premature -100ms advance while gapless near-end monitoring/prestart
+      // is active OR while an active `<audio>` element is still playing its final milliseconds
+      // naturally to `ended` — doing so chops off the ending and disrupts gapless handoff.
+      const activeEl = playerX.getCurrentPlayerElement?.();
+      const activeElStillPlaying = Boolean(activeEl && !activeEl.paused && !activeEl.ended);
       if (!playerX.isGaplessActive?.() && durationMs > 0 && sinceTrackChange >= 2500 && playedMs >= 2000) {
-        const nearEndByProgress = playedMs >= durationMs - wallClockEndEpsilonMs;
+        const stuckPausedNearEnd = !activeElStillPlaying && playedMs >= durationMs - wallClockEndEpsilonMs;
         // Only use wall-clock as a last resort in the final 2s — a stall at 85%
         // is a network freeze, not the end of the song.
         const wallPastEnd =
           Boolean(trackStart) &&
           Date.now() - (trackStart as number) >= durationMs + 2000 &&
           playedMs >= durationMs - 2000;
-        if (nearEndByProgress || wallPastEnd) {
+        if (stuckPausedNearEnd || wallPastEnd) {
           playerX.requestTrackAdvance();
         }
       }

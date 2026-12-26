@@ -1,521 +1,192 @@
 // Tests generated using AI
 
 import {
-  adoptScheduledGaplessNext,
-  canUseGaplessForEntry,
-  GAPLESS_START_LOOKAHEAD_SEC,
-  getExactBufferDurationSec,
-  getGaplessCurrentTimeSec,
-  getGaplessDurationSec,
-  getGaplessOutputLatencySec,
+  armNearEndMonitor,
+  armPromotionFallback,
+  cancelGaplessHandoff,
+  completeGaplessTransition,
+  disarmNearEndMonitor,
+  GAPLESS_LEAD_LOSSLESS_HIDDEN_SEC,
+  GAPLESS_LEAD_LOSSLESS_VISIBLE_SEC,
+  GAPLESS_LEAD_LOSSY_HIDDEN_SEC,
+  GAPLESS_LEAD_LOSSY_VISIBLE_SEC,
+  GAPLESS_NEAR_END_WATCH_SEC,
+  GAPLESS_PRECISION_POLL_HIDDEN_MS,
+  GAPLESS_PRECISION_POLL_VISIBLE_MS,
+  GAPLESS_PROMOTION_FALLBACK_GRACE_MS,
+  GAPLESS_SHORT_TRACK_SEC,
+  GAPLESS_STANDBY_PRIME_LOCAL_SEC,
+  GAPLESS_STANDBY_PRIME_REMOTE_SEC,
+  getGaplessLeadSec,
   getGaplessSnapshot,
-  hasDecodedNextFor,
-  hasScheduledNextFor,
-  initGapless,
-  isGaplessActive,
-  isGaplessAlreadyPlayingSrc,
-  isGaplessDecodeInFlightFor,
-  isGaplessPlaying,
-  loadGaplessEntry,
-  MAX_GAPLESS_BLOB_BYTES,
-  pauseGapless,
-  prepareGaplessNextEntry,
+  getPrestartedInfo,
+  isGaplessEnabled,
+  isGaplessPrestarted,
+  isGaplessPrestartedFor,
+  isLosslessFormat,
+  isNearEndMonitoring,
+  isPromotionFallbackDue,
+  isReadyToPrestart,
+  isShortTrackDuration,
+  markGaplessPrestarted,
   resetGaplessForTest,
-  resumeGapless,
-  seekGapless,
   setGaplessEnabled,
-  setGaplessNextRemoteSrc,
-  setGaplessVolume,
-  startDecodedNextHandoff,
-  stopGapless,
-  tickGapless,
+  shouldPrimeStandby,
+  shouldWatchNearEnd,
 } from './player.gapless';
-import type { PrebufferEntry } from './trackPrebuffer';
 
-interface FakeSource {
-  buffer: AudioBuffer | null;
-  onended: (() => void) | null;
-  startedAt: number | null;
-  startedOffset: number | null;
-  stopped: boolean;
-  disconnected: boolean;
-  connect: ReturnType<typeof vi.fn>;
-  disconnect: ReturnType<typeof vi.fn>;
-  start: ReturnType<typeof vi.fn>;
-  stop: ReturnType<typeof vi.fn>;
-}
-
-const makeEntry = (remoteSrc: string, bytes = 4096, durationHintSec = 3): PrebufferEntry => {
-  // Encode duration hint in first 4 bytes so our fake decodeAudioData knows the track duration.
-  const buf = new ArrayBuffer(Math.max(8, Math.min(bytes, 16)));
-  new DataView(buf).setFloat32(0, durationHintSec, true);
-  const blob = new Blob([buf], { type: 'audio/flac' });
-  Object.defineProperty(blob, 'size', { value: bytes });
-  return {
-    remoteSrc,
-    blob,
-    blobUrl: `blob:http://localhost/${encodeURIComponent(remoteSrc)}`,
-    bytes,
-    contentType: 'audio/flac',
-    createdAt: Date.now(),
-  };
-};
-
-describe('Testing "player.gapless" Web Audio gapless engine', () => {
-  let fakeNowSec = 0;
-  let fakeState: AudioContextState = 'running';
-  let fakeBaseLatency = 0;
-  let fakeOutputLatency = 0;
-  let fakeOutputTimestamp: AudioTimestamp | null = null;
-  let createdSources: FakeSource[] = [];
-  let createdCtxOptions: Array<AudioContextOptions | undefined> = [];
-  let gainValues: number[] = [];
-  let decodeShouldFail = false;
-  let customBufferFactory: ((dur: number) => AudioBuffer) | null = null;
-
-  class FakeAudioContext {
-    constructor(options?: AudioContextOptions) {
-      createdCtxOptions.push(options);
-    }
-    get currentTime() {
-      return fakeNowSec;
-    }
-    get state() {
-      return fakeState;
-    }
-    get baseLatency() {
-      return fakeBaseLatency;
-    }
-    get outputLatency() {
-      return fakeOutputLatency;
-    }
-    getOutputTimestamp = vi.fn(() => fakeOutputTimestamp ?? { contextTime: 0, performanceTime: 0 });
-    destination = {};
-    createGain = vi.fn(() => {
-      const node = {
-        gain: {
-          value: 1,
-          setValueAtTime: vi.fn((v: number) => {
-            node.gain.value = v;
-            gainValues.push(v);
-          }),
-        },
-        connect: vi.fn(),
-        disconnect: vi.fn(),
-      };
-      return node;
-    });
-    createBufferSource = vi.fn(() => {
-      const src: FakeSource = {
-        buffer: null,
-        onended: null,
-        startedAt: null,
-        startedOffset: null,
-        stopped: false,
-        disconnected: false,
-        connect: vi.fn(),
-        disconnect: vi.fn(() => {
-          src.disconnected = true;
-        }),
-        start: vi.fn((when = 0, offset = 0) => {
-          src.startedAt = when;
-          src.startedOffset = offset;
-        }),
-        stop: vi.fn(() => {
-          src.stopped = true;
-        }),
-      };
-      createdSources.push(src);
-      return src;
-    });
-    decodeAudioData = vi.fn(async (buf: ArrayBuffer) => {
-      if (decodeShouldFail) throw new Error('decode failed');
-      const dur = new DataView(buf).getFloat32(0, true) || 3;
-      if (customBufferFactory) return customBufferFactory(dur);
-      return {
-        duration: dur,
-        length: Math.round(dur * 48000),
-        sampleRate: 48000,
-        numberOfChannels: 2,
-      } as AudioBuffer;
-    });
-    resume = vi.fn(async () => {
-      fakeState = 'running';
-    });
-    close = vi.fn(async () => {
-      fakeState = 'closed';
-    });
-  }
-
+describe('Testing "player.gapless" Dual-Audio gapless timing controller', () => {
   beforeEach(() => {
-    fakeNowSec = 10.0;
-    fakeState = 'running';
-    fakeBaseLatency = 0;
-    fakeOutputLatency = 0;
-    fakeOutputTimestamp = null;
-    createdSources = [];
-    createdCtxOptions = [];
-    gainValues = [];
-    decodeShouldFail = false;
-    customBufferFactory = null;
-    vi.stubGlobal('AudioContext', FakeAudioContext);
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-26T10:00:00Z'));
     resetGaplessForTest();
   });
 
   afterEach(() => {
     resetGaplessForTest();
-    vi.unstubAllGlobals();
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
-  test('Schedules Track +1 at exact hardware endCtxTime (0.000ms gap) using future lookahead and promotes seamlessly', async () => {
-    const onTrackPromoted = vi.fn();
-    const onTrackEnded = vi.fn();
-    initGapless({ onTrackPromoted, onTrackEnded, onError: vi.fn() });
+  test('Detects lossless vs lossy audio formats from codec metadata, MIME type, or URL extension', () => {
+    // Explicit codec takes precedence even on extensionless Plex/Jellyfin stream URLs
+    expect(isLosslessFormat({ codec: 'flac', src: 'https://music.example.invalid/library/parts/123/file' })).toBe(true);
+    expect(isLosslessFormat({ codec: 'ALAC', src: 'https://music.example.invalid/stream/1' })).toBe(true);
+    expect(isLosslessFormat({ codec: 'pcm_s24le' })).toBe(true);
+    expect(isLosslessFormat({ codec: 'mp3', src: 'https://music.example.invalid/track.flac' })).toBe(false);
+    expect(isLosslessFormat({ codec: 'aac' })).toBe(false);
+    expect(isLosslessFormat({ codec: 'opus' })).toBe(false);
 
-    const entry1 = makeEntry('https://music.example.invalid/t1.flac', 4096, 3.0);
-    const entry2 = makeEntry('https://music.example.invalid/t2.flac', 4096, 4.0);
+    // MIME contentType fallback (e.g. from trackPrebuffer entry)
+    expect(isLosslessFormat({ contentType: 'audio/flac; codecs=flac' })).toBe(true);
+    expect(isLosslessFormat({ contentType: 'audio/wav' })).toBe(true);
+    expect(isLosslessFormat({ contentType: 'audio/mpeg' })).toBe(false);
+    expect(isLosslessFormat({ contentType: 'audio/ogg' })).toBe(false);
 
-    const ok = await loadGaplessEntry(entry1, { play: true });
-    expect(ok).toBe(true);
-    expect(isGaplessActive()).toBe(true);
-    expect(isGaplessPlaying()).toBe(true);
-    expect(getGaplessDurationSec()).toBe(3.0);
-    const expectedStart1 = 10.0 + GAPLESS_START_LOOKAHEAD_SEC;
-    expect(createdSources[0].startedAt).toBeCloseTo(expectedStart1, 9);
-
-    // Prepare & schedule Track +1 while Track 1 is playing
-    setGaplessNextRemoteSrc(entry2.remoteSrc);
-    const nextReady = await prepareGaplessNextEntry(entry2);
-    expect(nextReady).toBe(true);
-    expect(createdSources).toHaveLength(2);
-    // Track 2 MUST be scheduled at exact end time of Track 1 (expectedStart1 + 3.0)
-    expect(createdSources[1].startedAt).toBeCloseTo(expectedStart1 + 3.0, 9);
-    expect(createdSources[1].startedOffset).toBe(0);
-
-    // Advance hardware clock to Track 1 end -> onended fires
-    fakeNowSec = expectedStart1 + 3.0;
-    createdSources[0].onended?.();
-
-    expect(onTrackPromoted).toHaveBeenCalledWith(entry2.remoteSrc);
-    expect(onTrackEnded).not.toHaveBeenCalled();
-    expect(isGaplessAlreadyPlayingSrc(entry2.remoteSrc)).toBe(true);
-    expect(getGaplessDurationSec()).toBe(4.0);
-    expect(getGaplessSnapshot().lastTransitionGapMs).toBe(0);
-    expect(getGaplessSnapshot().transitionsCount).toBe(1);
-
-    // Progress advances smoothly on Track 2
-    fakeNowSec = expectedStart1 + 4.5;
-    expect(getGaplessCurrentTimeSec()).toBeCloseTo(1.5, 4);
+    // URL extension fallback
+    expect(isLosslessFormat({ src: 'https://music.example.invalid/album/01.flac?token=abc' })).toBe(true);
+    expect(isLosslessFormat({ src: 'https://music.example.invalid/album/01.wav' })).toBe(true);
+    expect(isLosslessFormat({ src: 'https://music.example.invalid/album/01.mp3' })).toBe(false);
+    expect(isLosslessFormat({ src: 'https://music.example.invalid/stream/unknown' })).toBe(false);
   });
 
-  test('Pause, Resume, Seek, and Volume reschedule Track +1 accurately without drift or double playback', async () => {
-    initGapless({ onTrackPromoted: vi.fn(), onTrackEnded: vi.fn(), onError: vi.fn() });
-
-    const entry1 = makeEntry('https://music.example.invalid/t1.flac', 4096, 10.0);
-    const entry2 = makeEntry('https://music.example.invalid/t2.flac', 4096, 5.0);
-
-    await loadGaplessEntry(entry1, { play: true });
-    setGaplessNextRemoteSrc(entry2.remoteSrc);
-    await prepareGaplessNextEntry(entry2);
-
-    const start1 = 10.0 + GAPLESS_START_LOOKAHEAD_SEC;
-    // Initial schedule: start1 + 10.0
-    expect(createdSources[1].startedAt).toBeCloseTo(start1 + 10.0, 9);
-
-    // Pause at start1 + 2.5s (position 2.5s) -> cancels scheduled next immediately (stop + disconnect)
-    fakeNowSec = start1 + 2.5;
-    const pausedAt = pauseGapless();
-    expect(pausedAt).toBeCloseTo(2.5, 4);
-    expect(isGaplessPlaying()).toBe(false);
-    expect(createdSources[1].stopped).toBe(true);
-    expect(createdSources[1].disconnected).toBe(true);
-
-    // Resume at hardware clock 30.0s -> resumes at 2.5s with lookahead, schedules Track +1 at start2 + 7.5s
-    fakeNowSec = 30.0;
-    expect(await resumeGapless()).toBe(true);
-    expect(isGaplessPlaying()).toBe(true);
-    const resumedActive = createdSources[2];
-    const rescheduledNext = createdSources[3];
-    const start2 = 30.0 + GAPLESS_START_LOOKAHEAD_SEC;
-    expect(resumedActive.startedAt).toBeCloseTo(start2, 9);
-    expect(resumedActive.startedOffset).toBeCloseTo(2.5, 4);
-    expect(rescheduledNext.startedAt).toBeCloseTo(start2 + 7.5, 9);
-
-    // Seek to 8.0s at clock 31.0s -> cancels old next and reschedules Track +1 at start3 + 2.0s
-    fakeNowSec = 31.0;
-    expect(seekGapless(8.0)).toBe(true);
-    expect(rescheduledNext.stopped).toBe(true);
-    expect(rescheduledNext.disconnected).toBe(true);
-    const seekedActive = createdSources[4];
-    const seekedNext = createdSources[5];
-    const start3 = 31.0 + GAPLESS_START_LOOKAHEAD_SEC;
-    expect(seekedActive.startedOffset).toBeCloseTo(8.0, 4);
-    expect(seekedNext.startedAt).toBeCloseTo(start3 + 2.0, 9);
-
-    // Volume update writes to GainNode
-    setGaplessVolume(0.45);
-    expect(gainValues.at(-1)).toBeCloseTo(0.45, 4);
+  test('Computes codec- and visibility-aware pre-start lead times', () => {
+    expect(getGaplessLeadSec({ codec: 'flac', hidden: false })).toBe(GAPLESS_LEAD_LOSSLESS_VISIBLE_SEC);
+    expect(getGaplessLeadSec({ codec: 'mp3', hidden: false })).toBe(GAPLESS_LEAD_LOSSY_VISIBLE_SEC);
+    expect(getGaplessLeadSec({ codec: 'flac', hidden: true })).toBe(GAPLESS_LEAD_LOSSLESS_HIDDEN_SEC);
+    expect(getGaplessLeadSec({ codec: 'aac', hidden: true })).toBe(GAPLESS_LEAD_LOSSY_HIDDEN_SEC);
+    // Hidden lead provides extra wake margin compared to visible without chopping multi-second windows
+    expect(GAPLESS_LEAD_LOSSLESS_HIDDEN_SEC).toBeGreaterThan(GAPLESS_LEAD_LOSSLESS_VISIBLE_SEC);
+    expect(GAPLESS_LEAD_LOSSY_HIDDEN_SEC).toBeGreaterThan(GAPLESS_LEAD_LOSSY_VISIBLE_SEC);
+    expect(GAPLESS_LEAD_LOSSY_HIDDEN_SEC).toBeLessThan(0.25);
   });
 
-  test('Handles Repeat-1 gaplessly without re-decoding and never clips final samples in tickGapless', async () => {
-    const onTrackPromoted = vi.fn();
-    initGapless({ onTrackPromoted, onTrackEnded: vi.fn(), onError: vi.fn() });
+  test('Evaluates two-stage standby priming and near-end monitoring windows accurately', () => {
+    // Short tracks (<= 15s) prime immediately
+    expect(isShortTrackDuration(GAPLESS_SHORT_TRACK_SEC)).toBe(true);
+    expect(isShortTrackDuration(GAPLESS_SHORT_TRACK_SEC + 1)).toBe(false);
+    expect(shouldPrimeStandby(12, 12, { isLocalBlob: true })).toBe(true);
 
-    const entry1 = makeEntry('https://music.example.invalid/t1.flac', 4096, 4.0);
-    await loadGaplessEntry(entry1, { play: true });
+    // Normal tracks defer standby decoding mid-song, priming in the last 10s (local) / 15s (remote)
+    expect(shouldPrimeStandby(60, 240, { isLocalBlob: true })).toBe(false);
+    expect(shouldPrimeStandby(GAPLESS_STANDBY_PRIME_LOCAL_SEC, 240, { isLocalBlob: true })).toBe(true);
+    expect(shouldPrimeStandby(12, 240, { isLocalBlob: true })).toBe(false);
+    expect(shouldPrimeStandby(GAPLESS_STANDBY_PRIME_REMOTE_SEC, 240, { isLocalBlob: false })).toBe(true);
 
-    const start1 = 10.0 + GAPLESS_START_LOOKAHEAD_SEC;
-    // Repeat-1: next track === active track -> schedules immediately using active.buffer!
-    setGaplessNextRemoteSrc(entry1.remoteSrc);
-    expect(createdSources).toHaveLength(2);
-    expect(createdSources[1].startedAt).toBeCloseTo(start1 + 4.0, 9);
+    // High-precision monitoring only activates in the final 2.0s (or very short tracks)
+    expect(shouldWatchNearEnd(5.0, 240)).toBe(false);
+    expect(shouldWatchNearEnd(GAPLESS_NEAR_END_WATCH_SEC, 240)).toBe(true);
+    expect(shouldWatchNearEnd(2.2, 2.2)).toBe(true);
 
-    // 1ms BEFORE endCtxTime: tickGapless MUST NOT prematurely promote or disconnect Track 1!
-    fakeNowSec = start1 + 4.0 - 0.001;
-    tickGapless();
-    expect(onTrackPromoted).not.toHaveBeenCalled();
-    expect(createdSources[0].disconnected).toBe(false);
-
-    // Strictly past endCtxTime + 5ms margin: tick-based fallback promotes cleanly
-    fakeNowSec = start1 + 4.0 + 0.006;
-    tickGapless();
-    expect(onTrackPromoted).toHaveBeenCalledWith(entry1.remoteSrc);
-
-    // Cold audio -> pre-decoded Web Audio handoff
-    stopGapless();
-    const entry2 = makeEntry('https://music.example.invalid/t2.flac', 4096, 5.0);
-    setGaplessNextRemoteSrc(entry2.remoteSrc);
-    await prepareGaplessNextEntry(entry2);
-    expect(hasDecodedNextFor(entry2.remoteSrc)).toBe(true);
-    expect(startDecodedNextHandoff(entry2.remoteSrc, 0.05)).toBe(true);
-    expect(isGaplessAlreadyPlayingSrc(entry2.remoteSrc)).toBe(true);
+    // Pre-start boundary check
+    expect(isReadyToPrestart(0.08, 0.065)).toBe(false);
+    expect(isReadyToPrestart(0.065, 0.065)).toBe(true);
+    expect(isReadyToPrestart(0.0, 0.065)).toBe(true);
+    expect(isReadyToPrestart(-0.05, 0.065)).toBe(true);
+    expect(isReadyToPrestart(-1.0, 0.065)).toBe(false);
   });
 
-  test('Uses sample-exact length/sampleRate duration rather than rounded buffer.duration across multi-track chain', async () => {
-    initGapless({ onTrackPromoted: vi.fn(), onTrackEnded: vi.fn(), onError: vi.fn() });
-    // Simulate a 44.1kHz -> 48kHz buffer whose exact sample count differs slightly from rounded .duration
-    const exactSamples = 144_017; // 144017 / 48000 = 3.000354166666...s
-    const exactDur = exactSamples / 48000;
-    customBufferFactory = () =>
-      ({
-        duration: 3.0, // deliberately rounded
-        length: exactSamples,
-        sampleRate: 48000,
-        numberOfChannels: 2,
-      }) as AudioBuffer;
+  test('Arms 4ms (visible) / 16ms (hidden) near-end monitor without timer churn on repeated ticks', () => {
+    const onCheck = vi.fn();
+    const setIntervalSpy = vi.spyOn(window, 'setInterval');
+    const setTimeoutSpy = vi.spyOn(window, 'setTimeout');
 
-    const e1 = makeEntry('https://music.example.invalid/a1.flac', 4096, 3.0);
-    const e2 = makeEntry('https://music.example.invalid/a2.flac', 4096, 3.0);
-    const e3 = makeEntry('https://music.example.invalid/a3.flac', 4096, 3.0);
+    // First arm at 1.5s remaining (visible) -> 1 interval (4ms) + 1 exact timeout (1435ms)
+    const t0 = Date.now();
+    armNearEndMonitor({ remainingSec: 1.5, leadSec: 0.065, hidden: false, onCheck, now: t0 });
+    expect(isNearEndMonitoring()).toBe(true);
+    expect(setIntervalSpy).toHaveBeenCalledTimes(1);
+    expect(setIntervalSpy).toHaveBeenLastCalledWith(onCheck, GAPLESS_PRECISION_POLL_VISIBLE_MS);
+    expect(setTimeoutSpy).toHaveBeenCalledTimes(1);
 
-    await loadGaplessEntry(e1, { play: true });
-    expect(getExactBufferDurationSec(createdSources[0].buffer!)).toBe(exactDur);
-    expect(getGaplessDurationSec()).toBe(exactDur);
+    // Repeated call 100ms later with consistent remaining (1.4s) -> zero new timers!
+    armNearEndMonitor({ remainingSec: 1.4, leadSec: 0.065, hidden: false, onCheck, now: t0 + 100 });
+    expect(setIntervalSpy).toHaveBeenCalledTimes(1);
+    expect(setTimeoutSpy).toHaveBeenCalledTimes(1);
 
-    setGaplessNextRemoteSrc(e2.remoteSrc);
-    await prepareGaplessNextEntry(e2);
-    const start1 = createdSources[0].startedAt!;
-    expect(createdSources[1].startedAt).toBe(start1 + exactDur);
+    // Visibility switch to hidden switches interval cadence to 16ms
+    armNearEndMonitor({ remainingSec: 1.3, leadSec: 0.12, hidden: true, onCheck, now: t0 + 200 });
+    expect(setIntervalSpy).toHaveBeenCalledTimes(2);
+    expect(setIntervalSpy).toHaveBeenLastCalledWith(onCheck, GAPLESS_PRECISION_POLL_HIDDEN_MS);
 
-    // Promote Track 2, then schedule Track 3 -> zero cumulative drift
-    fakeNowSec = start1 + exactDur;
-    createdSources[0].onended?.();
-    setGaplessNextRemoteSrc(e3.remoteSrc);
-    await prepareGaplessNextEntry(e3);
-    expect(createdSources[2].startedAt).toBe(start1 + exactDur + exactDur);
-    expect(getGaplessSnapshot().lastTransitionGapMs).toBe(0);
+    // Ticks fire on the precision cadence until disarmed
+    vi.advanceTimersByTime(32);
+    expect(onCheck.mock.calls.length).toBeGreaterThanOrEqual(2);
+
+    disarmNearEndMonitor();
+    expect(isNearEndMonitoring()).toBe(false);
+    const countAfterDisarm = onCheck.mock.calls.length;
+    vi.advanceTimersByTime(500);
+    expect(onCheck.mock.calls.length).toBe(countAfterDisarm);
   });
 
-  test('Compensates Web Audio outputLatency/baseLatency and getOutputTimestamp on Track 1 (<audio>) -> Track 2 handoff', async () => {
-    initGapless({ onTrackPromoted: vi.fn(), onTrackEnded: vi.fn(), onError: vi.fn() });
+  test('Tracks pre-started handoff, promotion fallback deadline, completion telemetry, and cancellation', () => {
+    const src2 = 'https://music.example.invalid/track2.flac';
+    const onCheck = vi.fn();
+    armNearEndMonitor({ remainingSec: 0.5, leadSec: 0.065, hidden: false, onCheck });
+    expect(isNearEndMonitoring()).toBe(true);
 
-    // Case 1: baseLatency + outputLatency fallback (e.g. latencyHint: 'playback' = 80ms)
-    fakeBaseLatency = 0.05;
-    fakeOutputLatency = 0.03;
-    const entry2 = makeEntry('https://music.example.invalid/t2.flac', 4096, 5.0);
-    setGaplessNextRemoteSrc(entry2.remoteSrc);
-    await prepareGaplessNextEntry(entry2);
-    expect(getGaplessOutputLatencySec()).toBeCloseTo(0.08, 6);
+    // Marking pre-started disarms the 4ms monitor immediately
+    const startNow = Date.now();
+    markGaplessPrestarted({ remoteSrc: src2, remainingSec: 0.065, leadSec: 0.065, codec: 'flac', now: startNow });
+    expect(isNearEndMonitoring()).toBe(false);
+    expect(isGaplessPrestarted()).toBe(true);
+    expect(isGaplessPrestartedFor(src2)).toBe(true);
+    expect(getPrestartedInfo()?.leadMs).toBe(65);
 
-    // Track 1 (<audio>) has 200ms remaining at speakers -> render start must be ctx.currentTime + 120ms
-    expect(startDecodedNextHandoff(entry2.remoteSrc, 0.2)).toBe(true);
-    expect(createdSources[0].startedAt).toBeCloseTo(10.0 + 0.12, 6);
-    expect(getGaplessSnapshot().lastTransitionGapMs).toBe(0);
+    // Fallback deadline fires only after expectedEndWallMs + GAPLESS_PROMOTION_FALLBACK_GRACE_MS
+    expect(isPromotionFallbackDue(startNow + 65)).toBe(false);
+    expect(isPromotionFallbackDue(startNow + 65 + GAPLESS_PROMOTION_FALLBACK_GRACE_MS)).toBe(true);
 
-    // Case 2: getOutputTimestamp() available (measured latency = 95ms)
-    stopGapless();
-    fakeNowSec = 20.0;
-    const perfSpy = vi.spyOn(performance, 'now').mockReturnValue(5000);
-    fakeOutputTimestamp = { contextTime: 19.905, performanceTime: 5000 };
-    const entry3 = makeEntry('https://music.example.invalid/t3.flac', 4096, 6.0);
-    setGaplessNextRemoteSrc(entry3.remoteSrc);
-    await prepareGaplessNextEntry(entry3);
-    expect(getGaplessOutputLatencySec()).toBeCloseTo(0.095, 6);
+    const onFallback = vi.fn();
+    armPromotionFallback(65 + GAPLESS_PROMOTION_FALLBACK_GRACE_MS, onFallback);
 
-    // 220ms remaining at speakers -> render start = 19.905 + 0.220 = 20.125 (125ms render lead)
-    expect(startDecodedNextHandoff(entry3.remoteSrc, 0.22)).toBe(true);
-    expect(createdSources[1].startedAt).toBeCloseTo(20.125, 6);
-    expect(getGaplessSnapshot().lastTransitionGapMs).toBe(0);
-    perfSpy.mockRestore();
-  });
+    // Natural `ended` arrives 65ms later -> completes transition and cancels fallback timer
+    const delta = completeGaplessTransition(startNow + 65);
+    expect(delta).toBe(0);
+    expect(isGaplessPrestarted()).toBe(false);
+    vi.advanceTimersByTime(500);
+    expect(onFallback).not.toHaveBeenCalled();
 
-  test('Adopted imminent scheduledNext is not cancelled when store immediately queues Track N+2', async () => {
-    const onTrackPromoted = vi.fn();
-    initGapless({ onTrackPromoted, onTrackEnded: vi.fn(), onError: vi.fn() });
+    const snap = getGaplessSnapshot({ activeSrc: src2, standbyReadySrc: null, leadMs: 65 });
+    expect(snap.mode).toBe('dual-audio');
+    expect(snap.transitionsCount).toBe(1);
+    expect(snap.lastTransitionGapMs).toBe(0);
+    expect(snap.activeSrc).toBe(src2);
 
-    const e1 = makeEntry('https://music.example.invalid/t1.flac', 4096, 3.0);
-    const e2 = makeEntry('https://music.example.invalid/t2.flac', 4096, 4.0);
-    const e3 = makeEntry('https://music.example.invalid/t3.flac', 4096, 5.0);
-
-    await loadGaplessEntry(e1, { play: true });
-    setGaplessNextRemoteSrc(e2.remoteSrc);
-    await prepareGaplessNextEntry(e2);
-    const start1 = createdSources[0].startedAt!;
-    const scheduledT2 = createdSources[1];
-
-    // 80ms before boundary: store adopts Track 2 and immediately sets next track to Track 3
-    fakeNowSec = start1 + 2.92;
-    expect(adoptScheduledGaplessNext(e2.remoteSrc, 0)).toBe(true);
-    setGaplessNextRemoteSrc(e3.remoteSrc);
-
-    // Track 2's scheduled source MUST remain intact (not stopped/disconnected!)
-    expect(scheduledT2.stopped).toBe(false);
-    expect(scheduledT2.disconnected).toBe(false);
-
-    // Boundary arrives -> Track 2 promotes without double-calling onTrackPromoted
-    fakeNowSec = start1 + 3.0;
-    createdSources[0].onended?.();
-    expect(isGaplessAlreadyPlayingSrc(e2.remoteSrc)).toBe(true);
-    expect(onTrackPromoted).not.toHaveBeenCalled();
-
-    // Now Track 3 decodes and schedules seamlessly at Track 2's exact end
-    await prepareGaplessNextEntry(e3);
-    expect(hasScheduledNextFor(e3.remoteSrc)).toBe(true);
-    expect(createdSources[2].startedAt).toBeCloseTo(start1 + 7.0, 9);
-  });
-
-  test('Pause during pending resumeGapless aborts resume; loadGaplessEntry stops old track before async decode', async () => {
-    let resolveResume!: () => void;
-    let resolveDecode!: (buf: AudioBuffer) => void;
-    class ControlledAudioContext extends FakeAudioContext {
-      override resume = vi.fn(
-        () =>
-          new Promise<void>((resolve) => {
-            resolveResume = () => {
-              fakeState = 'running';
-              resolve();
-            };
-          })
-      );
-      override decodeAudioData = vi.fn((buf: ArrayBuffer) => {
-        const dur = new DataView(buf).getFloat32(0, true) || 3;
-        if (dur === 9) {
-          return new Promise<AudioBuffer>((resolve) => {
-            resolveDecode = resolve;
-          });
-        }
-        return Promise.resolve({
-          duration: dur,
-          length: Math.round(dur * 48000),
-          sampleRate: 48000,
-          numberOfChannels: 2,
-        } as AudioBuffer);
-      });
-    }
-    vi.stubGlobal('AudioContext', ControlledAudioContext);
-    resetGaplessForTest();
-    initGapless({ onTrackPromoted: vi.fn(), onTrackEnded: vi.fn(), onError: vi.fn() });
-
-    const e1 = makeEntry('https://music.example.invalid/t1.flac', 4096, 5.0);
-    const e2 = makeEntry('https://music.example.invalid/t2.flac', 4096, 9.0);
-    await loadGaplessEntry(e1, { play: true });
-    pauseGapless();
-    fakeState = 'suspended';
-
-    // Start resume, then pause again BEFORE AudioContext.resume() resolves
-    const resumePromise = resumeGapless();
-    pauseGapless();
-    resolveResume();
-    expect(await resumePromise).toBe(false);
-    expect(isGaplessPlaying()).toBe(false);
-
-    // Start playing e1 again, then skip to e2 (slow decode) -> e1 must stop immediately before decode resolves
-    fakeState = 'running';
-    await loadGaplessEntry(e1, { play: true });
-    const oldSource = createdSources.at(-1)!;
-    const loadE2 = loadGaplessEntry(e2, { play: true });
-    expect(oldSource.stopped).toBe(true);
-    expect(oldSource.disconnected).toBe(true);
-
-    // Finish decoding e2
-    await vi.waitFor(() => {
-      expect(typeof resolveDecode).toBe('function');
-    });
-    resolveDecode({ duration: 9, length: 9 * 48000, sampleRate: 48000, numberOfChannels: 2 } as AudioBuffer);
-    expect(await loadE2).toBe(true);
-    expect(isGaplessAlreadyPlayingSrc(e2.remoteSrc)).toBe(true);
-  });
-
-  test('Gracefully falls back to HTMLAudioElement for oversized blobs, decode errors, or disabled setting', async () => {
-    const onError = vi.fn();
-    initGapless({ onTrackPromoted: vi.fn(), onTrackEnded: vi.fn(), onError });
-
-    const hugeEntry = makeEntry('https://music.example.invalid/huge.flac', MAX_GAPLESS_BLOB_BYTES + 1, 300);
-    expect(canUseGaplessForEntry(hugeEntry)).toBe(false);
-    expect(await loadGaplessEntry(hugeEntry, { play: true })).toBe(false);
-
-    // Decode failure falls back cleanly
-    decodeShouldFail = true;
-    const normalEntry = makeEntry('https://music.example.invalid/corrupt.flac', 4096, 3.0);
-    expect(await loadGaplessEntry(normalEntry, { play: true })).toBe(false);
-    expect(onError).toHaveBeenCalledTimes(1);
-    expect(isGaplessActive()).toBe(false);
-
-    // Disabled setting refuses Web Audio and cancels scheduled next
-    decodeShouldFail = false;
+    // Disabling gapless cancels any in-progress prestart and fallback timer
+    markGaplessPrestarted({ remoteSrc: src2, remainingSec: 0.1, leadSec: 0.065 });
+    armPromotionFallback(200, onFallback);
     setGaplessEnabled(false);
-    expect(canUseGaplessForEntry(normalEntry)).toBe(false);
-  });
+    expect(isGaplessEnabled()).toBe(false);
+    expect(isGaplessPrestarted()).toBe(false);
+    vi.advanceTimersByTime(500);
+    expect(onFallback).not.toHaveBeenCalled();
 
-  test('Creates AudioContext with latencyHint="playback" and exposes scheduled/in-flight guards', async () => {
-    initGapless({ onTrackPromoted: vi.fn(), onTrackEnded: vi.fn(), onError: vi.fn() });
-
-    const entry1 = makeEntry('https://music.example.invalid/t1.flac', 4096, 4.0);
-    const entry2 = makeEntry('https://music.example.invalid/t2.flac', 4096, 5.0);
-
-    await loadGaplessEntry(entry1, { play: true });
-    expect(createdCtxOptions[0]).toEqual({ latencyHint: 'playback' });
-
-    setGaplessNextRemoteSrc(entry2.remoteSrc);
-    expect(hasScheduledNextFor(entry2.remoteSrc)).toBe(false);
-    expect(isGaplessDecodeInFlightFor(entry2.remoteSrc)).toBe(false);
-
-    const decodePromise = prepareGaplessNextEntry(entry2);
-    expect(isGaplessDecodeInFlightFor(entry2.remoteSrc)).toBe(true);
-    await decodePromise;
-
-    expect(isGaplessDecodeInFlightFor(entry2.remoteSrc)).toBe(false);
-    expect(hasScheduledNextFor(entry2.remoteSrc)).toBe(true);
-  });
-
-  test('Falls back cleanly to default AudioContext constructor if options object throws', async () => {
-    let calls = 0;
-    class StrictAudioContext extends FakeAudioContext {
-      constructor(options?: AudioContextOptions) {
-        calls += 1;
-        if (options !== undefined) {
-          throw new TypeError('options unsupported');
-        }
-        super(options);
-      }
-    }
-    vi.stubGlobal('AudioContext', StrictAudioContext);
-    resetGaplessForTest();
-    initGapless({ onTrackPromoted: vi.fn(), onTrackEnded: vi.fn(), onError: vi.fn() });
-
-    const entry = makeEntry('https://music.example.invalid/t1.flac', 4096, 3.0);
-    expect(await loadGaplessEntry(entry, { play: true })).toBe(true);
-    expect(calls).toBe(2);
+    // Re-enabling and cancelling explicitly clears state cleanly
+    setGaplessEnabled(true);
+    markGaplessPrestarted({ remoteSrc: src2, remainingSec: 0.1, leadSec: 0.065 });
+    cancelGaplessHandoff('seek');
+    expect(isGaplessPrestarted()).toBe(false);
   });
 });

@@ -62,8 +62,9 @@ export class MockHTMLAudioElement {
   }
 
   load() {
-    // Real browsers reset currentTime to 0 and pause on load()
+    // Real browsers reset currentTime to 0, ended to false, and pause on load()
     this.currentTime = 0;
+    this.ended = false;
     this.paused = true;
     // Simulate loading sequence
     setTimeout(() => {

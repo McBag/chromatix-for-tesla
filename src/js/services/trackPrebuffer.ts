@@ -625,8 +625,10 @@ export const setPrebufferYielded = (
   if (yieldedForActiveStream === next) return;
   const now = opts?.now ?? Date.now();
   // Yielding TO the active stream is always immediate: background pre-buffering must never keep
-  // competing for bandwidth during the hold window. Only releasing the yield is held back.
-  const bypassHold = Boolean(opts?.immediate) || next || (!next && reason === 'pause');
+  // competing for bandwidth during the hold window. Only releasing the yield is held back,
+  // except on pause or once the explicit post-switch quiet settle timer completes.
+  const bypassHold =
+    Boolean(opts?.immediate) || next || (!next && (reason === 'pause' || reason === 'post-switch-settle'));
   const elapsed = lastYieldChangeAt > 0 ? now - lastYieldChangeAt : Infinity;
   if (!bypassHold && elapsed < PREBUFFER_YIELD_MIN_HOLD_MS) {
     if (!next && pendingYieldReleaseTimer == null && typeof window !== 'undefined') {

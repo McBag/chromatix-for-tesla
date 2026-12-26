@@ -337,6 +337,16 @@ describe('Testing "trackPrebuffer" single-track FLAC pre-buffer manager', () => 
     expect(hasPrebufferedTrack('https://music.example.invalid/t3.flac')).toBe(false);
   });
 
+  test('Releases yield immediately when the explicit post-switch-settle window finishes', () => {
+    const baseNow = Date.now();
+    setPrebufferYielded(true, 'load-track', { now: baseNow });
+    expect(isPrebufferYielded()).toBe(true);
+
+    // 3s post-switch settle completes inside the 4s general hold window -> releases immediately
+    setPrebufferYielded(false, 'post-switch-settle', { now: baseNow + 3_000 });
+    expect(isPrebufferYielded()).toBe(false);
+  });
+
   test('Keeps the fixed depth of 1 upcoming track', () => {
     expect(DEFAULT_PREBUFFER_TRACKS).toBe(1);
     expect(getPrebufferStats().maxUpcomingTracks).toBe(1);

@@ -143,7 +143,7 @@ const PrebufferAndGaplessSettings = () => {
       key: 'optionGaplessPlayback',
       label: 'Gapless playback',
       description:
-        'Automatically pre-buffers 1 upcoming track once the current track is buffered and uses sample-accurate Web Audio scheduling (ideal for live and concept albums in FLAC), automatically falling back to standard audio playback for very long files or transcoded streams.',
+        'Automatically pre-buffers 1 upcoming track once the current track is buffered and uses a unified dual-player gapless handoff with codec-aware timing (ideal for live and concept albums in FLAC) without full-file PCM decode spikes.',
       state: optionGaplessPlayback,
       onChange: (value) => {
         dispatch.sessionModel.setSessionState({ optionGaplessPlayback: Boolean(value) });
