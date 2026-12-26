@@ -62,6 +62,8 @@ export interface PrebufferStats {
 export interface QueueWindowParams {
   currentSrc: string | null;
   upcomingSrcs: string[];
+  /** Keep stale outside-window blobs until post-switch settle completes (while within byte budget). */
+  deferEvict?: boolean;
   onTrackBuffered?: (remoteSrc: string, entry: PrebufferEntry) => void;
   onTrackFailed?: (remoteSrc: string) => void;
 }
@@ -455,6 +457,9 @@ const pumpPrefetchQueue = async (): Promise<void> => {
 
         if (typeof navigator !== 'undefined' && navigator.onLine === false) break;
 
+        // Free any stale entries whose eviction was deferred before downloading Track +1.
+        evictOutsideWindow('prefetch-cleanup');
+
         // Track +2 / +3 stop immediately if budget is already full.
         if (slotIndex > 0 && getTotalBytes() >= budget) {
           dlog(
@@ -534,6 +539,7 @@ export const configurePrebuffer = (opts: { maxUpcomingTracks?: number; budgetByt
     evictOutsideWindow('config-shrink');
   }
   if (getTotalBytes() > budget) {
+    evictOutsideWindow('config-budget');
     evictLowerPriorityForSlot(0, 0);
   }
   if (!shrank && upcomingQueue.length > 0) {
@@ -541,21 +547,31 @@ export const configurePrebuffer = (opts: { maxUpcomingTracks?: number; budgetByt
   }
 };
 
-/** Pin the currently playing track so its local blob URL stays valid until track change/stop. */
-export const pinCurrentTrack = (src: string | null): void => {
+/** Flush any cached blobs outside the active pinned + upcoming window (e.g. after post-switch settle). */
+export const flushDeferredEviction = (reason: string = 'post-switch-settle'): number => evictOutsideWindow(reason);
+
+/**
+ * Pin the currently playing track so its local blob URL stays valid until track change/stop.
+ * When `deferEvict` is true and total cached bytes remain within the budget, stale blobs are
+ * kept untouched until `flushDeferredEviction()` runs after the post-switch settle window.
+ */
+export const pinCurrentTrack = (src: string | null, opts?: { deferEvict?: boolean }): void => {
   const canonical = getCanonicalSrc(src);
-  if (pinnedRemoteSrc === canonical) return;
   pinnedRemoteSrc = canonical;
+  if (opts?.deferEvict && getTotalBytes() <= activeBudgetBytes()) {
+    return;
+  }
   evictOutsideWindow('pin-change');
 };
 
 /**
  * Update the active pre-buffer queue window (`currentSrc` + next 1 upcoming track).
- * Immediately aborts obsolete fetches, revokes stale blobs, and downloads Track +1.
+ * Aborts obsolete fetches, revokes stale blobs (unless deferred within budget), and downloads Track +1.
  */
 export const setQueueWindow = ({
   currentSrc,
   upcomingSrcs,
+  deferEvict,
   onTrackBuffered,
   onTrackFailed,
 }: QueueWindowParams): void => {
@@ -599,7 +615,10 @@ export const setQueueWindow = ({
         inFlight.generation = windowGeneration;
       }
     }
+  }
 
+  const shouldDeferEvict = Boolean(deferEvict) && getTotalBytes() <= activeBudgetBytes();
+  if (!shouldDeferEvict) {
     evictOutsideWindow('queue-change');
   }
 

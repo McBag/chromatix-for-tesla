@@ -13,11 +13,15 @@
 //        immediately for short tracks (<= 15s), keeping standby idle mid-song.
 //     2) High-precision near-end monitoring (4ms visible / 16ms hidden +
 //        exact backup timeout) ONLY during the final 2.0s of a track.
-// - Codec-aware pipeline-warmup lead (65ms lossless / 116ms lossy visible;
-//   120ms / 165ms hidden): starts standby right before EOF while letting the
-//   finishing track play all the way to its natural `ended` event (0 samples
-//   chopped off), then promotes standby seamlessly on `ended` (with an
-//   EOF-fallback safety deadline for heavily throttled hidden tabs).
+// - Codec- and source-aware pipeline-warmup lead:
+//     * Local pre-buffered RAM Blob: 15ms lossless / 45ms lossy visible;
+//       40ms / 80ms hidden (primed local Blob starts in ~0-1ms on Tesla).
+//     * Remote stream fallback: 65ms lossless / 116ms lossy visible;
+//       120ms / 165ms hidden.
+//   Starts standby right before EOF while letting the finishing track play
+//   all the way to its natural `ended` event (0 samples chopped off), then
+//   promotes standby seamlessly on `ended` (with an EOF-fallback safety
+//   deadline for heavily throttled hidden tabs).
 
 import { dlog } from 'js/debug/audioDebug';
 import { getCanonicalSrc } from './trackPrebuffer';
@@ -26,13 +30,22 @@ import { getCanonicalSrc } from './trackPrebuffer';
 // CONSTANTS & TYPES
 // ======================================================================
 
-/** Pipeline startup lead for lossless formats (FLAC/WAV/ALAC) on visible tabs (seconds). */
+/** Pipeline startup lead for pre-buffered local Blob lossless formats (FLAC/WAV/ALAC/PCM) on visible tabs (seconds). */
+export const GAPLESS_LEAD_LOCAL_LOSSLESS_VISIBLE_SEC = 0.015;
+/** Pipeline startup + trailing-padding lead for pre-buffered local Blob lossy formats (MP3/AAC/OGG/Opus) on visible tabs (seconds). */
+export const GAPLESS_LEAD_LOCAL_LOSSY_VISIBLE_SEC = 0.045;
+/** Pipeline startup lead for pre-buffered local Blob lossless formats on minimized/hidden tabs (seconds). */
+export const GAPLESS_LEAD_LOCAL_LOSSLESS_HIDDEN_SEC = 0.04;
+/** Pipeline startup + trailing-padding lead for pre-buffered local Blob lossy formats on minimized/hidden tabs (seconds). */
+export const GAPLESS_LEAD_LOCAL_LOSSY_HIDDEN_SEC = 0.08;
+
+/** Pipeline startup lead for remote-stream lossless formats (FLAC/WAV/ALAC) on visible tabs (seconds). */
 export const GAPLESS_LEAD_LOSSLESS_VISIBLE_SEC = 0.065;
-/** Pipeline startup + trailing-padding lead for lossy formats (MP3/AAC/OGG) on visible tabs (seconds). */
+/** Pipeline startup + trailing-padding lead for remote-stream lossy formats (MP3/AAC/OGG) on visible tabs (seconds). */
 export const GAPLESS_LEAD_LOSSY_VISIBLE_SEC = 0.116;
-/** Pipeline startup lead for lossless formats on minimized/hidden tabs (seconds). */
+/** Pipeline startup lead for remote-stream lossless formats on minimized/hidden tabs (seconds). */
 export const GAPLESS_LEAD_LOSSLESS_HIDDEN_SEC = 0.12;
-/** Pipeline startup + trailing-padding lead for lossy formats on minimized/hidden tabs (seconds). */
+/** Pipeline startup + trailing-padding lead for remote-stream lossy formats on minimized/hidden tabs (seconds). */
 export const GAPLESS_LEAD_LOSSY_HIDDEN_SEC = 0.165;
 
 /** Prime standby <audio> from a local pre-buffered Blob inside this remaining-time window (seconds). */
@@ -86,6 +99,7 @@ export interface PrestartedHandoff {
   leadMs: number;
   remainingAtStartMs: number;
   codec: string | null;
+  isLocalBlob: boolean;
 }
 
 export interface GaplessStateSnapshot {
@@ -186,12 +200,20 @@ export const isLosslessFormat = ({ codec, contentType, src }: FormatHints): bool
 };
 
 /**
- * Return the codec- and visibility-aware pre-start lead time in seconds.
- * Lossless formats need only Chromium's `<audio>.play()` pipeline startup lead,
- * while lossy formats add compensation for typical trailing frame padding.
+ * Return the codec-, source- and visibility-aware pre-start lead time in seconds.
+ * Pre-buffered local RAM Blobs (`isLocalBlob: true`) start nearly instantaneously
+ * (~0-1ms on Tesla Chromium) so they use tight leads to avoid overlap, while
+ * unbuffered remote streams (`isLocalBlob: false`) keep wider pipeline-warmup leads.
+ * Lossy formats add compensation for typical trailing frame padding.
  */
-export const getGaplessLeadSec = (opts: FormatHints & { hidden?: boolean }): number => {
+export const getGaplessLeadSec = (opts: FormatHints & { hidden?: boolean; isLocalBlob?: boolean }): number => {
   const lossless = isLosslessFormat(opts);
+  if (opts.isLocalBlob) {
+    if (opts.hidden) {
+      return lossless ? GAPLESS_LEAD_LOCAL_LOSSLESS_HIDDEN_SEC : GAPLESS_LEAD_LOCAL_LOSSY_HIDDEN_SEC;
+    }
+    return lossless ? GAPLESS_LEAD_LOCAL_LOSSLESS_VISIBLE_SEC : GAPLESS_LEAD_LOCAL_LOSSY_VISIBLE_SEC;
+  }
   if (opts.hidden) {
     return lossless ? GAPLESS_LEAD_LOSSLESS_HIDDEN_SEC : GAPLESS_LEAD_LOSSY_HIDDEN_SEC;
   }
@@ -339,12 +361,14 @@ export const markGaplessPrestarted = ({
   remainingSec,
   leadSec,
   codec = null,
+  isLocalBlob = false,
   now = Date.now(),
 }: {
   remoteSrc: string;
   remainingSec: number;
   leadSec: number;
   codec?: string | null;
+  isLocalBlob?: boolean;
   now?: number;
 }): void => {
   disarmNearEndMonitor();
@@ -359,6 +383,7 @@ export const markGaplessPrestarted = ({
     leadMs,
     remainingAtStartMs: Math.round(clampedRemMs * 10) / 10,
     codec,
+    isLocalBlob: Boolean(isLocalBlob),
   };
 };
 

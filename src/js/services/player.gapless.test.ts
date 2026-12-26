@@ -6,6 +6,10 @@ import {
   cancelGaplessHandoff,
   completeGaplessTransition,
   disarmNearEndMonitor,
+  GAPLESS_LEAD_LOCAL_LOSSLESS_HIDDEN_SEC,
+  GAPLESS_LEAD_LOCAL_LOSSLESS_VISIBLE_SEC,
+  GAPLESS_LEAD_LOCAL_LOSSY_HIDDEN_SEC,
+  GAPLESS_LEAD_LOCAL_LOSSY_VISIBLE_SEC,
   GAPLESS_LEAD_LOSSLESS_HIDDEN_SEC,
   GAPLESS_LEAD_LOSSLESS_VISIBLE_SEC,
   GAPLESS_LEAD_LOSSY_HIDDEN_SEC,
@@ -70,12 +74,59 @@ describe('Testing "player.gapless" Dual-Audio gapless timing controller', () => 
     expect(isLosslessFormat({ src: 'https://music.example.invalid/stream/unknown' })).toBe(false);
   });
 
-  test('Computes codec- and visibility-aware pre-start lead times', () => {
+  test('Computes codec-, source- and visibility-aware pre-start lead times (local Blob vs remote fallback)', () => {
+    // Pre-buffered local RAM Blob (`local=1`): tight leads because primed <audio> starts in ~0-1ms
+    expect(GAPLESS_LEAD_LOCAL_LOSSLESS_VISIBLE_SEC).toBe(0.015);
+    expect(GAPLESS_LEAD_LOCAL_LOSSLESS_HIDDEN_SEC).toBe(0.04);
+    expect(GAPLESS_LEAD_LOCAL_LOSSY_VISIBLE_SEC).toBe(0.045);
+    expect(GAPLESS_LEAD_LOCAL_LOSSY_HIDDEN_SEC).toBe(0.08);
+    expect(getGaplessLeadSec({ codec: 'flac', hidden: false, isLocalBlob: true })).toBe(
+      GAPLESS_LEAD_LOCAL_LOSSLESS_VISIBLE_SEC
+    );
+    expect(getGaplessLeadSec({ codec: 'wav', hidden: false, isLocalBlob: true })).toBe(
+      GAPLESS_LEAD_LOCAL_LOSSLESS_VISIBLE_SEC
+    );
+    expect(getGaplessLeadSec({ codec: 'alac', hidden: true, isLocalBlob: true })).toBe(
+      GAPLESS_LEAD_LOCAL_LOSSLESS_HIDDEN_SEC
+    );
+    expect(getGaplessLeadSec({ codec: 'pcm_s16le', hidden: true, isLocalBlob: true })).toBe(
+      GAPLESS_LEAD_LOCAL_LOSSLESS_HIDDEN_SEC
+    );
+    expect(getGaplessLeadSec({ codec: 'mp3', hidden: false, isLocalBlob: true })).toBe(
+      GAPLESS_LEAD_LOCAL_LOSSY_VISIBLE_SEC
+    );
+    expect(getGaplessLeadSec({ codec: 'opus', hidden: false, isLocalBlob: true })).toBe(
+      GAPLESS_LEAD_LOCAL_LOSSY_VISIBLE_SEC
+    );
+    expect(getGaplessLeadSec({ codec: 'aac', hidden: true, isLocalBlob: true })).toBe(
+      GAPLESS_LEAD_LOCAL_LOSSY_HIDDEN_SEC
+    );
+    expect(getGaplessLeadSec({ codec: 'ogg', hidden: true, isLocalBlob: true })).toBe(
+      GAPLESS_LEAD_LOCAL_LOSSY_HIDDEN_SEC
+    );
+
+    // Remote-stream fallback (`local=0` or omitted): wider leads remain unchanged
+    expect(GAPLESS_LEAD_LOSSLESS_VISIBLE_SEC).toBe(0.065);
+    expect(GAPLESS_LEAD_LOSSLESS_HIDDEN_SEC).toBe(0.12);
+    expect(GAPLESS_LEAD_LOSSY_VISIBLE_SEC).toBe(0.116);
+    expect(GAPLESS_LEAD_LOSSY_HIDDEN_SEC).toBe(0.165);
+    expect(getGaplessLeadSec({ codec: 'flac', hidden: false, isLocalBlob: false })).toBe(
+      GAPLESS_LEAD_LOSSLESS_VISIBLE_SEC
+    );
     expect(getGaplessLeadSec({ codec: 'flac', hidden: false })).toBe(GAPLESS_LEAD_LOSSLESS_VISIBLE_SEC);
-    expect(getGaplessLeadSec({ codec: 'mp3', hidden: false })).toBe(GAPLESS_LEAD_LOSSY_VISIBLE_SEC);
-    expect(getGaplessLeadSec({ codec: 'flac', hidden: true })).toBe(GAPLESS_LEAD_LOSSLESS_HIDDEN_SEC);
-    expect(getGaplessLeadSec({ codec: 'aac', hidden: true })).toBe(GAPLESS_LEAD_LOSSY_HIDDEN_SEC);
-    // Hidden lead provides extra wake margin compared to visible without chopping multi-second windows
+    expect(getGaplessLeadSec({ codec: 'mp3', hidden: false, isLocalBlob: false })).toBe(GAPLESS_LEAD_LOSSY_VISIBLE_SEC);
+    expect(getGaplessLeadSec({ codec: 'flac', hidden: true, isLocalBlob: false })).toBe(
+      GAPLESS_LEAD_LOSSLESS_HIDDEN_SEC
+    );
+    expect(getGaplessLeadSec({ codec: 'aac', hidden: true, isLocalBlob: false })).toBe(GAPLESS_LEAD_LOSSY_HIDDEN_SEC);
+
+    // Local Blob leads are strictly tighter than remote fallback leads, and hidden > visible
+    expect(GAPLESS_LEAD_LOCAL_LOSSLESS_VISIBLE_SEC).toBeLessThan(GAPLESS_LEAD_LOSSLESS_VISIBLE_SEC);
+    expect(GAPLESS_LEAD_LOCAL_LOSSY_VISIBLE_SEC).toBeLessThan(GAPLESS_LEAD_LOSSY_VISIBLE_SEC);
+    expect(GAPLESS_LEAD_LOCAL_LOSSLESS_HIDDEN_SEC).toBeLessThan(GAPLESS_LEAD_LOSSLESS_HIDDEN_SEC);
+    expect(GAPLESS_LEAD_LOCAL_LOSSY_HIDDEN_SEC).toBeLessThan(GAPLESS_LEAD_LOSSY_HIDDEN_SEC);
+    expect(GAPLESS_LEAD_LOCAL_LOSSLESS_HIDDEN_SEC).toBeGreaterThan(GAPLESS_LEAD_LOCAL_LOSSLESS_VISIBLE_SEC);
+    expect(GAPLESS_LEAD_LOCAL_LOSSY_HIDDEN_SEC).toBeGreaterThan(GAPLESS_LEAD_LOCAL_LOSSY_VISIBLE_SEC);
     expect(GAPLESS_LEAD_LOSSLESS_HIDDEN_SEC).toBeGreaterThan(GAPLESS_LEAD_LOSSLESS_VISIBLE_SEC);
     expect(GAPLESS_LEAD_LOSSY_HIDDEN_SEC).toBeGreaterThan(GAPLESS_LEAD_LOSSY_VISIBLE_SEC);
     expect(GAPLESS_LEAD_LOSSY_HIDDEN_SEC).toBeLessThan(0.25);
@@ -148,31 +199,40 @@ describe('Testing "player.gapless" Dual-Audio gapless timing controller', () => 
 
     // Marking pre-started disarms the 4ms monitor immediately
     const startNow = Date.now();
-    markGaplessPrestarted({ remoteSrc: src2, remainingSec: 0.065, leadSec: 0.065, codec: 'flac', now: startNow });
+    markGaplessPrestarted({
+      remoteSrc: src2,
+      remainingSec: 0.015,
+      leadSec: 0.015,
+      codec: 'flac',
+      isLocalBlob: true,
+      now: startNow,
+    });
     expect(isNearEndMonitoring()).toBe(false);
     expect(isGaplessPrestarted()).toBe(true);
     expect(isGaplessPrestartedFor(src2)).toBe(true);
-    expect(getPrestartedInfo()?.leadMs).toBe(65);
+    expect(getPrestartedInfo()?.leadMs).toBe(15);
+    expect(getPrestartedInfo()?.isLocalBlob).toBe(true);
 
     // Fallback deadline fires only after expectedEndWallMs + GAPLESS_PROMOTION_FALLBACK_GRACE_MS
-    expect(isPromotionFallbackDue(startNow + 65)).toBe(false);
-    expect(isPromotionFallbackDue(startNow + 65 + GAPLESS_PROMOTION_FALLBACK_GRACE_MS)).toBe(true);
+    expect(isPromotionFallbackDue(startNow + 15)).toBe(false);
+    expect(isPromotionFallbackDue(startNow + 15 + GAPLESS_PROMOTION_FALLBACK_GRACE_MS)).toBe(true);
 
     const onFallback = vi.fn();
-    armPromotionFallback(65 + GAPLESS_PROMOTION_FALLBACK_GRACE_MS, onFallback);
+    armPromotionFallback(15 + GAPLESS_PROMOTION_FALLBACK_GRACE_MS, onFallback);
 
-    // Natural `ended` arrives 65ms later -> completes transition and cancels fallback timer
-    const delta = completeGaplessTransition(startNow + 65);
+    // Natural `ended` arrives 15ms later -> completes transition and cancels fallback timer
+    const delta = completeGaplessTransition(startNow + 15);
     expect(delta).toBe(0);
     expect(isGaplessPrestarted()).toBe(false);
     vi.advanceTimersByTime(500);
     expect(onFallback).not.toHaveBeenCalled();
 
-    const snap = getGaplessSnapshot({ activeSrc: src2, standbyReadySrc: null, leadMs: 65 });
+    const snap = getGaplessSnapshot({ activeSrc: src2, standbyReadySrc: null, leadMs: 15 });
     expect(snap.mode).toBe('dual-audio');
     expect(snap.transitionsCount).toBe(1);
     expect(snap.lastTransitionGapMs).toBe(0);
     expect(snap.activeSrc).toBe(src2);
+    expect(snap.leadMs).toBe(15);
 
     // Disabling gapless cancels any in-progress prestart and fallback timer
     markGaplessPrestarted({ remoteSrc: src2, remainingSec: 0.1, leadSec: 0.065 });

@@ -68,6 +68,7 @@ import {
 } from './player.gapless';
 import {
   clearPrebuffer,
+  flushDeferredEviction,
   getCanonicalSrc,
   getPlayableSrc,
   getPrebufferEntry,
@@ -185,6 +186,8 @@ let pendingPlayReadyToken: number | null = null;
 let pendingPlayReadyElement: HTMLAudioElement | null = null;
 let trackEndPollMsCurrent = trackEndPollMs;
 
+const isPostSwitchSettleActive = (): boolean => postSwitchSettleUntilMs > 0 && Date.now() < postSwitchSettleUntilMs;
+
 const clearPostSwitchSettle = (): void => {
   if (postSwitchSettleTimerId != null && typeof window !== 'undefined') {
     window.clearTimeout(postSwitchSettleTimerId);
@@ -196,14 +199,14 @@ const clearPostSwitchSettle = (): void => {
 const armPostSwitchSettle = (durationSec: number, play: boolean): void => {
   clearPostSwitchSettle();
   if (!play || pausedByUser || isShortTrackDuration(durationSec)) return;
+  if (typeof window === 'undefined') return;
   postSwitchSettleUntilMs = Date.now() + PREBUFFER_POST_SWITCH_DELAY_MS;
-  if (typeof window !== 'undefined') {
-    postSwitchSettleTimerId = window.setTimeout(() => {
-      postSwitchSettleTimerId = null;
-      postSwitchSettleUntilMs = 0;
-      syncPrebufferPriority('post-switch-settle');
-    }, PREBUFFER_POST_SWITCH_DELAY_MS);
-  }
+  postSwitchSettleTimerId = window.setTimeout(() => {
+    postSwitchSettleTimerId = null;
+    postSwitchSettleUntilMs = 0;
+    flushDeferredEviction('post-switch-settle');
+    syncPrebufferPriority('post-switch-settle');
+  }, PREBUFFER_POST_SWITCH_DELAY_MS);
 };
 
 const clearPendingPlayReady = (): void => {
@@ -541,6 +544,10 @@ const isActiveTrackBufferedToEnd = (): boolean => {
 };
 
 export const syncPrebufferPriority = (reason: string): void => {
+  if (postSwitchSettleUntilMs > 0 && Date.now() >= postSwitchSettleUntilMs) {
+    clearPostSwitchSettle();
+    flushDeferredEviction('post-switch-settle');
+  }
   const yieldNow = shouldYieldPrebufferForActiveStream();
   const recentStall = lastActiveStallAt > 0 && Date.now() - lastActiveStallAt < 4000;
   const releaseImmediate =
@@ -887,7 +894,7 @@ const ensureStandbyElement = (): HTMLAudioElement | null => {
   return standbyElement;
 };
 
-const swapToStandby = (opts?: { pausePrev?: boolean }): boolean => {
+const swapToStandby = (opts?: { pausePrev?: boolean; deferEvict?: boolean }): boolean => {
   if (!standbyElement) return false;
   const prev = playerElement;
   playerElement = standbyElement;
@@ -896,7 +903,7 @@ const swapToStandby = (opts?: { pausePrev?: boolean }): boolean => {
   standbyPrimedSrc = null;
   activeRemoteBuffering = false;
   activeRemoteSrc = getCanonicalSrc(playerElement?.src);
-  pinCurrentTrack(activeRemoteSrc);
+  pinCurrentTrack(activeRemoteSrc, { deferEvict: opts?.deferEvict ?? isPostSwitchSettleActive() });
   const livePos = playerElement && Number.isFinite(playerElement.currentTime) ? playerElement.currentTime : 0;
   lastKnownCurrentTime = livePos;
   lastGoodPositionSec = livePos;
@@ -1008,7 +1015,15 @@ const cancelActivePrestart = (reason: string): void => {
   }
 };
 
-const computeCurrentGaplessLeadSec = (hidden: boolean): number => {
+const isStandbyLocalBlob = (): boolean => {
+  if (!nextTrackSrc) return false;
+  if (standbyElement?.src && sameSrc(standbyElement.src, nextTrackSrc)) {
+    return isPrebufferedBlobUrl(standbyElement.src);
+  }
+  return hasPrebufferedTrack(nextTrackSrc);
+};
+
+const computeCurrentGaplessLeadSec = (hidden: boolean, isLocalBlob: boolean = isStandbyLocalBlob()): number => {
   const refSrc = activeRemoteSrc ?? playerElement?.src ?? null;
   const entry = getPrebufferEntry(refSrc);
   return getGaplessLeadSec({
@@ -1016,6 +1031,7 @@ const computeCurrentGaplessLeadSec = (hidden: boolean): number => {
     contentType: entry?.contentType ?? null,
     src: refSrc,
     hidden,
+    isLocalBlob,
   });
 };
 
@@ -1055,9 +1071,17 @@ const maybePrimeStandbyElement = (opts?: { force?: boolean }): boolean => {
 
   if (!primeNow) return false;
 
+  const alreadyLoadedLocalBlob =
+    isLocalBlob &&
+    !standby.error &&
+    !standby.ended &&
+    standby.readyState >= HAVE_FUTURE_DATA &&
+    standby.currentTime === 0;
+
   const needsPrime =
     standbyPrimedSrc !== playableNextSrc ||
     standby.preload === 'none' ||
+    Boolean(standby.error) ||
     standby.ended ||
     (standby.paused && standby.currentTime > 0.25);
 
@@ -1065,7 +1089,14 @@ const maybePrimeStandbyElement = (opts?: { force?: boolean }): boolean => {
     standby.loop = false;
     standby.volume = playerElement?.volume ?? standby.volume;
     standby.preload = 'auto';
-    if (standby.ended || standby.readyState < HAVE_FUTURE_DATA || standbyPrimedSrc !== playableNextSrc) {
+    if (alreadyLoadedLocalBlob) {
+      // Standby already decoded/buffered this exact local RAM Blob at t=0 (rs>=3); skip redundant load().
+    } else if (
+      standby.error ||
+      standby.ended ||
+      standby.readyState < HAVE_FUTURE_DATA ||
+      standbyPrimedSrc !== playableNextSrc
+    ) {
       standby.load();
     } else if (standby.paused && standby.currentTime > 0.25) {
       try {
@@ -1076,7 +1107,7 @@ const maybePrimeStandbyElement = (opts?: { force?: boolean }): boolean => {
     }
     standbyPrimedSrc = playableNextSrc;
     dlog(
-      `GAPLESS standby-primed local=${isLocalBlob ? 1 : 0} rem=${Number.isFinite(remainingSec) ? remainingSec.toFixed(1) : '?'}s`
+      `GAPLESS standby-primed local=${isLocalBlob ? 1 : 0} rem=${Number.isFinite(remainingSec) ? remainingSec.toFixed(1) : '?'}s${alreadyLoadedLocalBlob ? ' reused=1' : ''}`
     );
   }
   return true;
@@ -1095,13 +1126,16 @@ const promotePrestartedStandby = (
   const deltaMs = completeGaplessTransition();
   const promotedCodec = nextTrackCodec;
   const promotedDurationSec = nextTrackDurationSec;
+  const promotedExpectedDurationSec = resolveTrustedDurationSec(standbyElement.duration || 0, promotedDurationSec);
+  const deferEvict = !isShortTrackDuration(promotedExpectedDurationSec);
 
   // On natural `ended`, `prev` is already stopped — never call pause()/load() at the seam.
-  if (!swapToStandby({ pausePrev: trigger !== 'ended' }) || !playerElement) return false;
+  // Defer previous-blob eviction until post-switch settle completes (while within budget).
+  if (!swapToStandby({ pausePrev: trigger !== 'ended', deferEvict }) || !playerElement) return false;
 
   activeRemoteSrc = getCanonicalSrc(targetSrc);
   activeTrackCodec = promotedCodec;
-  expectedDurationSec = resolveTrustedDurationSec(playerElement.duration || 0, promotedDurationSec);
+  expectedDurationSec = promotedExpectedDurationSec;
   if (nextTrackSrc && sameSrc(nextTrackSrc, targetSrc)) {
     nextTrackSrc = null;
   }
@@ -1139,7 +1173,12 @@ const promotePrestartedStandby = (
   return true;
 };
 
-const triggerGaplessPrestart = (remainingSec: number, leadSec: number, isHidden: boolean): boolean => {
+const triggerGaplessPrestart = (
+  remainingSec: number,
+  leadSec: number,
+  isHidden: boolean,
+  isLocalBlob: boolean
+): boolean => {
   if (pausedByUser || !standbyElement || !nextTrackSrc || isGaplessPrestarted()) return false;
 
   const generation = gaplessGeneration;
@@ -1162,12 +1201,13 @@ const triggerGaplessPrestart = (remainingSec: number, leadSec: number, isHidden:
     remainingSec,
     leadSec,
     codec: activeTrackCodec,
+    isLocalBlob,
   });
   setMediaSessionPlaying();
   ensureAudioKeepAlive();
 
   dlog(
-    `GAPLESS prestart lead=${Math.round(leadSec * 1000)}ms rem=${Math.round(Math.max(0, remainingSec) * 1000)}ms codec=${activeTrackCodec ?? 'auto'} hidden=${isHidden ? 1 : 0}`
+    `GAPLESS prestart lead=${Math.round(leadSec * 1000)}ms rem=${Math.round(Math.max(0, remainingSec) * 1000)}ms codec=${activeTrackCodec ?? 'auto'} local=${isLocalBlob ? 1 : 0} hidden=${isHidden ? 1 : 0}`
   );
 
   const onPlayResolved = () => {
@@ -1239,12 +1279,13 @@ const checkNearEndAndPrestart = (): void => {
   }
 
   const isHidden = typeof document !== 'undefined' && document.hidden;
-  const leadSec = computeCurrentGaplessLeadSec(isHidden);
+  const isLocalBlob = isStandbyLocalBlob();
+  const leadSec = computeCurrentGaplessLeadSec(isHidden, isLocalBlob);
 
   if (isReadyToPrestart(remainingSec, leadSec)) {
     const hasPlayed = currentSec > 0.2 || playerElement.ended;
     if (hasPlayed && (!playerElement.paused || remainingSec <= 0 || playerElement.ended)) {
-      triggerGaplessPrestart(remainingSec, leadSec, isHidden);
+      triggerGaplessPrestart(remainingSec, leadSec, isHidden, isLocalBlob);
     }
     return;
   }
@@ -1327,6 +1368,7 @@ export const setUpcomingTracks = (
   setQueueWindow({
     currentSrc: currentSrc ?? activeRemoteSrc,
     upcomingSrcs,
+    deferEvict: isPostSwitchSettleActive(),
     onTrackBuffered: (remoteSrc, _entry) => {
       // Once Track +1 finishes downloading, attach its local Blob to standby (deferred mid-song,
       // primed automatically inside the final 10s or immediately for short tracks <= 15s).
@@ -2410,6 +2452,7 @@ export const setManualPause = (paused: boolean, source: PauseSource = 'user'): v
   engagePauseLock(source);
   gaplessGeneration += 1;
   clearPostSwitchSettle();
+  flushDeferredEviction(`pause-${source}`);
   cancelActivePrestart(`pause-${source}`);
   stopHiddenLoadRecovery();
   stopTrackEndPolling();
@@ -2492,9 +2535,14 @@ export const loadTrack = (
     if (incomingCodec) activeTrackCodec = incomingCodec;
     if (durationMs > 0 && expectedDurationSec <= 0) {
       expectedDurationSec = durationMs / 1000;
+      if (isShortTrackDuration(expectedDurationSec)) {
+        clearPostSwitchSettle();
+        flushDeferredEviction('short-track');
+        syncPrebufferPriority('short-track');
+      }
     }
     activeRemoteSrc = getCanonicalSrc(trackSrc);
-    pinCurrentTrack(trackSrc);
+    pinCurrentTrack(trackSrc, { deferEvict: play && isPostSwitchSettleActive() });
     lastAdvancedToSrc = trackSrc;
     if (progress > 0) {
       playerElement.currentTime = progress / 1000;
@@ -2513,6 +2561,7 @@ export const loadTrack = (
       maybeWarmStartNext();
     } else {
       clearPostSwitchSettle();
+      flushDeferredEviction('load-paused');
       pauseElementIntentionally(playerElement);
       stopTrackEndPolling();
     }
@@ -2551,8 +2600,8 @@ export const loadTrack = (
   activeRemoteSrc = getCanonicalSrc(trackSrc);
   activeTrackCodec = incomingCodec;
   activeRemoteBuffering = false;
-  pinCurrentTrack(trackSrc);
   armPostSwitchSettle(expectedDurationSec, play);
+  pinCurrentTrack(trackSrc, { deferEvict: isPostSwitchSettleActive() });
 
   if (play) {
     noteWatchdogPlaybackStart(lastGoodPositionSec, { isRecoveryReload: forceReload });
@@ -2636,6 +2685,7 @@ export const loadTrack = (
 export const pause = (source: PauseSource = 'user'): void => {
   clearPendingPlayReady();
   clearPostSwitchSettle();
+  flushDeferredEviction(`pause-${source}`);
   cancelActivePrestart(`pause-${source}`);
   snapshotElementPosition(playerElement);
   activeRemoteBuffering = false;

@@ -531,6 +531,71 @@ describe('Player Service', () => {
       expect(player.getCurrentPlayerElement()?.src).toBe(srcs[3]);
     });
 
+    test('GAPLESS prestart logs local=0 for remote standby and local=1 with 15ms lead for pre-buffered local FLAC blob', async () => {
+      const audioDebug = await import('js/debug/audioDebug');
+      const dlogSpy = vi.spyOn(audioDebug, 'dlog');
+
+      // 1) Remote FLAC standby (not prebuffered -> local=0, lead=65ms)
+      player.loadTrack('http://example.com/track1.flac', 0, true, 100_000, { codec: 'flac' });
+      player.setNextTrack('http://example.com/track2.flac', { codec: 'flac', durationMs: 100_000 });
+      const currentRemote = player.getCurrentPlayerElement() as unknown as MockHTMLAudioElement;
+      currentRemote.currentTime = 99.95; // 50ms <= 65ms remote FLAC lead
+      player.maybeWarmStartNext();
+      await Promise.resolve();
+
+      expect(dlogSpy).toHaveBeenCalledWith(
+        expect.stringMatching(/^GAPLESS prestart lead=65ms rem=\d+ms codec=flac local=0 hidden=0$/)
+      );
+
+      // 2) Pre-buffered local RAM Blob FLAC standby (local=1, lead=15ms)
+      let blobSeq = 0;
+      const origCreate = URL.createObjectURL;
+      const origRevoke = URL.revokeObjectURL;
+      URL.createObjectURL = vi.fn(() => `blob:http://localhost/native-test-${++blobSeq}`);
+      URL.revokeObjectURL = vi.fn();
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'audio/flac', 'content-length': '128' }),
+        arrayBuffer: async () => new ArrayBuffer(128),
+      })) as unknown as typeof fetch;
+
+      try {
+        dlogSpy.mockClear();
+        player.loadTrack('http://example.com/local1.flac', 0, true, 10_000, { codec: 'flac' });
+        const elLocal = player.getCurrentPlayerElement() as unknown as MockHTMLAudioElement & { buffered?: TimeRanges };
+        elLocal.duration = 10;
+        elLocal.readyState = 4;
+        elLocal.paused = false;
+        elLocal.buffered = { length: 1, start: () => 0, end: () => 10 } as unknown as TimeRanges;
+        player.setUpcomingTracks('http://example.com/local1.flac', ['http://example.com/local2.flac'], undefined, {
+          currentCodec: 'flac',
+          nextCodec: 'flac',
+          nextDurationMs: 10_000,
+        });
+        for (let i = 0; i < 15; i++) await Promise.resolve();
+
+        // At 50ms remaining (> 15ms local FLAC lead): must NOT prestart
+        elLocal.currentTime = 9.95;
+        player.maybeWarmStartNext();
+        expect(dlogSpy).not.toHaveBeenCalledWith(expect.stringMatching(/^GAPLESS prestart/));
+
+        // At 12ms remaining (<= 15ms local FLAC lead): prestarts and logs local=1
+        elLocal.currentTime = 9.988;
+        player.maybeWarmStartNext();
+        await Promise.resolve();
+        expect(dlogSpy).toHaveBeenCalledWith(
+          expect.stringMatching(/^GAPLESS prestart lead=15ms rem=\d+ms codec=flac local=1 hidden=0$/)
+        );
+      } finally {
+        player.clearPrebuffer('test-cleanup');
+        URL.createObjectURL = origCreate;
+        URL.revokeObjectURL = origRevoke;
+        globalThis.fetch = origFetch;
+      }
+    });
+
     test('getCurrentProgress() returns 0 after unload', () => {
       player.loadTrack('http://example.com/track1.mp3');
       player.setProgress(30000);

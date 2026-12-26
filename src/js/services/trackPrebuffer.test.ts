@@ -4,6 +4,7 @@ import {
   clearPrebuffer,
   configurePrebuffer,
   DEFAULT_PREBUFFER_TRACKS,
+  flushDeferredEviction,
   getBudgetBytesForTrackCount,
   getCanonicalSrc,
   getPlayableSrc,
@@ -417,5 +418,77 @@ describe('Testing "trackPrebuffer" single-track FLAC pre-buffer manager', () => 
     expect(bytes[chunkA.byteLength - 1]).toBe(0x4c);
     expect(bytes[chunkA.byteLength]).toBe(0x61);
     expect(bytes[bytes.length - 1]).toBe(0x43);
+  });
+
+  test('Defers stale-blob eviction on pinCurrentTrack and setQueueWindow when within budget, then flushes on post-switch-settle', async () => {
+    fetchSpy.mockImplementation(() =>
+      Promise.resolve(makeStreamResponse([new Uint8Array(500)], { contentType: 'audio/flac' }))
+    );
+
+    // Buffer t2 while t1 plays, then advance to t2 and buffer t3
+    setQueueWindow({
+      currentSrc: 'https://music.example.invalid/t1.flac',
+      upcomingSrcs: ['https://music.example.invalid/t2.flac'],
+    });
+    await flushMicrotasks(20);
+    setQueueWindow({
+      currentSrc: 'https://music.example.invalid/t2.flac',
+      upcomingSrcs: ['https://music.example.invalid/t3.flac'],
+    });
+    await flushMicrotasks(20);
+    expect(hasPrebufferedTrack('https://music.example.invalid/t2.flac')).toBe(true);
+    expect(hasPrebufferedTrack('https://music.example.invalid/t3.flac')).toBe(true);
+    expect(revokeObjectURLSpy).not.toHaveBeenCalled();
+
+    // Transition t2 -> t3 during settle window (yielded + deferEvict=true, total 1000B <= 150MB budget)
+    setPrebufferYielded(true, 'gapless-promote');
+    pinCurrentTrack('https://music.example.invalid/t3.flac', { deferEvict: true });
+    setQueueWindow({
+      currentSrc: 'https://music.example.invalid/t3.flac',
+      upcomingSrcs: ['https://music.example.invalid/t4.flac'],
+      deferEvict: true,
+    });
+    await flushMicrotasks(15);
+
+    // Zero eviction at the transition seam!
+    expect(hasPrebufferedTrack('https://music.example.invalid/t2.flac')).toBe(true);
+    expect(hasPrebufferedTrack('https://music.example.invalid/t3.flac')).toBe(true);
+    expect(revokeObjectURLSpy).not.toHaveBeenCalled();
+    expect(getPrebufferStats().revokedCount).toBe(0);
+
+    // Settle timer expires -> explicit flush frees t2 cleanly
+    const freed = flushDeferredEviction('post-switch-settle');
+    expect(freed).toBe(500);
+    expect(hasPrebufferedTrack('https://music.example.invalid/t2.flac')).toBe(false);
+    expect(hasPrebufferedTrack('https://music.example.invalid/t3.flac')).toBe(true);
+    expect(revokeObjectURLSpy).toHaveBeenCalledTimes(1);
+    expect(getPrebufferStats().revokedCount).toBe(1);
+  });
+
+  test('Evicts stale blobs immediately despite deferEvict when total cached bytes exceed the budget', async () => {
+    configurePrebuffer({ budgetBytes: 800 });
+    fetchSpy.mockImplementation(() =>
+      Promise.resolve(makeStreamResponse([new Uint8Array(500)], { contentType: 'audio/flac' }))
+    );
+
+    // Buffer t2 (500B), then advance to t2 and buffer t3 (500B -> priority +1 allowed, total now 1000B > 800B)
+    setQueueWindow({
+      currentSrc: 'https://music.example.invalid/t1.flac',
+      upcomingSrcs: ['https://music.example.invalid/t2.flac'],
+    });
+    await flushMicrotasks(20);
+    setQueueWindow({
+      currentSrc: 'https://music.example.invalid/t2.flac',
+      upcomingSrcs: ['https://music.example.invalid/t3.flac'],
+    });
+    await flushMicrotasks(20);
+    expect(getPrebufferStats().totalBytes).toBe(1000);
+
+    // Budget exceeded (1000B > 800B) -> pinCurrentTrack(t3, { deferEvict: true }) must evict t2 right away
+    pinCurrentTrack('https://music.example.invalid/t3.flac', { deferEvict: true });
+    expect(hasPrebufferedTrack('https://music.example.invalid/t2.flac')).toBe(false);
+    expect(hasPrebufferedTrack('https://music.example.invalid/t3.flac')).toBe(true);
+    expect(getPrebufferStats().totalBytes).toBe(500);
+    expect(revokeObjectURLSpy).toHaveBeenCalledTimes(1);
   });
 });

@@ -213,19 +213,21 @@ describe('Unified Dual-<audio> Gapless + 1-Track Prebuffer integration through p
     // Simulate browser resolving Track 2's decoded duration when standby loads
     el2!.duration = 4.0;
 
-    // At 100ms before FLAC EOF (> 65ms FLAC lead): precision monitor armed, Track 2 NOT pre-started yet
-    el1.currentTime = 2.9;
+    // At 60ms before FLAC EOF (> 15ms local-Blob FLAC lead): precision monitor armed, Track 2 NOT pre-started yet
+    el1.currentTime = 2.94;
     m.player.maybeWarmStartNext();
     expect(m.gapless.isNearEndMonitoring()).toBe(true);
     expect(m.gapless.isGaplessPrestarted()).toBe(false);
     expect(el2!.paused).toBe(true);
 
-    // At 60ms before FLAC EOF (<= 65ms FLAC lead): Track 2 pre-starts, Track 1 is NOT cut off or paused!
-    el1.currentTime = 2.94;
+    // At 12ms before FLAC EOF (<= 15ms local-Blob FLAC lead): Track 2 pre-starts, Track 1 is NOT cut off or paused!
+    el1.currentTime = 2.988;
     m.player.maybeWarmStartNext();
     await flushMicrotasks(10);
 
     expect(m.gapless.isGaplessPrestartedFor(t2.src)).toBe(true);
+    expect(m.gapless.getPrestartedInfo()?.leadMs).toBe(15);
+    expect(m.gapless.getPrestartedInfo()?.isLocalBlob).toBe(true);
     expect(el2!.paused).toBe(false);
     // Track 1 STILL playing all the way to natural `ended` — 0 samples chopped!
     expect(el1.paused).toBe(false);
@@ -277,7 +279,7 @@ describe('Unified Dual-<audio> Gapless + 1-Track Prebuffer integration through p
 
     // Track 2 -> Track 3 offline gapless transition with ZERO fetches!
     const fetchesBeforeOffline = fetchSpy.mock.calls.length;
-    el2!.currentTime = 3.94;
+    el2!.currentTime = 3.988;
     m.player.maybeWarmStartNext();
     await flushMicrotasks(10);
     expect(el1.paused).toBe(false);
@@ -341,20 +343,189 @@ describe('Unified Dual-<audio> Gapless + 1-Track Prebuffer integration through p
     expect(standby).toBeDefined();
     expect(standby!.preload).toBe('none');
 
-    // Inside final 10s (remaining = 9s <= 10s): standby primes automatically (`preload='auto'` + `load()`)!
+    // Inside final 10s (remaining = 9s <= 10s): standby already has the local Blob at rs=4, t=0
+    // so it switches preload to 'auto' WITHOUT firing a redundant load() (no abort/emptied churn)!
     const standbyLoadSpy = vi.spyOn(standby!, 'load');
     activeEl.currentTime = 231;
     m.player.maybeWarmStartNext();
     expect(standby!.preload).toBe('auto');
-    expect(standbyLoadSpy).toHaveBeenCalledTimes(1);
+    expect(standbyLoadSpy).not.toHaveBeenCalled();
   });
 
-  test('Codec-aware lead timing distinguishes FLAC (65ms) from MP3 (116ms) even on extensionless URLs', async () => {
+  test('Avoids redundant standby.load() for an already-loaded local Blob, but still loads when readyState < HAVE_FUTURE_DATA, ended, error, or non-zero currentTime', async () => {
+    const t1 = { src: 'https://music.example.invalid/dbl1.flac', codec: 'flac', duration: 240_000 };
+    const t2 = { src: 'https://music.example.invalid/dbl2.flac', codec: 'flac', duration: 240_000 };
+
+    m.player.loadTrack(t1, 0, true);
+    const activeEl = m.player.getCurrentPlayerElement() as unknown as RemoteEl;
+    activeEl.duration = 240;
+    activeEl.currentTime = 10;
+    activeEl.readyState = 4;
+    activeEl.paused = false;
+    activeEl.buffered = makeTimeRanges([[0, 240]]);
+
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
+    m.player.setUpcomingTracks(t1, [t2]);
+    nowSpy.mockRestore();
+    await flushMicrotasks(25);
+
+    const t2Blob = m.prebuffer.getPlayableSrc(t2.src);
+    const standby = findStandbyFor(t2Blob, m.player.getCurrentPlayerElement())!;
+    expect(standby).toBeDefined();
+    expect(standby.preload).toBe('none');
+
+    // Case 1: browser eagerly loaded the RAM Blob to rs=4 at t=0 -> entering 10s window skips load()
+    standby.readyState = 4;
+    standby.ended = false;
+    standby.currentTime = 0;
+    const loadSpy = vi.spyOn(standby, 'load');
+    activeEl.currentTime = 231;
+    m.player.maybeWarmStartNext();
+    expect(standby.preload).toBe('auto');
+    expect(loadSpy).not.toHaveBeenCalled();
+
+    // Case 2: browser respected preload='none' (readyState=0) -> entering 10s window MUST call load()
+    standby.preload = 'none';
+    standby.readyState = 0;
+    m.player.maybeWarmStartNext();
+    expect(standby.preload).toBe('auto');
+    expect(loadSpy).toHaveBeenCalledTimes(1);
+
+    // Case 3: standby ended=true -> MUST call load()
+    standby.readyState = 4;
+    standby.ended = true;
+    m.player.maybeWarmStartNext();
+    expect(loadSpy).toHaveBeenCalledTimes(2);
+
+    // Case 4: standby has an error -> MUST call load()
+    standby.ended = false;
+    (standby as any).error = { code: 3 };
+    m.player.maybeWarmStartNext();
+    expect(loadSpy).toHaveBeenCalledTimes(3);
+
+    // Case 5: standby has non-zero currentTime (0.1s) when entering the 10s prime window -> MUST call load()
+    (standby as any).error = null;
+    activeEl.currentTime = 100; // mid-song so setNextTrack leaves standby unprimed (preload='none')
+    m.player.setNextTrack(null);
+    m.player.setNextTrack(t2);
+    standby.readyState = 4;
+    standby.ended = false;
+    standby.currentTime = 0.1;
+    const callsBeforeNonZero = loadSpy.mock.calls.length;
+    activeEl.currentTime = 231;
+    m.player.maybeWarmStartNext();
+    expect(loadSpy).toHaveBeenCalledTimes(callsBeforeNonZero + 1);
+  });
+
+  test('Defers evicting the previous local Blob across ended until the 3s post-switch settle completes (unless budget is exceeded)', async () => {
+    const t1 = { src: 'https://music.example.invalid/settle1.flac', codec: 'flac', duration: 240_000 };
+    const t2 = { src: 'https://music.example.invalid/settle2.flac', codec: 'flac', duration: 240_000 };
+    const t3 = { src: 'https://music.example.invalid/settle3.flac', codec: 'flac', duration: 240_000 };
+    const t4 = { src: 'https://music.example.invalid/settle4.flac', codec: 'flac', duration: 240_000 };
+    const queue = [t1, t2, t3, t4];
+
+    let idx = 1; // start from pre-buffered t2
+    m.player.setTrackEndedCallback(() => {
+      idx += 1;
+      if (idx < queue.length) {
+        m.player.setAdvanceLatchKey(`${idx}:${idx}`);
+        m.player.loadTrack(queue[idx], 0, true);
+        m.player.setUpcomingTracks(queue[idx], queue.slice(idx + 1));
+      }
+    });
+
+    // Prebuffer t2 while paused on t1
+    m.player.loadTrack(t1, 0, false);
+    m.player.setUpcomingTracks(t1, [t2, t3, t4]);
+    await flushMicrotasks(25);
+    expect(m.prebuffer.hasPrebufferedTrack(t2.src)).toBe(true);
+
+    // Play t2 (local Blob, 240s), let 3s settle expire so t3 prebuffers into RAM too
+    m.player.loadTrack(t2, 0, true);
+    m.player.setUpcomingTracks(t2, [t3, t4]);
+    vi.advanceTimersByTime(3100);
+    await flushMicrotasks(30);
+
+    expect(m.prebuffer.hasPrebufferedTrack(t2.src)).toBe(true);
+    expect(m.prebuffer.hasPrebufferedTrack(t3.src)).toBe(true);
+
+    const el2 = m.player.getCurrentPlayerElement() as unknown as RemoteEl;
+    el2.duration = 240;
+    el2.paused = false;
+    el2.readyState = 4;
+    const t3Blob = m.prebuffer.getPlayableSrc(t3.src);
+    const el3 = findStandbyFor(t3Blob, m.player.getCurrentPlayerElement())!;
+    el3.duration = 240;
+    el3.readyState = 4;
+    el3.ended = false;
+    el3.currentTime = 0;
+
+    // Prestart t3 inside the 15ms local FLAC lead and let t2 finish naturally with `ended`
+    revokeSpy.mockClear();
+    fetchSpy.mockClear();
+    el2.currentTime = 239.988; // 12ms left <= 15ms
+    m.player.maybeWarmStartNext();
+    await flushMicrotasks(10);
+    expect(m.gapless.isGaplessPrestartedFor(t3.src)).toBe(true);
+
+    el2.currentTime = 240;
+    el2.ended = true;
+    el2.paused = true;
+    el2.mockTriggerEvent('ended');
+    await flushMicrotasks(25);
+
+    // Right on the `ended` transition tick: ZERO eviction, ZERO revokeObjectURL, ZERO fetch!
+    expect(m.player.getCurrentPlayerElement()).toBe(el3 as unknown as HTMLAudioElement);
+    expect(revokeSpy).not.toHaveBeenCalled();
+    expect(m.prebuffer.hasPrebufferedTrack(t2.src)).toBe(true);
+    expect(m.prebuffer.hasPrebufferedTrack(t3.src)).toBe(true);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Still untouched at 2.5s (< 3.0s settle window)
+    vi.advanceTimersByTime(2500);
+    await flushMicrotasks(10);
+    expect(revokeSpy).not.toHaveBeenCalled();
+    expect(m.prebuffer.hasPrebufferedTrack(t2.src)).toBe(true);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // At 3.0s post-switch-settle: t2 is cleanly evicted and t4 starts pre-buffering
+    vi.advanceTimersByTime(600);
+    await flushMicrotasks(30);
+    expect(revokeSpy).toHaveBeenCalledTimes(1);
+    expect(m.prebuffer.hasPrebufferedTrack(t2.src)).toBe(false);
+    expect(m.prebuffer.hasPrebufferedTrack(t3.src)).toBe(true);
+    expect(m.prebuffer.hasPrebufferedTrack(t4.src)).toBe(true);
+
+    // Budget enforcement: when t3 + t4 exceed the budget, the next ended transition evicts t3 immediately
+    m.prebuffer.configurePrebuffer({ budgetBytes: 6000 }); // t3 (4096B) + t4 (4096B) = 8192B > 6000B
+    const t4Blob = m.prebuffer.getPlayableSrc(t4.src);
+    const el4 = findStandbyFor(t4Blob, m.player.getCurrentPlayerElement())!;
+    el4.duration = 240;
+    el4.readyState = 4;
+    el4.ended = false;
+    el4.currentTime = 0;
+
+    revokeSpy.mockClear();
+    el3.currentTime = 239.988;
+    m.player.maybeWarmStartNext();
+    await flushMicrotasks(10);
+    el3.currentTime = 240;
+    el3.ended = true;
+    el3.paused = true;
+    el3.mockTriggerEvent('ended');
+    await flushMicrotasks(25);
+
+    expect(revokeSpy).toHaveBeenCalledTimes(1);
+    expect(m.prebuffer.hasPrebufferedTrack(t3.src)).toBe(false);
+    expect(m.prebuffer.hasPrebufferedTrack(t4.src)).toBe(true);
+  });
+
+  test('Source- and codec-aware lead timing distinguishes local Blob (15ms FLAC / 45ms MP3 visible; 40ms / 80ms hidden) from remote fallback (65ms / 116ms visible)', async () => {
     const flacTrack = { src: 'https://music.example.invalid/library/parts/100/file', codec: 'flac', duration: 10_000 };
     const mp3Track = { src: 'https://music.example.invalid/library/parts/101/file', codec: 'mp3', duration: 10_000 };
     const nextTrack = { src: 'https://music.example.invalid/library/parts/102/file', codec: 'flac', duration: 10_000 };
 
-    // FLAC: at 90ms remaining -> NOT pre-started (lead = 65ms)
+    // Local Blob FLAC visible: at 30ms remaining -> NOT pre-started (lead = 15ms)
     m.player.loadTrack(flacTrack, 0, true);
     const elA = m.player.getCurrentPlayerElement() as unknown as RemoteEl;
     elA.duration = 10;
@@ -364,16 +535,17 @@ describe('Unified Dual-<audio> Gapless + 1-Track Prebuffer integration through p
     m.player.setUpcomingTracks(flacTrack, [nextTrack]);
     await flushMicrotasks(25);
 
-    elA.currentTime = 9.91; // 90ms left
+    elA.currentTime = 9.97; // 30ms left > 15ms
     m.player.maybeWarmStartNext();
     expect(m.gapless.isGaplessPrestarted()).toBe(false);
 
-    elA.currentTime = 9.94; // 60ms left <= 65ms
+    elA.currentTime = 9.988; // 12ms left <= 15ms
     m.player.maybeWarmStartNext();
     expect(m.gapless.isGaplessPrestartedFor(nextTrack.src)).toBe(true);
-    expect(m.gapless.getPrestartedInfo()?.leadMs).toBe(65);
+    expect(m.gapless.getPrestartedInfo()?.leadMs).toBe(15);
+    expect(m.gapless.getPrestartedInfo()?.isLocalBlob).toBe(true);
 
-    // MP3: at 90ms remaining -> ALREADY pre-started (lead = 116ms)
+    // Local Blob MP3 visible: at 60ms remaining -> NOT pre-started; at 40ms remaining -> ALREADY pre-started (lead = 45ms)
     m.player.loadTrack(mp3Track, 0, true);
     const elCur = m.player.getCurrentPlayerElement() as unknown as RemoteEl;
     elCur.duration = 10;
@@ -383,10 +555,60 @@ describe('Unified Dual-<audio> Gapless + 1-Track Prebuffer integration through p
     m.player.setUpcomingTracks(mp3Track, [nextTrack]);
     await flushMicrotasks(25);
 
-    elCur.currentTime = 9.91; // 90ms left <= 116ms
+    elCur.currentTime = 9.94; // 60ms left > 45ms
+    m.player.maybeWarmStartNext();
+    expect(m.gapless.isGaplessPrestarted()).toBe(false);
+
+    elCur.currentTime = 9.96; // 40ms left <= 45ms
     m.player.maybeWarmStartNext();
     expect(m.gapless.isGaplessPrestartedFor(nextTrack.src)).toBe(true);
+    expect(m.gapless.getPrestartedInfo()?.leadMs).toBe(45);
+    expect(m.gapless.getPrestartedInfo()?.isLocalBlob).toBe(true);
+
+    // Local Blob MP3 hidden: lead = 80ms
+    const mp3HiddenTrack = {
+      src: 'https://music.example.invalid/library/parts/104/file',
+      codec: 'mp3',
+      duration: 10_000,
+    };
+    m.player.loadTrack(mp3HiddenTrack, 0, true);
+    const elHidden = m.player.getCurrentPlayerElement() as unknown as RemoteEl;
+    elHidden.duration = 10;
+    elHidden.currentTime = 0;
+    elHidden.paused = false;
+    elHidden.readyState = 4;
+    elHidden.buffered = makeTimeRanges([[0, 10]]);
+    m.player.setUpcomingTracks(mp3HiddenTrack, [nextTrack]);
+    await flushMicrotasks(25);
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+
+    elHidden.currentTime = 9.9; // 100ms left > 80ms
+    m.player.maybeWarmStartNext();
+    expect(m.gapless.isGaplessPrestarted()).toBe(false);
+
+    elHidden.currentTime = 9.93; // 70ms left <= 80ms
+    m.player.maybeWarmStartNext();
+    expect(m.gapless.isGaplessPrestartedFor(nextTrack.src)).toBe(true);
+    expect(m.gapless.getPrestartedInfo()?.leadMs).toBe(80);
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+
+    // Remote fallback (`local=0`, fetch rejected): MP3 visible keeps 116ms lead
+    fetchSpy.mockRejectedValue(new TypeError('CORS blocked'));
+    const remoteNext = { src: 'https://music.example.invalid/library/parts/103/file', codec: 'mp3', duration: 10_000 };
+    m.player.loadTrack(mp3Track, 0, true);
+    const elRemote = m.player.getCurrentPlayerElement() as unknown as RemoteEl;
+    elRemote.duration = 10;
+    elRemote.paused = false;
+    elRemote.readyState = 4;
+    elRemote.buffered = makeTimeRanges([[0, 10]]);
+    m.player.setUpcomingTracks(mp3Track, [remoteNext]);
+    await flushMicrotasks(25);
+
+    elRemote.currentTime = 9.91; // 90ms left <= 116ms remote MP3 lead
+    m.player.maybeWarmStartNext();
+    expect(m.gapless.isGaplessPrestartedFor(remoteNext.src)).toBe(true);
     expect(m.gapless.getPrestartedInfo()?.leadMs).toBe(116);
+    expect(m.gapless.getPrestartedInfo()?.isLocalBlob).toBe(false);
   });
 
   test('Pause or seek during the pre-start overlap window cleanly cancels and rewinds standby without audio leak', async () => {
@@ -405,15 +627,15 @@ describe('Unified Dual-<audio> Gapless + 1-Track Prebuffer integration through p
     const t2Blob = m.prebuffer.getPlayableSrc(t2.src);
     const standby = findStandbyFor(t2Blob, m.player.getCurrentPlayerElement())!;
 
-    // Trigger pre-start at 50ms before EOF
-    el1.currentTime = 9.95;
+    // Trigger pre-start at 12ms before EOF (<= 15ms local FLAC lead)
+    el1.currentTime = 9.988;
     m.player.maybeWarmStartNext();
     await flushMicrotasks(5);
     expect(m.gapless.isGaplessPrestartedFor(t2.src)).toBe(true);
     expect(standby.paused).toBe(false);
 
     // User seeks backward to 4.0s -> standby pauses & rewinds to 0, prestart cancelled
-    standby.currentTime = 0.03;
+    standby.currentTime = 0.01;
     m.player.setProgress(4000);
     expect(m.gapless.isGaplessPrestarted()).toBe(false);
     expect(standby.paused).toBe(true);
@@ -422,7 +644,7 @@ describe('Unified Dual-<audio> Gapless + 1-Track Prebuffer integration through p
     // Advance naturally toward EOF, re-enter pre-start window, then user hits Pause -> BOTH elements pause, watchdog disarmed
     el1.currentTime = 9.0;
     el1.mockTriggerEvent('timeupdate');
-    el1.currentTime = 9.95;
+    el1.currentTime = 9.988;
     m.player.maybeWarmStartNext();
     await flushMicrotasks(5);
     expect(m.gapless.isGaplessPrestartedFor(t2.src)).toBe(true);
@@ -439,7 +661,7 @@ describe('Unified Dual-<audio> Gapless + 1-Track Prebuffer integration through p
     m.player.hardStop();
     expect(m.prebuffer.getPrebufferStats().cachedCount).toBe(0);
     expect(revokeSpy.mock.calls.length).toBeGreaterThanOrEqual(1);
-    expect(m.player.getPlaybackProgressMs()).toBeCloseTo(9950, -1);
+    expect(m.player.getPlaybackProgressMs()).toBeCloseTo(9988, -1);
   });
 
   test('Repeat-1 loops the same track gaplessly across dual <audio> elements', async () => {
@@ -467,8 +689,8 @@ describe('Unified Dual-<audio> Gapless + 1-Track Prebuffer integration through p
     expect(elB).toBeDefined();
     expect(elB.preload).toBe('auto');
 
-    // Pre-start elB at 50ms before EOF while elA finishes naturally
-    elA.currentTime = 7.95;
+    // Pre-start elB at 12ms before EOF (<= 15ms local FLAC lead) while elA finishes naturally
+    elA.currentTime = 7.988;
     m.player.maybeWarmStartNext();
     await flushMicrotasks(10);
     expect(m.gapless.isGaplessPrestartedFor(t1.src)).toBe(true);
@@ -512,17 +734,22 @@ describe('Unified Dual-<audio> Gapless + 1-Track Prebuffer integration through p
     m.player.maybeWarmStartNext();
     expect(m.gapless.isGaplessPrestarted()).toBe(false);
 
-    // Re-enable gapless in hidden tab -> pre-starts within 120ms hidden FLAC lead
+    // Re-enable gapless in hidden tab -> pre-starts within 40ms hidden local-Blob FLAC lead (not 120ms)
     m.player.setGaplessEnabled(true);
     Object.defineProperty(document, 'hidden', { configurable: true, value: true });
-    el1.currentTime = 5.9; // 100ms remaining <= 120ms hidden FLAC lead
+    el1.currentTime = 5.94; // 60ms remaining > 40ms local hidden FLAC lead
+    m.player.maybeWarmStartNext();
+    expect(m.gapless.isGaplessPrestarted()).toBe(false);
+
+    el1.currentTime = 5.97; // 30ms remaining <= 40ms local hidden FLAC lead
     m.player.maybeWarmStartNext();
     await flushMicrotasks(10);
     expect(m.gapless.isGaplessPrestartedFor(t2.src)).toBe(true);
+    expect(m.gapless.getPrestartedInfo()?.leadMs).toBe(40);
     expect(advances).toEqual([]);
 
     // Simulate hidden Chromium dropping `ended` -> EOF fallback promotes cleanly after grace period
-    vi.advanceTimersByTime(100 + m.gapless.GAPLESS_PROMOTION_FALLBACK_GRACE_MS + 20);
+    vi.advanceTimersByTime(30 + m.gapless.GAPLESS_PROMOTION_FALLBACK_GRACE_MS + 20);
     expect(advances).toEqual([1]);
     expect(m.gapless.isGaplessPrestarted()).toBe(false);
     expect(m.player.isActiveSourceLocal()).toBe(true);
@@ -757,11 +984,13 @@ describe('Unified Dual-<audio> Gapless + 1-Track Prebuffer integration through p
     m.player.maybeWarmStartNext();
     expect(standby!.preload).toBe('auto');
 
-    // Inside last 65ms: pre-starts cleanly!
+    // Inside last 65ms (remote FLAC lead): pre-starts cleanly with local=0!
     el1.currentTime = 179.95;
     m.player.maybeWarmStartNext();
     await flushMicrotasks(10);
     expect(m.gapless.isGaplessPrestartedFor(t2.src)).toBe(true);
+    expect(m.gapless.getPrestartedInfo()?.leadMs).toBe(65);
+    expect(m.gapless.getPrestartedInfo()?.isLocalBlob).toBe(false);
     expect(standby!.paused).toBe(false);
   });
 });
