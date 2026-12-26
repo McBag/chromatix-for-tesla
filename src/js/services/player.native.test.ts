@@ -72,6 +72,7 @@ describe('Player Service', () => {
     vi.clearAllMocks();
     vi.resetModules();
     localStorage.removeItem('chromatix_pause_lock_v1');
+    localStorage.removeItem('chromatix:gapless-adaptive-lead-v1');
     createdElements = [];
     player = await freshPlayer();
   });
@@ -544,7 +545,7 @@ describe('Player Service', () => {
       await Promise.resolve();
 
       expect(dlogSpy).toHaveBeenCalledWith(
-        expect.stringMatching(/^GAPLESS prestart lead=65ms rem=\d+ms codec=flac local=0 hidden=0$/)
+        expect.stringMatching(/^GAPLESS prestart lead=65\.0ms rem=\d+ms codec=flac local=0 hidden=0 adaptive=0$/)
       );
 
       // 2) Pre-buffered local RAM Blob FLAC standby (local=1, lead=15ms)
@@ -581,12 +582,27 @@ describe('Player Service', () => {
         player.maybeWarmStartNext();
         expect(dlogSpy).not.toHaveBeenCalledWith(expect.stringMatching(/^GAPLESS prestart/));
 
-        // At 12ms remaining (<= 15ms local FLAC lead): prestarts and logs local=1
+        // At 12ms remaining (<= 15ms local FLAC lead): prestarts and logs local=1 adaptive=0
         elLocal.currentTime = 9.988;
         player.maybeWarmStartNext();
         await Promise.resolve();
         expect(dlogSpy).toHaveBeenCalledWith(
-          expect.stringMatching(/^GAPLESS prestart lead=15ms rem=\d+ms codec=flac local=1 hidden=0$/)
+          expect.stringMatching(/^GAPLESS prestart lead=15\.0ms rem=\d+ms codec=flac local=1 hidden=0 adaptive=0$/)
+        );
+
+        // Complete clean natural `ended` with 27ms overlap -> logs GAPLESS adaptive update
+        const nowBeforeEnded = Date.now();
+        const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(nowBeforeEnded + 27);
+        elLocal.currentTime = 10;
+        elLocal.ended = true;
+        elLocal.paused = true;
+        elLocal.mockTriggerEvent('ended');
+        nowSpy.mockRestore();
+
+        expect(dlogSpy).toHaveBeenCalledWith(
+          expect.stringMatching(
+            /^GAPLESS adaptive bucket=local:lossless:visible overlap=\d+\.\dms startup=\d+\.\dms lead=15\.0ms->\d+\.\dms n=1$/
+          )
         );
       } finally {
         player.clearPrebuffer('test-cleanup');

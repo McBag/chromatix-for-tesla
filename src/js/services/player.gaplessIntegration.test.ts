@@ -125,6 +125,7 @@ describe('Unified Dual-<audio> Gapless + 1-Track Prebuffer integration through p
     vi.clearAllMocks();
     vi.resetModules();
     localStorage.removeItem('chromatix_pause_lock_v1');
+    localStorage.removeItem('chromatix:gapless-adaptive-lead-v1');
 
     createdElements = [];
     blobSeq = 0;
@@ -992,5 +993,256 @@ describe('Unified Dual-<audio> Gapless + 1-Track Prebuffer integration through p
     expect(m.gapless.getPrestartedInfo()?.leadMs).toBe(65);
     expect(m.gapless.getPrestartedInfo()?.isLocalBlob).toBe(false);
     expect(standby!.paused).toBe(false);
+  });
+
+  test('Adaptive lead calibrates automatically without ?debug=1 on Tesla-like late ended, reaches 0ms safely without hanging, and persists deferred', async () => {
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+    const queue = [1, 2, 3, 4, 5].map((n) => ({
+      src: `https://music.example.invalid/tesla-adaptive-${n}.flac`,
+      codec: 'flac',
+      duration: 10_000,
+    }));
+
+    let idx = 0;
+    const advances: number[] = [];
+    m.player.setTrackEndedCallback(() => {
+      idx += 1;
+      advances.push(idx);
+      if (idx < queue.length) {
+        m.player.setAdvanceLatchKey(`ad:${idx}`);
+        m.player.loadTrack(queue[idx], 0, true);
+        m.player.setUpcomingTracks(queue[idx], queue.slice(idx + 1));
+      }
+    });
+
+    m.player.loadTrack(queue[0], 0, true);
+    const firstEl = m.player.getCurrentPlayerElement() as unknown as RemoteEl;
+    firstEl.duration = 10;
+    firstEl.paused = false;
+    firstEl.readyState = 4;
+    firstEl.buffered = makeTimeRanges([[0, 10]]);
+    m.player.setUpcomingTracks(queue[0], queue.slice(1));
+    await flushMicrotasks(30);
+
+    // Run 3 transitions mimicking Tesla logs: standby emits `playing` in 1ms, active emits `ended` +26ms late
+    for (let step = 0; step < 3; step++) {
+      const active = m.player.getCurrentPlayerElement() as unknown as RemoteEl;
+      active.duration = 10;
+      active.paused = false;
+      active.readyState = 4;
+      active.buffered = makeTimeRanges([[0, 10]]);
+      const nextBlob = m.prebuffer.getPlayableSrc(queue[step + 1].src);
+      const standby = findStandbyFor(nextBlob, m.player.getCurrentPlayerElement())!;
+      expect(standby).toBeDefined();
+      standby.duration = 10;
+      standby.readyState = 4;
+      standby.ended = false;
+
+      const curLeadMs = m.player.getGaplessDebugState().adaptiveLeads['local:lossless:visible'];
+      const remSec = Math.max(0.002, curLeadMs / 1000);
+      active.currentTime = 10 - remSec;
+      m.player.maybeWarmStartNext();
+      expect(m.gapless.isGaplessPrestartedFor(queue[step + 1].src)).toBe(true);
+
+      // Standby starts playing 1ms after prestart
+      vi.advanceTimersByTime(1);
+      standby.paused = false;
+      standby.mockTriggerEvent('playing');
+      await flushMicrotasks(10);
+
+      // Active finishes +26ms past expected EOF
+      const waitToEndedMs = Math.round(remSec * 1000) + 26 - 1;
+      vi.advanceTimersByTime(waitToEndedMs);
+      setItemSpy.mockClear();
+      active.currentTime = 10;
+      active.ended = true;
+      active.paused = true;
+      active.mockTriggerEvent('ended');
+      await flushMicrotasks(30);
+
+      // ZERO synchronous localStorage writes on the `ended`/promotion tick!
+      expect(setItemSpy).not.toHaveBeenCalled();
+    }
+
+    // Converged cleanly all the way down to 0ms for local:lossless:visible
+    const debugState = m.player.getGaplessDebugState();
+    expect(debugState.adaptiveLeads['local:lossless:visible']).toBe(0);
+    expect(debugState.adaptiveBuckets['local:lossless:visible'].samples).toBe(3);
+    expect(debugState.adaptiveActive).toBe(true);
+    expect(debugState.lastAdaptiveUpdate?.bucket).toBe('local:lossless:visible');
+
+    // Now verify `lead=0ms` fallback: Track 4 -> Track 5 does NOT prestart at 8ms remaining,
+    // DOES prestart cleanly at <= 4ms remaining, and promotes without hanging!
+    const el4 = m.player.getCurrentPlayerElement() as unknown as RemoteEl;
+    el4.duration = 10;
+    el4.paused = false;
+    el4.readyState = 4;
+    const t5Blob = m.prebuffer.getPlayableSrc(queue[4].src);
+    const el5 = findStandbyFor(t5Blob, m.player.getCurrentPlayerElement())!;
+    el5.duration = 10;
+    el5.readyState = 4;
+    el5.ended = false;
+
+    el4.currentTime = 9.992; // 8ms left > 4ms zero-lead window -> NOT prestarted yet
+    m.player.maybeWarmStartNext();
+    expect(m.gapless.isGaplessPrestarted()).toBe(false);
+    expect(m.gapless.isNearEndMonitoring()).toBe(true);
+
+    el4.currentTime = 9.997; // 3ms left <= 4ms zero-lead window -> prestarts with lead=0ms!
+    m.player.maybeWarmStartNext();
+    expect(m.gapless.isGaplessPrestartedFor(queue[4].src)).toBe(true);
+    expect(m.gapless.getPrestartedInfo()?.leadMs).toBe(0);
+    vi.advanceTimersByTime(1);
+    el5.mockTriggerEvent('playing');
+    await flushMicrotasks(10);
+
+    vi.advanceTimersByTime(20);
+    el4.currentTime = 10;
+    el4.ended = true;
+    el4.paused = true;
+    el4.mockTriggerEvent('ended');
+    await flushMicrotasks(20);
+    expect(advances).toEqual([1, 2, 3, 4]);
+    expect(m.player.getCurrentPlayerElement()).toBe(el5 as unknown as HTMLAudioElement);
+
+    // Deferred persistence writes ONLY after 3200ms quiet window
+    expect(setItemSpy).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(m.gapless.GAPLESS_ADAPTIVE_PERSIST_DELAY_MS);
+    expect(setItemSpy).toHaveBeenCalledWith(m.gapless.GAPLESS_ADAPTIVE_STORAGE_KEY, expect.any(String));
+
+    // Re-importing modules on next app boot restores persisted adaptive calibration automatically
+    vi.resetModules();
+    const reloaded = await import('./player.gapless');
+    expect(reloaded.getGaplessLeadDetails({ codec: 'flac', isLocalBlob: true, hidden: false })).toMatchObject({
+      leadMs: 0,
+      samples: 4,
+      adaptive: true,
+    });
+  });
+
+  test('Adaptive lead raises lead when standby starts playing after ended (gap), surviving immediate setNextTrack', async () => {
+    const t1 = { src: 'https://music.example.invalid/gap1.flac', codec: 'flac', duration: 10_000 };
+    const t2 = { src: 'https://music.example.invalid/gap2.flac', codec: 'flac', duration: 10_000 };
+    const t3 = { src: 'https://music.example.invalid/gap3.flac', codec: 'flac', duration: 10_000 };
+    const queue = [t1, t2, t3];
+    let idx = 0;
+
+    m.player.setTrackEndedCallback(() => {
+      idx += 1;
+      if (idx < queue.length) {
+        m.player.setAdvanceLatchKey(`gap:${idx}`);
+        m.player.loadTrack(queue[idx], 0, true);
+        m.player.setUpcomingTracks(queue[idx], queue.slice(idx + 1));
+      }
+    });
+
+    m.player.loadTrack(t1, 0, true);
+    const el1 = m.player.getCurrentPlayerElement() as unknown as RemoteEl;
+    el1.duration = 10;
+    el1.paused = false;
+    el1.readyState = 4;
+    el1.buffered = makeTimeRanges([[0, 10]]);
+    m.player.setUpcomingTracks(t1, [t2, t3]);
+    await flushMicrotasks(25);
+
+    const t2Blob = m.prebuffer.getPlayableSrc(t2.src);
+    const el2 = findStandbyFor(t2Blob, m.player.getCurrentPlayerElement())!;
+    el2.duration = 10;
+    el2.readyState = 4;
+
+    // Simulate slow standby startup: play() sets paused=false like Chromium, but resolves & emits `playing` 35ms later
+    let resolveDelayedPlay!: () => void;
+    vi.spyOn(el2, 'play').mockImplementation(() => {
+      el2.paused = false;
+      return new Promise<void>((resolve) => {
+        resolveDelayedPlay = resolve;
+      });
+    });
+
+    el1.currentTime = 9.985; // 15ms left
+    m.player.maybeWarmStartNext();
+    expect(m.gapless.isGaplessPrestartedFor(t2.src)).toBe(true);
+
+    // Active fires `ended` 15ms later BEFORE el2 has emitted `playing` (20ms gap!)
+    vi.advanceTimersByTime(15);
+    el1.currentTime = 10;
+    el1.ended = true;
+    el1.paused = true;
+    el1.mockTriggerEvent('ended');
+    await flushMicrotasks(25);
+
+    // Store immediately called loadTrack(t2) + setUpcomingTracks(t2, [t3]) -> pending post-ended survived!
+    expect(m.player.getCurrentPlayerElement()).toBe(el2 as unknown as HTMLAudioElement);
+    expect(m.gapless.hasPendingGaplessAdaptiveMeasurement()).toBe(true);
+
+    // 20ms after `ended` (35ms after prestart), promoted el2 finally emits `playing` and play() resolves
+    vi.advanceTimersByTime(20);
+    el2.mockTriggerEvent('playing');
+    resolveDelayedPlay();
+    await flushMicrotasks(10);
+
+    // observedOverlapMs = -20ms, targetMargin = 6ms -> ideal = 15 - (-26) = 41 -> 15 + 0.25*(41 - 15) = 21.5ms!
+    expect(m.gapless.hasPendingGaplessAdaptiveMeasurement()).toBe(false);
+    expect(m.player.getGaplessDebugState().adaptiveLeads['local:lossless:visible']).toBe(21.5);
+    expect(m.player.getGaplessDebugState().lastAdaptiveUpdate?.observedOverlapMs).toBe(-20);
+  });
+
+  test('Ignores transitions with waiting/stalled at the seam and leaves zero leaked standby listeners across cancel, pause, and promotion', async () => {
+    const t1 = { src: 'https://music.example.invalid/clean1.flac', codec: 'flac', duration: 10_000 };
+    const t2 = { src: 'https://music.example.invalid/clean2.flac', codec: 'flac', duration: 10_000 };
+    const t3 = { src: 'https://music.example.invalid/clean3.flac', codec: 'flac', duration: 10_000 };
+
+    m.player.loadTrack(t1, 0, true);
+    const el1 = m.player.getCurrentPlayerElement() as unknown as RemoteEl;
+    el1.duration = 10;
+    el1.paused = false;
+    el1.readyState = 4;
+    el1.buffered = makeTimeRanges([[0, 10]]);
+    m.player.setUpcomingTracks(t1, [t2, t3]);
+    await flushMicrotasks(25);
+
+    const t2Blob = m.prebuffer.getPlayableSrc(t2.src);
+    const el2 = findStandbyFor(t2Blob, m.player.getCurrentPlayerElement())!;
+    el2.duration = 10;
+    el2.readyState = 4;
+
+    const addSpy = vi.spyOn(el2, 'addEventListener');
+    const removeSpy = vi.spyOn(el2, 'removeEventListener');
+
+    // Cycle 1: prestart then seek cancel -> all standby prestart listeners removed cleanly
+    el1.currentTime = 9.988;
+    m.player.maybeWarmStartNext();
+    expect(addSpy.mock.calls.length).toBeGreaterThan(0);
+    m.player.setProgress(5000);
+    expect(removeSpy.mock.calls.length).toBe(addSpy.mock.calls.length);
+
+    // Cycle 2: prestart then user pause -> all standby prestart listeners removed cleanly
+    el1.currentTime = 9.988;
+    m.player.maybeWarmStartNext();
+    m.player.pause('user');
+    expect(removeSpy.mock.calls.length).toBe(addSpy.mock.calls.length);
+
+    // Cycle 3: resume, prestart, active hits `stalled` during prestart -> promotes cleanly,
+    // removes all listeners, and does NOT calibrate adaptive lead!
+    m.player.resume('user-play');
+    el1.paused = false;
+    el1.currentTime = 9.988;
+    m.player.maybeWarmStartNext();
+    vi.advanceTimersByTime(1);
+    el2.mockTriggerEvent('playing');
+    await flushMicrotasks(10);
+
+    el1.mockTriggerEvent('stalled');
+    vi.advanceTimersByTime(35);
+    el1.currentTime = 10;
+    el1.ended = true;
+    el1.paused = true;
+    el1.mockTriggerEvent('ended');
+    await flushMicrotasks(20);
+
+    expect(m.player.getCurrentPlayerElement()).toBe(el2 as unknown as HTMLAudioElement);
+    expect(m.player.getGaplessDebugState().adaptiveLeads['local:lossless:visible']).toBe(15);
+    expect(m.player.getGaplessDebugState().adaptiveBuckets['local:lossless:visible'].samples).toBe(0);
+    expect(removeSpy.mock.calls.length).toBe(addSpy.mock.calls.length);
   });
 });

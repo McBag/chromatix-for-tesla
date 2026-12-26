@@ -309,7 +309,7 @@ export const isGaplessActive = (): boolean => activePlayer === 'native' && nativ
 
 export const isActiveSourceLocal = (): boolean => activePlayer === 'native' && nativeX.isActiveSourceLocal();
 
-export { getGaplessSnapshot, getPrebufferStats } from './player.native';
+export { getGaplessDebugState, getGaplessSnapshot, getPrebufferStats } from './player.native';
 
 export const maybeWarmStartNext = (): void => {
   if (activePlayer !== 'native') return;
@@ -708,10 +708,11 @@ export const handleBecameHidden = (): void => {
 // NEXT-TRACK PRELOAD
 // Unified Dual-<audio> handoff: pre-buffer Track +1 into a local Blob once
 // the active track is buffered (after a 3s post-switch settle window), prime
-// standby <audio> near track end, and start standby using source- and codec-aware
-// lead timing (local Blob: 15ms lossless / 45ms lossy visible, 40ms / 80ms hidden;
-// remote fallback: 65ms / 116ms visible, 120ms / 165ms hidden) while letting the
-// finishing track play all the way to its natural `ended` event.
+// standby <audio> near track end, and start standby using adaptive per-bucket
+// lead timing (defaults: local Blob 15ms lossless / 45ms lossy visible,
+// 40ms / 80ms hidden; remote fallback 65ms / 116ms visible, 120ms / 165ms
+// hidden) calibrated automatically from clean natural `ended` transitions
+// while letting the finishing track play all the way to `ended`.
 // ======================================================================
 
 // ======================================================================
@@ -726,6 +727,7 @@ if (import.meta.env.VITE_ENV === 'local' || isDebugEnabled()) {
     isGaplessActive,
     isActiveSourceLocal,
     getGaplessSnapshot: nativeX.getGaplessSnapshot,
+    getGaplessDebugState: nativeX.getGaplessDebugState,
     getPrebufferStats: nativeX.getPrebufferStats,
   };
 }
